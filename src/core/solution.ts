@@ -194,7 +194,17 @@ export function recordBuildOrder(file: string, order: string[]): void {
   fs.writeFileSync(file, out.join(eol), 'utf-8');
 }
 
-export function parseSolution(file: string): ParsedSolution {  const dir = path.dirname(file);
+export function parseSolution(file: string): ParsedSolution {
+  const dir = path.dirname(file);
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(file);
+  } catch (e) {
+    throw new Error(`cannot read solution file "${file}": ${e instanceof Error ? e.message : String(e)}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`solution path is not a file: "${file}"`);
+  }
   const raw = fs.readFileSync(file, 'utf-8');
   const configLines: string[] = [];
   let buildOrder: string[] | undefined;

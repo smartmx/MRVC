@@ -11,9 +11,13 @@ import * as path from 'path';
 import { createHash } from 'crypto';
 import { XElement, parseXml, serializeXml } from './xml';
 import { readProjectFile, linkedFolderMap } from './projectFile';
+import { ensureMrvcGitignoreEntries } from './outputHistory';
 
 const OPT_BASE = 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.';
 const TOOL_BASE = 'ilg.gnumcueclipse.managedbuild.cross.riscv.tool.';
+
+/** cap on the Exclude→Include bridge sidecar (see removedEntriesFile) */
+const REMOVED_ENTRY_MAX = 50;
 
 /** Path/name identity fold: Windows (NTFS) compares case-insensitively,
  * POSIX does not — /work/Foo and /work/foo are different projects there.
@@ -164,6 +168,14 @@ export class Cproject {
    * exclusion table (preBuild.ts isExluded() hardcodes configurations[0]),
    * so a non-first-configuration model still reads entries from index 0. */
   private entriesConfig: XElement;
+  /** parsed sourceEntries, rebuilt only after a write accessor (round16 perf
+   *  P1: the getter used to findAll + split every attribute on every call,
+   *  and a scan/analyze query touches it several times) */
+  private sourceEntriesRaw?: Array<{ name: string; excluding: string[]; element: XElement }>;
+  /** configuration elements/names are immutable for one loaded instance
+   *  (config sets change only through reload/configSwitch on a new model) */
+  private configElementsCache?: XElement[];
+  private configNamesCache?: string[];
 
   constructor(file: string, configIndex = 0, opts?: { repairProject?: boolean }) {
     this.file = file;
@@ -259,6 +271,20 @@ export class Cproject {
     return new Cproject(path.join(projectRoot, '.cproject'), 0, opts);
   }
 
+  /** Configuration names from raw .cproject TEXT, without loading the .project
+   *  or resolving implicit links — the linked-folder output-dir check only
+   *  needs the names list (round16 perf P1). Same parser, <toolChain> gate and
+   *  name rule as the instance model (final review P3-1). */
+  static configurationNamesFromSource(raw: string): string[] {
+    const root = parseXml(raw);
+    const cconfigs = root.findAll((e) => e.name === 'cconfiguration');
+    const active = cconfigs[0] ?? root.find((e) => e.name === 'configuration');
+    if (!active || !active.find((e) => e.name === 'toolChain')) {
+      throw new Error('.cproject: no <toolChain> found');
+    }
+    return cconfigs.map((el) => configurationName(el));
+  }
+
   /** a configuration-scoped model: index 0 is the ACTIVE configuration (the
    * default); 1..n are the remaining ones, used only for read-only builds
    * ("ReBuild Project All Configurations"). Options/target name/build dir
@@ -275,12 +301,14 @@ export class Cproject {
   /** every <cconfiguration> in file order — index 0 is the ACTIVE one
    * (MRS2 stores "active" as array position, never as a flag) */
   get configurationElements(): XElement[] {
-    return this.root.findAll((e) => e.name === 'cconfiguration');
+    this.configElementsCache ??= this.root.findAll((e) => e.name === 'cconfiguration');
+    return this.configElementsCache.slice();
   }
 
   /** configuration names in file order (same strings as MRS2's list) */
   get configurationNames(): string[] {
-    return this.configurationElements.map((el) => configurationName(el));
+    this.configNamesCache ??= this.configurationElements.map((el) => configurationName(el));
+    return this.configNamesCache.slice();
   }
 
   /** stable identity of the ACTIVE configuration — the cconfiguration
@@ -503,10 +531,31 @@ export class Cproject {
     return v === 'true';
   }
 
-  /** enumerated value reduced to its last path segment: "...arch.rv32i" -> "rv32i" */
+  /**
+   * Enumerated choice id with its option-id prefix stripped.
+   *
+   * CDT/MRS store the choice as its FULL plugin id
+   * ("...option.c.compiler.std.gnu99"), so taking the last '.' segment is
+   * only correct for single-segment choices. Dotted choices exist —
+   * "iso9899.1994090" (C89/AMD1) became "1994090" and every consumer fell
+   * back to the gnu11 default (round16 P3-77). Strip the option's own
+   * superClass prefix (plus the CDT "option.base." infix form) instead, and
+   * keep the last-segment reduce only for values that name ANOTHER option's
+   * id (e.g. target.isa.base stores "...option.target.arch.rv32i").
+   */
   optionEnum(suffix: string): string | undefined {
-    const v = this.optionValue(suffix);
+    const opt = this.option(suffix);
+    if (!opt) return undefined;
+    const v = opt.attr('value');
     if (v === undefined) return undefined;
+    const sc = opt.attr('superClass');
+    if (sc) {
+      if (v.startsWith(sc + '.')) return v.slice(sc.length + 1);
+      // CDT/MRS sometimes store a choice under the BASE option id
+      // ("...option.base.<suffix>.<choice>") — mirror configView.readEnumInfo
+      const baseForm = sc.replace('.option.', '.option.base.');
+      if (baseForm !== sc && v.startsWith(baseForm + '.')) return v.slice(baseForm.length + 1);
+    }
     const segs = v.split('.');
     return segs[segs.length - 1];
   }
@@ -557,15 +606,20 @@ export class Cproject {
     // entriesConfig, NOT this.config: even a later configuration's model
     // reads the ACTIVE configuration's exclusion table (MRS rebuild-all
     // parity — preBuild.ts isExluced() hardcodes configurations[0])
-    const entries = this.entriesConfig.findAll((e) => e.name === 'entry' && e.attr('kind') === 'sourcePath');
-    return entries.map((element) => ({
-      name: element.attr('name') ?? '',
-      excluding: (element.attr('excluding') ?? '')
-        .split('|')
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0),
-      element,
-    }));
+    if (!this.sourceEntriesRaw) {
+      const entries = this.entriesConfig.findAll((e) => e.name === 'entry' && e.attr('kind') === 'sourcePath');
+      this.sourceEntriesRaw = entries.map((element) => ({
+        name: element.attr('name') ?? '',
+        excluding: (element.attr('excluding') ?? '')
+          .split('|')
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0),
+        element,
+      }));
+    }
+    // fresh objects/arrays per call: callers historically received a new
+    // model each time and some mutate excluding locally
+    return this.sourceEntriesRaw.map((e) => ({ name: e.name, excluding: [...e.excluding], element: e.element }));
   }
 
   /** ---- write accessors ---- */
@@ -585,9 +639,15 @@ export class Cproject {
    * gone; includeResource rebuilds it).
    */
   excludeResource(logicPath: string): void {
+    this.sourceEntriesRaw = undefined; // XML is about to change
     if (!logicPath.includes('/')) {
       const named = this.namedEntryEl(logicPath);
       if (named) {
+        // the entry's own excluding list is part of the folder's build
+        // state — keep it so includeResource can put the entry back exactly
+        // as it was (round16 P3-19: an EVT Startup entry that excludes one
+        // of its two startup_*.S files must not come back bare)
+        this.rememberRemovedEntryExcluding(logicPath, splitExcluding(named));
         named.parent?.removeChild(named);
         const root = this.rootEntryEl(true)!;
         const cur = splitExcluding(root);
@@ -613,28 +673,45 @@ export class Cproject {
    * excludeResource removed gets that entry BACK — MRS2 files pair such
    * folders with their own sourceEntry, and without it the leftover root
    * token would keep reading as a real exclusion.
+   *
+   * The root entry is PROJECT-root relative: only the full logic path may
+   * match there. The folder-relative spelling belongs to the named entry —
+   * applying it to the root entry stripped a DIFFERENT root file's token
+   * when the folder and the project root carried the same file name
+   * (round16 P3-18).
    */
   includeResource(logicPath: string): void {
+    this.sourceEntriesRaw = undefined; // XML is about to change
     const top = logicPath.includes('/') ? logicPath.slice(0, logicPath.indexOf('/')) : '';
     const rel = logicPath.includes('/') ? logicPath.slice(logicPath.indexOf('/') + 1) : logicPath;
     // folded compare (win32): the on-disk token may spell the path with a
     // different case than the logic path (MRS2 hand-written files do) —
     // literal matching left those tokens in place and "restore include"
     // reported success while the file stayed excluded
-    const variants = new Set([logicPath, logicPath + '/', rel, rel + '/'].map(foldName));
-    const isVariant = (t: string): boolean => variants.has(foldName(t));
+    const fullVariants = new Set([logicPath, logicPath + '/'].map(foldName));
+    const relVariants = new Set([logicPath, logicPath + '/', rel, rel + '/'].map(foldName));
+    const isVariant = (t: string, variants: Set<string>): boolean => variants.has(foldName(t));
     const rootEl = this.rootEntryEl(false);
-    const wasTopExcluded = !top && !!rootEl && splitExcluding(rootEl).some((tk) => foldName(tk) === foldName(logicPath) || foldName(tk) === foldName(logicPath + '/'));
-    const targets = [this.namedEntryEl(top), rootEl];
-    for (const entry of targets) {
+    const wasTopExcluded =
+      !top &&
+      !!rootEl &&
+      splitExcluding(rootEl).some((tk) => foldName(tk) === foldName(logicPath) || foldName(tk) === foldName(logicPath + '/'));
+    const targets: Array<[XElement | undefined, Set<string>]> = [
+      [this.namedEntryEl(top), relVariants],
+      [rootEl, fullVariants],
+    ];
+    for (const [entry, variants] of targets) {
       if (!entry) continue;
       const cur = splitExcluding(entry);
-      const next = cur.filter((t) => !isVariant(t));
+      const next = cur.filter((t) => !isVariant(t, variants));
       if (next.length !== cur.length) {
         setExcludingAttr(entry, next.join('|'));
       }
     }
-    if (wasTopExcluded && !this.namedEntryEl(logicPath)) {
+    // only a FOLDER gets its sourceEntry back: a root-level FILE was never a
+    // source root, and creating one for it made every later scan fail with
+    // ENOTDIR (round16 P2-1). A linked folder counts as a directory.
+    if (wasTopExcluded && !this.namedEntryEl(logicPath) && this.logicPathIsDirectory(logicPath)) {
       const wrap = this.sourceEntriesWrap(true)!;
       const el = new XElement('entry');
       // the exact shape MRS2 writes for a plain included folder (no
@@ -642,8 +719,168 @@ export class Cproject {
       el.setAttr('flags', 'VALUE_WORKSPACE_PATH|RESOLVED');
       el.setAttr('kind', 'sourcePath');
       el.setAttr('name', logicPath);
+      // put back the excluding list the removed entry carried (round16 P3-19)
+      const preserved = this.takeRemovedEntryExcluding(logicPath);
+      if (preserved?.length) setExcludingAttr(el, preserved.join('|'));
       wrap.append(el);
     }
+  }
+
+  /** true when the logic path names a linked folder or an existing real
+   *  directory — used to decide whether includeResource may synthesize a
+   *  sourceEntry (never for a plain file; round16 P2-1) */
+  private logicPathIsDirectory(logicPath: string): boolean {
+    for (const k of this.linkedFolders.keys()) {
+      if (foldName(k) === foldName(logicPath)) return true;
+    }
+    try {
+      return fs.statSync(path.join(this.projectRoot, logicPath)).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  /** Named sourceEntries removed by excludeResource carry an excluding list
+   *  that belongs to the folder's build state (EVT Startup keeps one of two
+   *  startup_*.S files this way). The Exclude and Include commands load the
+   *  project independently, so the instance map alone cannot bridge them —
+   *  the list is also kept in a small sidecar under .vscode/mrvc/
+   *  (round16 P3-19). */
+  private removedEntryExcluding = new Map<string, string[]>();
+
+  private removedEntriesFile(): string {
+    return path.join(this.projectRoot, '.vscode', 'mrvc', 'excluded-entries.json');
+  }
+
+  /** The sidecar path, only when the .vscode/mrvc chain is REAL directories
+   *  inside the project (round16 follow-up): a junction/symlink there would
+   *  make Exclude From Build write outside the project (the same containment
+   *  rule outputHistory/flashAck enforce). Undefined = skip the sidecar; the
+   *  instance map still bridges this session. */
+  private safeRemovedEntriesPath(create: boolean): string | undefined {
+    const root = path.resolve(this.projectRoot);
+    let rootReal: string;
+    try {
+      rootReal = fs.realpathSync.native(root);
+    } catch {
+      return undefined;
+    }
+    const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+    let cur = root;
+    for (const seg of ['.vscode', 'mrvc']) {
+      const next = path.join(cur, seg);
+      let st: fs.Stats | undefined;
+      try {
+        st = fs.lstatSync(next);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT' || !create) return undefined;
+        try {
+          fs.mkdirSync(next);
+        } catch (me) {
+          if ((me as NodeJS.ErrnoException).code !== 'EEXIST') return undefined;
+        }
+        try {
+          st = fs.lstatSync(next);
+        } catch {
+          return undefined;
+        }
+      }
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) return undefined;
+      try {
+        const real = fs.realpathSync.native(next);
+        if (foldName(real) !== foldName(rootReal) && !foldName(real).startsWith(foldName(rootPrefix))) return undefined;
+      } catch {
+        return undefined;
+      }
+      cur = next;
+    }
+    const file = path.join(cur, 'excluded-entries.json');
+    // the FILE itself must be a regular file inside the verified dir: a
+    // symlink (or a hardlink, nlink > 1) would make writeFileSync overwrite
+    // a file outside the project (round16 follow-up — the sibling
+    // `.vscode/mrvc` writers enforce the same rule)
+    try {
+      const st = fs.lstatSync(file);
+      if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) return undefined;
+      const realFile = fs.realpathSync.native(file);
+      const realDir = fs.realpathSync.native(cur);
+      const dirPrefix = realDir.endsWith(path.sep) ? realDir : realDir + path.sep;
+      if (!foldName(realFile).startsWith(foldName(dirPrefix))) return undefined;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+    }
+    return file;
+  }
+
+  /** tolerant sidecar read: absent/corrupt data must never block the edit —
+   *  the worst case is a recreated entry without its old excluding list */
+  private readRemovedEntries(): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    const file = this.safeRemovedEntriesPath(false);
+    if (!file) return out;
+    try {
+      const doc = JSON.parse(fs.readFileSync(file, 'utf-8')) as { entries?: unknown };
+      const entries = doc?.entries;
+      if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return out;
+      for (const [k, v] of Object.entries(entries as Record<string, unknown>)) {
+        if (!k || !Array.isArray(v)) continue;
+        const tokens = v.filter((t): t is string => typeof t === 'string' && t.length > 0);
+        if (tokens.length) out[k] = tokens;
+      }
+    } catch {
+      /* absent or unreadable/corrupt — instance memory still covers this session */
+    }
+    return out;
+  }
+
+  private writeRemovedEntries(entries: Record<string, string[]>): void {
+    const file = this.safeRemovedEntriesPath(true);
+    if (!file) return;
+    // keep the sidecar out of `git status` (best effort, like the other
+    // `.vscode/mrvc` metadata writers)
+    try {
+      ensureMrvcGitignoreEntries(fs.realpathSync.native(path.dirname(file)), ['excluded-entries.json']);
+    } catch {
+      /* best effort */
+    }
+    try {
+      // bounded: this file only bridges one Exclude → Include round trip;
+      // abandoned exclusions must not grow it without limit
+      const keys = Object.keys(entries);
+      for (const k of keys.slice(0, Math.max(0, keys.length - REMOVED_ENTRY_MAX))) delete entries[k];
+      fs.writeFileSync(file, JSON.stringify({ version: 1, entries }, null, '\t'), 'utf-8');
+    } catch {
+      /* best effort — instance memory still covers this session */
+    }
+  }
+
+  private rememberRemovedEntryExcluding(logicPath: string, excluding: string[]): void {
+    if (!excluding.length) return;
+    this.removedEntryExcluding.set(foldName(logicPath), excluding);
+    const entries = this.readRemovedEntries();
+    for (const k of Object.keys(entries)) {
+      if (foldName(k) === foldName(logicPath)) delete entries[k];
+    }
+    entries[logicPath] = excluding;
+    this.writeRemovedEntries(entries);
+  }
+
+  private takeRemovedEntryExcluding(logicPath: string): string[] | undefined {
+    const key = foldName(logicPath);
+    const fromMemory = this.removedEntryExcluding.get(key);
+    this.removedEntryExcluding.delete(key);
+    const entries = this.readRemovedEntries();
+    let fromDisk: string[] | undefined;
+    let changed = false;
+    for (const k of Object.keys(entries)) {
+      if (foldName(k) === key) {
+        fromDisk = entries[k];
+        delete entries[k];
+        changed = true;
+      }
+    }
+    if (changed) this.writeRemovedEntries(entries);
+    return fromMemory ?? fromDisk;
   }
 
   /** named sourceEntry of the top-level folder, else the root entry */
@@ -945,6 +1182,12 @@ export class Cproject {
   }
 
   save(): void {
+    // callers may have reordered/mutated the XML tree directly (configuration
+    // switch reorders cconfiguration elements in place); drop every derived
+    // cache so the next read reflects what is being written
+    this.sourceEntriesRaw = undefined;
+    this.configElementsCache = undefined;
+    this.configNamesCache = undefined;
     fs.writeFileSync(this.file, serializeXml(this.root), 'utf-8');
   }
 }
@@ -1014,4 +1257,31 @@ function guessValueType(suffix: string): string {
     return 'enumerated';
   }
   return 'boolean';
+}
+
+/**
+ * Validate a build identity field (`artifactName`, `outputPrefix`, `artifactExtension`)
+ * before saving or emitting makefiles. Returns an error message when invalid.
+ */
+export function validateBuildIdentityField(
+  field: 'artifactName' | 'outputPrefix' | 'artifactExtension',
+  value: string,
+  options?: { allowEmpty?: boolean; allowProjNameMacro?: boolean }
+): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return options?.allowEmpty ? undefined : `${field} must be a plain name segment — cannot be empty`;
+  }
+  if (field === 'artifactName' && options?.allowProjNameMacro && trimmed === '${ProjName}') {
+    return undefined;
+  }
+  // '=' joins the reject set: a make target/variable name cannot carry it
+  // ("a=b.elf: $(OBJS)" dies with "recipe commences before first target").
+  // The properties page and the MCP tools both accept only what this
+  // validator allows, so the character must be refused here too
+  // (round16 P2-2; makefile.ts keeps its own generator-side guard).
+  if (/[\\/\r\n\0`$;&|'"<>#:%=\s]/.test(trimmed)) {
+    return `${field} must be a plain name segment — no path separators, whitespace or make/shell metacharacters (got "${trimmed}")`;
+  }
+  return undefined;
 }

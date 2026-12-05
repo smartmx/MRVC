@@ -12,6 +12,7 @@ import * as path from 'path';
 import { fileURLToPath } from 'url';
 
 const require = createRequire(import.meta.url);
+const testEnv = require('./test-env.js');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DEVELOP_DIR = path.dirname(here);
 const outCore = path.join(DEVELOP_DIR, 'out', 'core');
@@ -19,19 +20,21 @@ const outCore = path.join(DEVELOP_DIR, 'out', 'core');
 const { findProjectRoots, findSolutionFiles } = require(path.join(outCore, 'discover.js'));
 const { Cproject } = require(path.join(outCore, 'cproject.js'));
 const { readProjectFile, linkedFolderMap } = require(path.join(outCore, 'projectFile.js'));
+const { serializeXml } = require(path.join(outCore, 'xml.js'));
 const { readTemplate } = require(path.join(outCore, 'templateFile.js'));
 const { scanSources, isLogicExcluded, exclusionFsPaths } = require(path.join(outCore, 'scan.js'));
 const { generateMakefiles } = require(path.join(outCore, 'makefile.js'));
 const { parseSolution } = require(path.join(outCore, 'solution.js'));
 const { scanChipDb, chipDbRoot } = require(path.join(outCore, 'chipdb.js'));
 
-const TEST = 'E:/Projects/MRS_VSCODE/TEST';
-const TREES = ['CH585EVT', 'CH32H417EVT', 'CH32V20xEVT', 'CH32V307EVT', 'CH587EVT']
-  .map((t) => path.join(TEST, t, 'EXAM'))
-  // local EVT checkouts (V<N>/EXAM layout, or the exam tree itself for
-  // CH32V307 V3_1) when the TEST copies are absent
-  .concat(['E:/WORK/CH585/V1_7/EXAM', 'E:/WORK/CH587/V1_1/EXAM', 'E:/WORK/CH32V307/V3_1'])
-  .filter((p) => fs.existsSync(p));
+// Every corpus comes from the shared environment contract; without any the
+// run ends as a documented SKIP further below. The family is kept alongside
+// the root: two trees can share a version directory name (CH32H417 and CH587
+// are both .../V1_0/EXAM), and a bare basename label would overwrite one
+// tree's summary with the other's.
+const TREES = ['CH585', 'CH32H417', 'CH32V20x', 'CH32V307', 'CH587']
+  .map((family) => ({ family, root: testEnv.evtRoot(family) }))
+  .filter((t) => !!t.root);
 
 const TC = {
   name: 'GCC12', dir: '', compilerC: 'riscv-wch-elf-gcc', compilerCpp: 'riscv-wch-elf-g++',
@@ -47,13 +50,8 @@ const warn = (msg) => { console.log('  WARN ' + msg); warnings++; };
 const scratch = path.join(DEVELOP_DIR, '.scratch', 'mass');
 
 // one chipdb scan for the whole run
-const MRS2 =
-  process.env.MRS2_HOME ||
-  ['C:/MounRiver/MounRiver_Studio2', 'D:/MounRiver/MounRiver_Studio2'].find((r) =>
-    fs.existsSync(path.join(r, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'manifest.json'))
-  ) ||
-  'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32';
-const MRS2_RES = MRS2.includes('resources') ? MRS2 : path.join(MRS2, 'resources', 'app', 'resources', 'win32');
+const MRS2 = testEnv.mrs('mrs2');
+const MRS2_RES = MRS2 ? path.join(MRS2, 'resources', 'app', 'resources', 'win32') : 'Z:/no-such-mrs2/resources/app/resources/win32';
 const chipDb = fs.existsSync(MRS2_RES) ? scanChipDb(chipDbRoot(MRS2_RES)) : { available: false, series: [] };
 
 let totalProjects = 0;
@@ -64,8 +62,8 @@ const perTree = {};
 fs.rmSync(scratch, { recursive: true, force: true });
 fs.mkdirSync(scratch, { recursive: true });
 
-for (const tree of TREES) {
-  const label = path.basename(path.dirname(tree));
+for (const { family, root: tree } of TREES) {
+  const label = `${family} ${path.basename(path.dirname(tree))}`;
   perTree[label] = { projects: 0, sources: 0, errors: 0 };
   console.log(`\n===== ${label} =====`);
   const roots = findProjectRoots(tree);
@@ -76,7 +74,8 @@ for (const tree of TREES) {
     const errsBefore = failures;
     try {
       // 1. .project parse + linked folders
-      const pf = readProjectFile(root);
+      // read-only on the real tree: never let the first-open repair rewrite it
+const pf = readProjectFile(root, { repair: false });
       const links = linkedFolderMap(pf);
       for (const [name, loc] of links) {
         if (!fs.existsSync(loc)) warn(`${rel}: linked folder "${name}" target missing (${loc})`);
@@ -128,7 +127,7 @@ for (const tree of TREES) {
       mirrorTree(root, mirror);
       // link targets live outside; rewrite them to a stub dir inside the mirror
       const stub = path.join(mirror, '__linkstub');
-      const pfMirror = readProjectFile(root);
+      const pfMirror = readProjectFile(root, { repair: false });
       for (const l of pfMirror.linkedResources) {
         if (l.type !== 2) continue;
         const d = path.join(stub, l.name);
@@ -169,8 +168,11 @@ for (const tree of TREES) {
 }
 
 function serializeMirror(pf) {
-  // minimal re-serialization is not needed — write the RAW bytes and patch links via a reload
-  return pf.raw;
+  // the mirror's linked locations were rewritten to the stub dirs — the
+  // document must actually be re-serialized or those edits are discarded
+  // (and every PARENT-N link resolves into the scratch tree -> stale-link
+  // refusals / silently skipped sources)
+  return serializeXml(pf.root);
 }
 function hashMakefiles(dir) {
   let h = '';

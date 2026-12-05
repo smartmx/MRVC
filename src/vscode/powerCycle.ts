@@ -15,8 +15,25 @@ import { MrsInstall } from '../core/toolchain';
 import { checkWCHLinkFirmware, linkSupportsPowerOutput, WlinkFirmwareCheck } from '../core/wlink';
 import { powerOutputRail } from '../core/powerState';
 import { writePowerAck, fingerprintPowerPlan } from '../core/flashAck';
-import { t } from '../core/i18n';
+import { getLanguage, t } from '../core/i18n';
+import { AcquireLinkLockResult, tryAcquireLinkLock } from '../core/linkLock';
 import { waitTaskProcess } from './taskRunner';
+
+export function describeLinkLockFailure(
+  lock: Extract<AcquireLinkLockResult, { acquired: false }>
+): { message: string; isBusy: boolean } {
+  if (lock.reason === 'held') {
+    const holder = lock.owner ? `${lock.owner}${lock.pid ? `, pid ${lock.pid}` : ''}` : '';
+    return {
+      isBusy: true,
+      message: holder ? t('linkOpBusyBy', holder) : t('linkOpBusy'),
+    };
+  }
+  return {
+    isBusy: false,
+    message: t('linkLockError', lock.lockPath, lock.error ?? lock.reason),
+  };
+}
 
 export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -172,7 +189,50 @@ async function runPowerPass(opts: {
     }
     vscode.window.showInformationMessage(t('powerRetry', String(attempt + 1), '2'));
     await sleep(500);
+    if (opts.token?.isCancellationRequested) return false;
   }
+}
+
+/** Why a power-off-adjacent flow stopped before the target was powered back
+ *  on. A genuine cancel keeps the dedicated cancel wording; 'failed' and
+ *  'aborted' must not claim the user cancelled (round16 P3 #41). */
+export type PowerRestoreReason = 'cancelled' | 'failed' | 'aborted';
+
+/** Short, user-visible wording of the reason — the generic restore templates
+ *  take it as {0}. */
+function restoreReasonText(reason: PowerRestoreReason): string {
+  const zh = getLanguage() === 'zh-cn';
+  if (reason === 'failed') return zh ? '操作失败' : 'operation failed';
+  if (reason === 'aborted') return zh ? '操作已中止' : 'operation aborted';
+  return zh ? '操作已取消' : 'operation cancelled';
+}
+
+/** Best-effort ON pass after a cancelled/failed power-off pre-pass so the
+ *  target is not left unpowered (round13 P3 #6). Never passes the cancelled token. */
+export async function restorePowerAfterCancel(
+  project: MrsProject,
+  install: MrsInstall,
+  cfg: vscode.WorkspaceConfiguration,
+  voltage: PowerVoltage,
+  reason: PowerRestoreReason = 'cancelled'
+): Promise<void> {
+  const notify = (restored: boolean): void => {
+    if (reason !== 'cancelled') {
+      const text = restoreReasonText(reason);
+      if (restored) vscode.window.showInformationMessage(t('powerRestoreAfterAbort', text, project.projectName));
+      else vscode.window.showWarningMessage(t('powerRestoreAfterAbortFailed', text, project.projectName));
+      return;
+    }
+    if (restored) vscode.window.showInformationMessage(t('powerCancelRestored', project.projectName));
+    else vscode.window.showWarningMessage(t('powerCancelStillOff', project.projectName));
+  };
+  const openocd = resolveOpenocd(cfg, install);
+  const boardCfg = selectBoardCfg(project, cfg);
+  if (!fs.existsSync(openocd) || !fs.existsSync(boardCfg)) {
+    notify(false);
+    return;
+  }
+  notify(await runPowerPass({ project, openocd, boardCfg, voltage, state: 'on' }));
 }
 
 /**
@@ -207,9 +267,18 @@ export async function powerOffBeforeDownload(
     vscode.window.showErrorMessage(t('openocdCfgNotFound', boardCfg));
     return null;
   }
-  if (!(await runPowerPass({ project, openocd, boardCfg, voltage, state: 'off', token }))) return null;
+  if (!(await runPowerPass({ project, openocd, boardCfg, voltage, state: 'off', token }))) {
+    // Even if OFF failed without explicit user cancel (e.g. unwritable log leaving verdict fail
+    // after OpenOCD already switched off the rail), always attempt ON restore so target does not stay dead.
+    // The wording follows the actual cause: a token cancel is a cancel, anything else a failure.
+    await restorePowerAfterCancel(project, install, cfg, voltage, token?.isCancellationRequested ? 'cancelled' : 'failed');
+    return null;
+  }
   await sleep(clampPowerOffDelay(cfg.get<number>('flash.powerOffDelayMs', 100)));
-  if (token?.isCancellationRequested) return null;
+  if (token?.isCancellationRequested) {
+    await restorePowerAfterCancel(project, install, cfg, voltage, 'cancelled');
+    return null;
+  }
   return voltage;
 }
 
@@ -223,9 +292,24 @@ export async function powerOffResetCmd(
   store: { active: MrsProject | null; setActive(project: MrsProject): void },
   item?: { project?: unknown }
 ): Promise<void> {
+  if (linkOpActive()) {
+    vscode.window.showWarningMessage(t('linkOpBusy'));
+    return;
+  }
+  const lock = tryAcquireLinkLock({ owner: 'vscode:powerOffReset' });
+  if (!lock.acquired) {
+    const info = describeLinkLockFailure(lock);
+    if (info.isBusy) vscode.window.showWarningMessage(info.message);
+    else vscode.window.showErrorMessage(info.message);
+    return;
+  }
   // ONE link operation across OFF → delay → ON: the rail switch QuickPick is
   // refused until the whole sequence ends, gaps included (round51 P3)
-  return runLinkOperation(() => powerOffResetInner(store, item));
+  try {
+    return await runLinkOperation(() => powerOffResetInner(store, item));
+  } finally {
+    lock.handle.release();
+  }
 }
 
 async function powerOffResetInner(
@@ -262,7 +346,14 @@ async function powerOffResetInner(
   const voltage: PowerVoltage = powerOutputRail();
   const delayMs = clampPowerOffDelay(cfg.get<number>('flash.powerOffDelayMs', 100));
   store.setActive(project);
-  if (!(await runPowerPass({ project, openocd, boardCfg, voltage, state: 'off' }))) return;
+  if (!(await runPowerPass({ project, openocd, boardCfg, voltage, state: 'off' }))) {
+    // The OFF command may already have switched the rail even though the pass
+    // was judged failed (unwritable log, missing marker): a target left dead
+    // is worse than one extra ON attempt — always try to restore and report
+    // the possible unpowered state (round16 P3 #40).
+    await restorePowerAfterCancel(project, install, cfg, voltage, 'failed');
+    return;
+  }
   await sleep(delayMs);
   if (!(await runPowerPass({ project, openocd, boardCfg, voltage, state: 'on' }))) return;
   // the MCP power tool's gate: a marker-verified MANUAL reset records the

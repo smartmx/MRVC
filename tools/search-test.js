@@ -21,11 +21,18 @@ const check = (name, cond) => {
 };
 
 const calls = [];
+const warnings = [];
 const vscodeStub = {
   commands: {
     executeCommand: async (id, args) => {
       calls.push({ id, args });
       return undefined;
+    },
+  },
+  window: {
+    showWarningMessage: (msg) => {
+      warnings.push(msg);
+      return Promise.resolve(undefined);
     },
   },
 };
@@ -151,6 +158,35 @@ try {
   const specialScope = searchInScope(projectSearchScope('C:\\EVT\\A,B', ['C:\\EVT\\LIB[1]']));
   check('escape: searchInScope emits forward slashes + class forms joined by bare commas', calls[calls.length - 1].args.filesToInclude === 'C:/EVT/A[,]B,C:/EVT/LIB[[]1[]]');
   void specialScope;
+
+  // 7b. round16 P3 #62: an UNBALANCED "{" leaves the splitter's brace state
+  //     open (it counts the `{` inside our `[{]` escape too), so every later
+  //     entry would be swallowed into one broken glob. The scope drops such
+  //     entries with a warning and still searches the safe ones.
+  {
+    // demonstrate the hazard with the verbatim splitter implementation
+    const hazard = pipelineSegments(escapeIncludeEntry('C:\\EVT\\A{B') + ',' + escapeIncludeEntry('C:\\EVT\\ok'));
+    check('brace: the real splitter merges a following entry after an unmatched "{"', hazard.length === 1, JSON.stringify(hazard));
+    calls.length = 0;
+    warnings.length = 0;
+    searchInScope(['C:\\EVT\\A{B', 'C:\\EVT\\ok']);
+    check('brace: unsafe scope skipped, safe scope still searched', calls.length === 1 && calls[0].args.filesToInclude === 'C:/EVT/ok', JSON.stringify(calls));
+    check('brace: the skip is explained in a warning', warnings.length === 1 && /unmatched "\{"/.test(warnings[0]), JSON.stringify(warnings));
+    // a BALANCED brace pair stays searchable (both escapes keep the state even)
+    calls.length = 0;
+    warnings.length = 0;
+    searchInScope(['C:\\EVT\\A{B}C']);
+    check(
+      'brace: a balanced pair still passes through escaped as classes',
+      calls.length === 1 && calls[0].args.filesToInclude === 'C:/EVT/A[{]B[}]C' && warnings.length === 0,
+      JSON.stringify({ calls, warnings })
+    );
+    // nothing safe to search -> do not open the Search view at all
+    calls.length = 0;
+    warnings.length = 0;
+    searchInScope(['C:\\EVT\\A{B']);
+    check('brace: all-unsafe scope does not open the search view', calls.length === 0 && warnings.length === 1, JSON.stringify({ calls, warnings }));
+  }
 
   // 8. round54 P3-1/P3-2 wiring: palette fallback + linkedFolder menu entry
   const fs = require('fs');

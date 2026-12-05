@@ -157,11 +157,15 @@ export async function copyProjectRelativePath(node: TreeNode): Promise<void> {
   // does not exist (${ProjName}/Shared/... vs the scanned ${ProjName}/Alias/...)
   // (round3 P2)
   const logic = nodeLogicPath(node);
-  if (!logic) {
+  // the project ROOT row keys on an EMPTY logic path — its CDT spelling is
+  // the bare ${ProjName} macro, so the "not in project" error was wrong for
+  // exactly the row package.json offers this command on (round16 P3 #44)
+  const isRoot = path.resolve(fsPath) === path.resolve(proj.root);
+  if (!logic && !isRoot) {
     vscode.window.showErrorMessage(t('relPathNoProject', path.basename(fsPath)));
     return;
   }
-  const text = `\${workspace_loc:/\${ProjName}/${logic}}`;
+  const text = logic ? `\${workspace_loc:/\${ProjName}/${logic}}` : '${workspace_loc:/${ProjName}}';
   await vscode.env.clipboard.writeText(text);
   vscode.window.setStatusBarMessage(`MRVC: ${text}`, 5000);
 }
@@ -183,7 +187,40 @@ export async function renameNode(node: TreeNode): Promise<void> {
   const newName = await vscode.window.showInputBox({
     prompt: t('renameKeyRestore', oldName),
     value: oldName,
-    validateInput: (v) => (!v || /[\\/:*?"<>|]/.test(v) ? t('invalidNameKey') : v === oldName ? undefined : fs.existsSync(path.join(path.dirname(node.fsPath!), v)) ? t('nameExists', v) : undefined),
+    validateInput: (v) => {
+      if (!v || /[\\/:*?"<>|]/.test(v)) return t('invalidNameKey');
+      if (v === oldName) return undefined;
+      const target = path.join(path.dirname(node.fsPath!), v);
+      // lstat, not existsSync: a DANGLING symlink/junction is an existing
+      // name whose stat() fails — existsSync would skip the duplicate check
+      // and the rename would replace the link (round16 follow-up).
+      let existing: fs.Stats | undefined;
+      try {
+        existing = fs.lstatSync(target);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return t('nameExists', v); // fail closed
+      }
+      if (existing) {
+        // The ONE allowed existing-target shape is a case-only rename of the
+        // SAME physical file (case-insensitive volumes): the new name must
+        // fold to the old one and both must resolve to one file. Everything
+        // else — a different file that only folds equal on a case-SENSITIVE
+        // volume, a dangling link, or a second link/hardlink to the same
+        // target under another name — is refused (round16 P3 #45 and its
+        // follow-up).
+        const caseOnly = v.toLowerCase() === oldName.toLowerCase();
+        let sameFile = false;
+        if (caseOnly) {
+          try {
+            sameFile = fs.realpathSync.native(target) === fs.realpathSync.native(node.fsPath!);
+          } catch {
+            sameFile = false;
+          }
+        }
+        if (!sameFile) return t('nameExists', v);
+      }
+      return undefined;
+    },
   });
   if (!newName || newName === oldName) return;
   try {
@@ -325,7 +362,15 @@ export async function flagFileCmd(_store: ProjectStore, item?: unknown): Promise
   );
   if (!pick) return;
   const cp = Cproject.load(node.project.root);
-  setMark(node.project.root, cp.linkedFolders, logic, pick.alias);
+  try {
+    setMark(node.project.root, cp.linkedFolders, logic, pick.alias);
+  } catch (e) {
+    // the mark file exists but is unreadable/corrupt: colorMarks refuses to
+    // rewrite it so the existing flags are not silently dropped (round16
+    // P3 #72) — surface that instead of a failed command
+    vscode.window.showErrorMessage(String(e instanceof Error ? e.message : e));
+    return;
+  }
   vscode.commands.executeCommand('mrvc.refreshTreeDecorations');
   vscode.window.setStatusBarMessage(t('flagApplied', path.basename(node.fsPath), pick.displayName), 4000);
 }
@@ -342,6 +387,12 @@ export async function clearFlagCmd(_store: ProjectStore, item?: unknown): Promis
   // there is nothing to clear and the user loses nothing
   if (!logic) return;
   const cp = Cproject.load(node.project.root);
-  clearMark(node.project.root, cp.linkedFolders, logic);
+  try {
+    clearMark(node.project.root, cp.linkedFolders, logic);
+  } catch (e) {
+    // corrupt mark file: refused rewrite (round16 P3 #72) — tell the user
+    vscode.window.showErrorMessage(String(e instanceof Error ? e.message : e));
+    return;
+  }
   vscode.commands.executeCommand('mrvc.refreshTreeDecorations');
 }

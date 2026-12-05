@@ -27,9 +27,10 @@ const check = (name, cond, detail) => {
   if (!cond) failures++;
 };
 
-const { objectTargetFor, singleFileMakeArg, generateMakefiles } = require('../out/core/makefile.js');
+const { objectTargetFor, singleFileMakeArg, singleFileSpawnArg, generateMakefiles } = require('../out/core/makefile.js');
 const { Cproject } = require('../out/core/cproject.js');
 const { classifySourceExt, SOURCE_WATCHER_GLOB } = require('../out/core/scan.js');
+const testEnv = require('./test-env.js');
 
 // ---------- 0a. watcher glob covers every spelling the classifier accepts ----------
 // (0.3.4 review P3-1: .cp/.c++ built and scanned but never watched)
@@ -100,17 +101,19 @@ check('arg(posix): space target one argument', singleFileMakeArg('Core A/b.o', '
 check('arg(posix): $ stays literal inside single quotes', singleFileMakeArg('Core$x/main.o', 'posix').arg === `'Core$x/main.o'`);
 check('arg(posix): embedded single quote is escaped', singleFileMakeArg("Core'b.o", 'posix').arg === `'Core'\\''b.o'`);
 
+// ---------- 2a. singleFileSpawnArg (direct spawn without shell, round13 P2 #2) ----------
+check('spawnArg: keeps plain goal unquoted', singleFileSpawnArg('APP/main.o').arg === 'APP/main.o');
+check('spawnArg: does not double %', singleFileSpawnArg('Pct%1/e.o').arg === 'Pct%1/e.o');
+check('spawnArg: preserves quotes/spaces literally without wrapping', singleFileSpawnArg('Core A/b.o').arg === 'Core A/b.o');
+check('spawnArg: refuses empty, leading dash, or newline', singleFileSpawnArg('').error === 'invalid' && singleFileSpawnArg('-j4').error === 'invalid' && singleFileSpawnArg('a\nb.o').error === 'invalid');
+check('round14 #5: makeArg & spawnArg reject = variable assignment', singleFileMakeArg('foo=bar.o', 'win32').error === 'invalid' && singleFileMakeArg('foo=bar.o', 'posix').error === 'invalid' && singleFileSpawnArg('foo=bar.o').error === 'invalid');
+
 // ---------- 2b. REAL wrapper + REAL make (Windows) ----------
 // The old helper's single-quoted target survived only as a string assertion;
 // cmd.exe passed the quotes through and make failed with "No rule". These
 // targets exercise the four shell hazards end to end through the same
 // launcher/tee wrapper the extension runs. SKIP when no MRS make exists.
-const makeCandidates = [
-  'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/others/Build_Tools/Make/bin/make.exe',
-  'D:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/others/Build_Tools/Make/bin/make.exe',
-  'C:/MounRiver/MounRiver_Studio3/resources/app/resources/win32/others/Build_Tools/Make/bin/make.exe',
-];
-const realMake = makeCandidates.find((p) => fs.existsSync(p));
+const realMake = testEnv.make('mrs2') ?? testEnv.make('mrs3');
 if (process.platform !== 'win32' || !realMake) {
   console.log('SKIP  2b. real wrapper make (win32 + MRS make required)');
 } else {
@@ -256,8 +259,8 @@ if (process.platform !== 'win32' || !realMake) {
   // incremental: a .d that names a NEWER header must trigger the recipe.
   // make -n prints it without needing a compiler. Without the include make
   // answers "'src/a.o' is up to date." and the object goes stale.
-  const make = 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/others/Build_Tools/Make/bin/make.exe';
-  if (process.platform === 'win32' && fs.existsSync(make)) {
+  const make = testEnv.make('mrs2') ?? testEnv.make('mrs3');
+  if (process.platform === 'win32' && make && fs.existsSync(make)) {
     const now = Date.now() / 1000;
     const touch = (p, t) => fs.utimesSync(p, t, t);
     for (const [src, obj, dep] of [
@@ -295,9 +298,7 @@ if (process.platform !== 'win32' || !realMake) {
 }
 
 // ---------- 3. pipeline: generated subdir.mk contains the named rule ----------
-const LED_PROJ = ['F:/CH585/EVT/V1_2/EXAM/LED', 'E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM/LED', 'E:/WORK/CH585/V1_7/EXAM/LED'].find((p) =>
-  fs.existsSync(path.join(p, '.cproject'))
-);
+const LED_PROJ = testEnv.evtProject('CH585', 'LED');
 if (LED_PROJ) {
   const scratch = path.join(__dirname, '..', '.scratch', 'compilefile');
   fs.rmSync(scratch, { recursive: true, force: true });

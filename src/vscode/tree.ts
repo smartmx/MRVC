@@ -577,9 +577,15 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<TreeNode> {
             !linkedNames.has(foldPathOnPlatform(e.name)) &&
             !removedRoot.has(foldPathOnPlatform(e.name))
         )
-        .map((e) => ({ e, full: path.join(proj.root, e.name) }))
+        .map((e) => {
+          const full = path.join(proj.root, e.name);
+          // decorate once: the comparator used to re-evaluate the exclusion
+          // model for BOTH operands on every comparison (O(k log k) full
+          // model builds per render; round16 perf P1)
+          return { e, full, excluded: isNodeExcluded(full) };
+        })
         .sort((a, b) => {
-          const ex = (isNodeExcluded(a.full) ? 1 : 0) - (isNodeExcluded(b.full) ? 1 : 0);
+          const ex = (a.excluded ? 1 : 0) - (b.excluded ? 1 : 0);
           return ex || a.e.name.localeCompare(b.e.name);
         })
         .map(({ e, full }) =>
@@ -601,9 +607,15 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<TreeNode> {
       // .launch) stay hidden; excluded ones sink below the included ones
       const rootFiles = entries
         .filter((e) => e.isFile() && !e.name.startsWith('.') && !/\.(wvproj|template|launch)$/i.test(e.name) && !removedRoot.has(foldPathOnPlatform(e.name)))
-        .map((e) => ({ e, full: path.join(proj.root, e.name) }))
+        .map((e) => {
+          const full = path.join(proj.root, e.name);
+          // decorate once: the comparator used to re-evaluate the exclusion
+          // model for BOTH operands on every comparison (O(k log k) full
+          // model builds per render; round16 perf P1)
+          return { e, full, excluded: isNodeExcluded(full) };
+        })
         .sort((a, b) => {
-          const ex = (isNodeExcluded(a.full) ? 1 : 0) - (isNodeExcluded(b.full) ? 1 : 0);
+          const ex = (a.excluded ? 1 : 0) - (b.excluded ? 1 : 0);
           return ex || a.e.name.localeCompare(b.e.name);
         })
         .map(({ e, full }) => this.cached(new TreeNode('file', e.name, vscode.TreeItemCollapsibleState.None, full, proj)));
@@ -660,23 +672,24 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<TreeNode> {
       }
       // excluded-from-build resources (files and folders) sort last, so the
       // compiled sources stay grouped at the top; dirs before files, then by name
-      // logic paths under a LINK row key on the link's logic root (round2 P2:
-      // logicPathOf resolves a root-internal link target to the physical name)
-      const logicOfPath = (fsPath: string): string | undefined => {
-        if (el.linkedName) {
-          const rel = path.relative(el.fsPath!, fsPath);
-          return [el.linkedName, ...rel.split(path.sep)].join('/');
-        }
-        return proj.logicPathOf(fsPath);
-      };
+      // logic paths under a LINK row resolve through the PROJECT-level
+      // linkedResources table (the canonical absolute target) — never by
+      // prefixing the CURRENT row: a deep row whose rendered prefix was lost
+      // or re-spelled computed a token the scanner had not written, so the
+      // exclusion state (and Remove below) missed the node (round16 P3 #46)
+      const logicOfPath = (fsPath: string): string | undefined =>
+        nodeLogicPath({ fsPath, project: proj, linkedName: el.linkedName });
       const isNodeExcluded = (fsPath: string): boolean => {
         const logic = logicOfPath(fsPath);
         return !!logic && isLogicExcluded(proj.cproject, logic);
       };
       // logically-removed entries under THIS folder are invisible (folded:
       // hand-edited or MRS-side filters sometimes spell names with a
-      // different case than the disk — round2 P3)
-      const parentLogic = toPosix(el.linkedName ?? proj.logicPathOf(el.fsPath!) ?? '');
+      // different case than the disk — round2 P3). The key is the ROW's own
+      // logic path from the same project-level resolution: prefixing the link
+      // name mis-keyed nested folders (Alias/sub rows looked for parentLogic
+      // "Alias" while Remove wrote "Alias/sub", round16 P3 #46)
+      const parentLogic = toPosix(nodeLogicPath(el) ?? '');
       const parentLogicKey = foldPathOnPlatform(parentLogic);
       const removedHere = new Set(
         listRemovedResources(proj.root)
@@ -687,9 +700,12 @@ export class ProjectTreeProvider implements vscode.TreeDataProvider<TreeNode> {
         el,
         entries
           .filter((e) => !e.name.startsWith('.') && !removedHere.has(foldPathOnPlatform(e.name)))
-          .map((e) => ({ e, full: path.join(el.fsPath!, e.name) }))
+          .map((e) => {
+            const full = path.join(el.fsPath!, e.name);
+            return { e, full, excluded: isNodeExcluded(full) };
+          })
           .sort((a, b) => {
-            const ex = (isNodeExcluded(a.full) ? 1 : 0) - (isNodeExcluded(b.full) ? 1 : 0);
+            const ex = (a.excluded ? 1 : 0) - (b.excluded ? 1 : 0);
             if (ex) return ex;
             if (a.e.isDirectory() !== b.e.isDirectory()) return a.e.isDirectory() ? -1 : 1;
             return a.e.name.localeCompare(b.e.name);

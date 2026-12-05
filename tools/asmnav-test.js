@@ -25,6 +25,7 @@ const {
   extractAsmCursorTarget,
   findLocalAsmDefinitions,
   findLinkerScriptSymbol,
+  resolveIncludeDir,
   resolveIncludeFile,
   rankWorkspaceSymbolCandidates,
 } = require('../out/core/asmNav.js');
@@ -77,6 +78,44 @@ check('block: code after the closer is not masked', isInBlockComment(bannerOne, 
 const bannerMulti = ['/*', ' * main lives here', ' */', 'call main'].join('\n');
 check('block: a banner opened by an EARLIER line masks inner words', isInBlockComment(bannerMulti, bannerMulti.indexOf('lives')) === true);
 check('block: code after the multi-line banner is clean', isInBlockComment(bannerMulti, bannerMulti.lastIndexOf('main')) === false);
+
+// round16 #52: strings and line comments are skipped, block comments do NOT
+// nest — a stray `/*` in a string/comment must not silence the rest of the file
+{
+  const strDoc = ['  .string "src/*.c"', 'call main'].join('\n');
+  check('block: `/*` inside a quoted string does not open a comment', isInBlockComment(strDoc, strDoc.lastIndexOf('main')) === false);
+  const lineDoc = ['// glob src/*.c', 'call main'].join('\n');
+  check('block: `/*` inside a `//` comment does not open a comment', isInBlockComment(lineDoc, lineDoc.lastIndexOf('main')) === false);
+  const hashDoc = ['# glob src/*.c', 'call main'].join('\n');
+  check('block: `/*` inside a `#` comment does not open a comment', isInBlockComment(hashDoc, hashDoc.lastIndexOf('main')) === false);
+  const dirDoc = ['#define GLOB "src/*.c"', 'call main'].join('\n');
+  check('block: `/*` inside a string on a cpp directive line does not open a comment', isInBlockComment(dirDoc, dirDoc.lastIndexOf('main')) === false);
+  const nestedDoc = ['/* outer /* inner */', 'call main'].join('\n');
+  check('block: block comments are not nestable (the first `*/` closes)', isInBlockComment(nestedDoc, nestedDoc.lastIndexOf('main')) === false);
+  const openDoc = ['/* banner', 'call main'].join('\n');
+  check('block: a real unterminated banner still masks later lines', isInBlockComment(openDoc, openDoc.lastIndexOf('main')) === true);
+  const escDoc = ['  .string "a\\"/*b"', 'call main'].join('\n');
+  check('block: an escaped quote keeps the scanner inside the string', isInBlockComment(escDoc, escDoc.lastIndexOf('main')) === false);
+}
+
+// ---- round16 #53: -I dirs resolve with path.win32 semantics against the
+// BUILD directory (the makefile cwd), never the extension host cwd/current
+// drive — `C:inc` is drive-relative and `\inc` is root-relative
+{
+  const w = path.win32;
+  const same = resolveIncludeDir('C:inc', 'C:\\work\\proj\\obj');
+  check('incdir: C:inc on the build drive resolves under the build dir', same === w.normalize('C:\\work\\proj\\obj\\inc'), same);
+  const cross = resolveIncludeDir('C:inc', 'D:\\work\\proj\\obj');
+  check('incdir: C:inc on another drive resolves on that drive root (never host cwd)', cross === w.normalize('C:\\inc'), cross);
+  const rooted = resolveIncludeDir('\\inc', 'D:\\work\\proj\\obj');
+  check('incdir: \\inc resolves on the BUILD drive root', rooted === w.normalize('D:\\inc'), rooted);
+  const rel = resolveIncludeDir('inc', 'D:\\work\\proj\\obj');
+  check('incdir: an ordinary relative dir resolves under the build dir', rel === w.normalize('D:\\work\\proj\\obj\\inc'), rel);
+  const abs = resolveIncludeDir('E:\\sdk\\inc', 'D:\\work\\proj\\obj');
+  check('incdir: a fully qualified dir is kept', abs === w.normalize('E:\\sdk\\inc'), abs);
+  const fwd = resolveIncludeDir('C:inc', 'D:/work/obj');
+  check('incdir: forward-slash build dir spells the drive the same way', fwd === w.normalize('C:\\inc'), fwd);
+}
 
 // ---- local definitions (labels / .equ / #define / numeric)
 const doc = [

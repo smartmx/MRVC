@@ -102,4 +102,105 @@ const LIST = [
   check('state: a disposed listener is not called', events === 4);
 }
 
+{
+  // round16 P3 #63: two sdiPrintMonitorCmd invocations in the SAME tick used
+  // to pass the (terminal === undefined) guard together while SerialPort.list
+  // was pending, each building a pty+terminal — Stop could only dispose the
+  // second, leaving the first holding the COM port. vscode and serialport are
+  // stubbed through Module._load.
+  const NodeModule = require_('module');
+  const errors = [];
+  const terminals = [];
+  class Emitter {
+    constructor() {
+      this.listeners = [];
+      this.event = (cb) => {
+        const sub = {
+          dispose: () => {
+            this.listeners = this.listeners.filter((x) => x !== cb);
+          },
+        };
+        this.listeners.push(cb);
+        return sub;
+      };
+    }
+    fire(v) {
+      for (const cb of this.listeners.slice()) cb(v);
+    }
+    dispose() {
+      this.listeners = [];
+    }
+  }
+  const vscodeStub = {
+    EventEmitter: Emitter,
+    window: {
+      onDidCloseTerminal: () => ({ dispose() {} }),
+      createTerminal: (opts) => {
+        const term = {
+          opts,
+          shown: 0,
+          disposed: false,
+          show() {
+            this.shown++;
+          },
+          dispose() {
+            this.disposed = true;
+          },
+        };
+        terminals.push(term);
+        // the real Terminal calls Pseudoterminal.open() — that is where the
+        // monitor constructs the SerialPort (and claims the COM port)
+        if (opts && opts.pty && typeof opts.pty.open === 'function') opts.pty.open();
+        return term;
+      },
+      showErrorMessage: (m) => errors.push(m),
+      showWarningMessage: () => undefined,
+      showInformationMessage: () => undefined,
+      showQuickPick: async () => undefined,
+    },
+    workspace: {
+      getConfiguration: () => ({ get: (key, def) => (key === 'sdiPrint.port' ? '' : def) }),
+    },
+  };
+  let openPorts = 0;
+  class FakePort {
+    static async list() {
+      // the reported race: the second invocation landed while this awaited
+      await new Promise((r) => setTimeout(r, 30));
+      return [{ path: 'COM9', friendlyName: 'WCH-Link SERIAL (COM9)', vendorId: '1a86', productId: '8010' }];
+    }
+    constructor() {
+      this.isOpen = true;
+      openPorts++;
+      this.handlers = {};
+    }
+    on(ev, cb) {
+      (this.handlers[ev] = this.handlers[ev] || []).push(cb);
+      return this;
+    }
+    close() {
+      this.isOpen = false;
+      openPorts--;
+    }
+  }
+  const serialStub = { SerialPort: FakePort };
+  const originalLoad = NodeModule._load;
+  NodeModule._load = function (request, parent, isMain) {
+    if (request === 'vscode') return vscodeStub;
+    if (request === 'serialport') return serialStub;
+    return originalLoad.apply(this, arguments);
+  };
+  try {
+    const { sdiPrintMonitorCmd } = require_(path.join(DEVELOP_DIR, 'out', 'vscode', 'sdiMonitor.js'));
+    const first = sdiPrintMonitorCmd();
+    const second = sdiPrintMonitorCmd(); // same tick — must be a no-op
+    await Promise.all([first, second]);
+    check('monitor: two same-tick starts create ONE terminal', terminals.length === 1, `terminals=${terminals.length}`);
+    check('monitor: only one COM port is opened', openPorts === 1, `ports=${openPorts}`);
+    check('monitor: the collapsed second start reports no error', errors.length === 0, JSON.stringify(errors));
+  } finally {
+    NodeModule._load = originalLoad;
+  }
+}
+
 process.exit(failures ? 1 : 0);

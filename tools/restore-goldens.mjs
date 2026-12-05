@@ -10,7 +10,7 @@
  * legacy prefixes. Restores only the 29 default-golden files, then the
  * normal `npm run golden` verifies the restoration.
  *
- * Usage: node tools/restore-goldens.mjs
+ * Usage: node tools/restore-goldens.mjs <EXAM root of an ISOLATED copy>
  */
 import path from 'path';
 import fs from 'fs';
@@ -24,7 +24,13 @@ const { Cproject } = require(path.join(outCore, 'cproject.js'));
 const { generateMakefiles } = require(path.join(outCore, 'makefile.js'));
 const { linkedFolderMap, readProjectFile } = require(path.join(outCore, 'projectFile.js'));
 
-const EVT = 'F:/CH585/EVT/V1_2/EXAM';
+// NEVER default to a real tree: this tool overwrites obj/ goldens in place.
+// Always require an explicit CLI path to the target EXAM root.
+const EVT = process.argv[2];
+if (!EVT) {
+  console.error('usage: node tools/restore-goldens.mjs <EXAM root of an ISOLATED copy>');
+  process.exit(2);
+}
 const LEGACY = path.join(here, '..', '.goldens');
 const RESTORE = [
   { proj: path.join(EVT, 'FreeRTOS'), legacy: 'FreeRTOS' },
@@ -80,55 +86,59 @@ for (const { proj, legacy } of RESTORE) {
   const name = path.basename(proj);
   const scratch = path.join(scratchRoot, name);
   fs.rmSync(scratch, { recursive: true, force: true });
-  copyTree(proj, scratch);
-  // rewrite PARENT-N-PROJECT_LOC tokens exactly like golden-check does
-  const projFile = path.join(scratch, '.project');
-  let text = fs.readFileSync(projFile, 'utf-8');
-  for (const m of text.matchAll(/PARENT-(\d+)-PROJECT_LOC/g)) {
-    let base = proj;
-    for (let i = 0; i < Number(m[1]); i++) base = path.dirname(base);
-    text = text.split(m[0]).join(base.replace(/\\/g, '/'));
-  }
-  fs.writeFileSync(projFile, text, 'utf-8');
-
-  const cp = new Cproject(path.join(scratch, '.cproject'));
-  cp.linkedFolders = linkedFolderMap(readProjectFile(scratch));
-  generateMakefiles(cp, goldenTc, { headerTool: `MRS Version: ${ver}`, mrs2Style, autoMathLib });
-
-  // copy the regenerated obj files back over the destroyed goldens — the
-  // recipes embed the scratch's absolute paths (-T/-L into .scratch/<name>/),
-  // but the real goldens carry PROJECT-absolute paths (golden-check compares
-  // AFTER normalizing scratch -> project, so the baseline itself must hold
-  // the normalized form). Apply the same four-way rewrite here.
-  const genObj = path.join(scratch, 'obj');
-  const dstObj = path.join(proj, 'obj');
-  fs.mkdirSync(dstObj, { recursive: true });
-  const scratchFwd = scratch.replace(/\\/g, '/');
-  const projFwd = proj.replace(/\\/g, '/');
-  const lower = (s) => s.slice(0, 1).toLowerCase() + s.slice(1);
-  const normalize = (t) =>
-    t.split(scratchFwd).join(projFwd)
-      .split(lower(scratchFwd)).join(lower(projFwd))
-      .split(scratch).join(proj)
-      .split(lower(scratch)).join(lower(proj));
-  let n = 0;
-  const walk = (src, dst) => {
-    fs.mkdirSync(dst, { recursive: true });
-    for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
-      const s = path.join(src, ent.name);
-      const d = path.join(dst, ent.name);
-      if (ent.isDirectory()) {
-        walk(s, d);
-      } else {
-        // EVERY generated file under obj carries the embedded scratch paths
-        // (deep subdir.mk files too) — normalize at every depth (round5)
-        fs.writeFileSync(d, normalize(fs.readFileSync(s, 'utf-8')), 'utf-8');
-        n++;
-      }
+  try {
+    copyTree(proj, scratch);
+    // rewrite PARENT-N-PROJECT_LOC tokens exactly like golden-check does
+    const projFile = path.join(scratch, '.project');
+    let text = fs.readFileSync(projFile, 'utf-8');
+    for (const m of text.matchAll(/PARENT-(\d+)-PROJECT_LOC/g)) {
+      let base = proj;
+      for (let i = 0; i < Number(m[1]); i++) base = path.dirname(base);
+      text = text.split(m[0]).join(base.replace(/\\/g, '/'));
     }
-  };
-  walk(genObj, dstObj);
-  console.log(`restored ${name}: ver=${ver} style=${mrs2Style ? 'mrs2' : 'new'} math=${autoMathLib} files=${n}`);
+    fs.writeFileSync(projFile, text, 'utf-8');
+
+    const cp = new Cproject(path.join(scratch, '.cproject'));
+    cp.linkedFolders = linkedFolderMap(readProjectFile(scratch));
+    generateMakefiles(cp, goldenTc, { headerTool: `MRS Version: ${ver}`, mrs2Style, autoMathLib });
+
+    // copy the regenerated obj files back over the destroyed goldens — the
+    // recipes embed the scratch's absolute paths (-T/-L into .scratch/<name>/),
+    // but the real goldens carry PROJECT-absolute paths (golden-check compares
+    // AFTER normalizing scratch -> project, so the baseline itself must hold
+    // the normalized form). Apply the same four-way rewrite here.
+    const genObj = path.join(scratch, 'obj');
+    const dstObj = path.join(proj, 'obj');
+    fs.mkdirSync(dstObj, { recursive: true });
+    const scratchFwd = scratch.replace(/\\/g, '/');
+    const projFwd = proj.replace(/\\/g, '/');
+    const lower = (s) => s.slice(0, 1).toLowerCase() + s.slice(1);
+    const normalize = (t) =>
+      t.split(scratchFwd).join(projFwd)
+        .split(lower(scratchFwd)).join(lower(projFwd))
+        .split(scratch).join(proj)
+        .split(lower(scratch)).join(lower(proj));
+    let n = 0;
+    const walk = (src, dst) => {
+      fs.mkdirSync(dst, { recursive: true });
+      for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
+        const s = path.join(src, ent.name);
+        const d = path.join(dst, ent.name);
+        if (ent.isDirectory()) {
+          walk(s, d);
+        } else {
+          // EVERY generated file under obj carries the embedded scratch paths
+          // (deep subdir.mk files too) — normalize at every depth (round5)
+          fs.writeFileSync(d, normalize(fs.readFileSync(s, 'utf-8')), 'utf-8');
+          n++;
+        }
+      }
+    };
+    walk(genObj, dstObj);
+    console.log(`restored ${name}: ver=${ver} style=${mrs2Style ? 'mrs2' : 'new'} math=${autoMathLib} files=${n}`);
+  } finally {
+    // remove ONLY this project's own scratch dir — never wipe the shared .scratch root
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
 }
-fs.rmSync(scratchRoot, { recursive: true, force: true });
 console.log('done — verify with: npm run golden');

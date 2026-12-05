@@ -5,6 +5,7 @@
  */
 const path = require('path');
 const fs = require('fs');
+const testEnv = require('./test-env.js');
 
 let failures = 0;
 const check = (name, cond) => {
@@ -16,26 +17,22 @@ const { resolveMrsTools } = require('../out/core/mrsTools.js');
 
 // prefer an env override, then the common install roots — lets the
 // real-install assertions run on any machine with MRS2 installed
-const MRS2_ROOT =
-  process.env.MRS2_HOME ||
-  ['C:/MounRiver/MounRiver_Studio2', 'D:/MounRiver/MounRiver_Studio2'].find((r) =>
-    fs.existsSync(path.join(r, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'manifest.json'))
-  );
-const WIN32 = MRS2_ROOT ? `${MRS2_ROOT}/resources/app/resources/win32` : 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32';
-const asInstall = (root, win32) => ({
+const MRS2_ROOT = testEnv.mrs('mrs2');
+const RES2 = MRS2_ROOT ? testEnv.resourcesDir(MRS2_ROOT) : '';
+const asInstall = (root, resDir) => ({
   root,
-  resourcesDir: win32.replace(/\//g, '\\'),
+  resourcesDir: path.normalize(resDir),
   kind: 'ide',
   components: '',
   makeBin: '',
   openocdExe: '',
   openocdCfg: '',
-  linkUtilityExe: process.platform === 'win32' ? path.join(win32, 'components', 'WCH', 'Others', 'SWDTool', 'default', 'WCH-LinkUtility.exe') : '',
+  linkUtilityExe: process.platform === 'win32' ? path.join(resDir, 'components', 'WCH', 'Others', 'SWDTool', 'default', 'WCH-LinkUtility.exe') : '',
   toolchains: [],
 });
 
-if (fs.existsSync(path.join(WIN32, 'components', 'WCH', 'manifest.json'))) {
-  const t = resolveMrsTools(asInstall(MRS2_ROOT, WIN32));
+if (process.platform === 'win32' && RES2 && fs.existsSync(path.join(RES2, 'components', 'WCH', 'manifest.json'))) {
+  const t = resolveMrsTools(asInstall(MRS2_ROOT, RES2));
   check('linkUtility resolved', !!t.linkUtility && fs.existsSync(t.linkUtility));
   check('ispStudio resolved (WchIspStudio.exe)', !!t.ispStudio && fs.existsSync(t.ispStudio) && /WchIspStudio\.exe$/.test(t.ispStudio));
   check('touchkeyTool resolved (WCHTouchKeyTool.exe)', !!t.touchkeyTool && fs.existsSync(t.touchkeyTool) && /WCHTouchKeyTool\.exe$/.test(t.touchkeyTool));
@@ -50,19 +47,21 @@ if (fs.existsSync(path.join(WIN32, 'components', 'WCH', 'manifest.json'))) {
 }
 
 // MRS3 — the component exists only there (env override, conventional roots, or
-// the dev machine's test copy)
-const MRS3_ROOT =
-  process.env.MRS3_HOME ||
-  ['C:/MounRiver/MounRiver_Studio3', 'D:/MounRiver/MounRiver_Studio3', 'F:/MyProjects/MRS2_VSCODE/MRS3/MounRiver_Studio3'].find((r) =>
-    fs.existsSync(path.join(r, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'manifest.json'))
-  );
+// the dev machine's test copy). GUI .exe tools only ship in Windows installs;
+// on Linux/macOS resolveMrsTools degrades to empty strings.
+const MRS3_ROOT = testEnv.mrs('mrs3');
 if (MRS3_ROOT) {
-  const t3 = resolveMrsTools(asInstall(MRS3_ROOT, `${MRS3_ROOT}/resources/app/resources/win32`));
-  check(
-    'MRS3: WCHToolKit resolved (WCHToolKit.exe)',
-    !!t3.wchToolKit && fs.existsSync(t3.wchToolKit) && /WCHToolKit\.exe$/.test(t3.wchToolKit)
-  );
-  check('MRS3: the shared tools resolve there too', !!t3.ispStudio && !!t3.comTransmit && !!t3.hexBinStudio);
+  const res3 = testEnv.resourcesDir(MRS3_ROOT);
+  const t3 = resolveMrsTools(asInstall(MRS3_ROOT, res3));
+  if (process.platform === 'win32') {
+    check(
+      'MRS3: WCHToolKit resolved (WCHToolKit.exe)',
+      !!t3.wchToolKit && fs.existsSync(t3.wchToolKit) && /WCHToolKit\.exe$/.test(t3.wchToolKit)
+    );
+    check('MRS3: the shared tools resolve there too', !!t3.ispStudio && !!t3.comTransmit && !!t3.hexBinStudio);
+  } else {
+    check('MRS3 (POSIX): Windows GUI tool paths degrade cleanly to empty strings', Object.values(t3).every((v) => v === ''));
+  }
 } else {
   console.log('SKIP  real MRS3 installation not present');
 }

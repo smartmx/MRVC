@@ -180,6 +180,45 @@ function residue(root) {
   );
 }
 
+// ---- round16 P3 #39: an unreadable .template yields the structured stale gate ----
+{
+  const { checkFlashAck } = require('../out/core/flashAck.js');
+  const root = path.join(scratch, 'unreadable_template');
+  fs.mkdirSync(root, { recursive: true });
+  const tpl = path.join(root, '.template');
+  fs.writeFileSync(tpl, 'address=0x00000000\n');
+  const ack = writeFlashAck(root);
+  check('template: the receipt records the .template SHA-256', !!ack && typeof ack.templateHash === 'string' && ack.templateHash.length === 64, JSON.stringify(ack));
+  const gateOk = checkFlashAck(root);
+  check('template: an unchanged .template passes the gate', gateOk.ok === true, JSON.stringify(gateOk));
+  const origRead = fs.readFileSync;
+  fs.readFileSync = function (file, ...rest) {
+    if (path.resolve(String(file)) === path.resolve(tpl)) {
+      const e = new Error('EACCES: permission denied, open the template');
+      e.code = 'EACCES';
+      throw e;
+    }
+    return origRead.call(fs, file, ...rest);
+  };
+  let gate;
+  try {
+    gate = checkFlashAck(root);
+  } catch (e) {
+    gate = { threw: String((e && e.message) || e) };
+  } finally {
+    fs.readFileSync = origRead;
+  }
+  check(
+    'template: unreadable .template gives the structured stale gate, never a raw fs error',
+    gate && gate.ok === false && gate.reason === 'stale' && /could not be read/.test(gate.message) && /EACCES/.test(gate.message),
+    JSON.stringify(gate)
+  );
+  // the read failure is transient: once the file is readable again the same
+  // receipt passes — the gate never had to be re-recorded
+  const gateAgain = checkFlashAck(root);
+  check('template: the gate recovers once the file is readable again', gateAgain.ok === true, JSON.stringify(gateAgain));
+}
+
 try {
   fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 } catch {

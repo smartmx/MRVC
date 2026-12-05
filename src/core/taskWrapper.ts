@@ -156,7 +156,11 @@ export function buildTeeScript(spec: BuildWrapperSpec, buildCmd: string, dryCmd:
     `function Invoke-Make([string]$cmd, [bool]$echo) {\n` +
     `  $psi = New-Object System.Diagnostics.ProcessStartInfo\n` +
     `  $psi.FileName = $env:ComSpec\n` +
-    `  $psi.Arguments = '/d /c "' + $cmd + '"'\n` +
+    // doubled quotes: cmd's /c switches strip only the OUTER pair, so the
+    // phase script stays quoted — a %TEMP% path containing `& < > ( ) @ ^ |`
+    // is not split at `&` (round16 P3 #88; the single-quote form fails with
+    // "'C:\…\a' is not recognized as an internal or external command")
+    `  $psi.Arguments = '/d /c ""' + $cmd + '""'\n` +
     // Set-Location would NOT change the process working directory the child
     // inherits — WorkingDirectory is the one that does (the phase .cmd also
     // `cd /d`s; this keeps its cwd right even if it is ever run on its own)
@@ -232,17 +236,19 @@ export function buildPosixBuildScript(spec: BuildWrapperSpec): string {
     // absolute or Problems entries point outside the project (user report
     // 2026-11-24). sed prefixes the source root on the leading `../` for the
     // TERMINAL only: `tee` first writes the raw output into the record.
-    // `&` (sed replacement-special) and `|` (the delimiter) in the root are
-    // escaped.
+    // The root is handed to awk through the ENVIRONMENT (round16 P3 #91
+    // follow-up): sed cannot carry a path containing a newline (its script
+    // ends at the first one) and needs backslash/&-escaping; awk reads the
+    // value verbatim from ENVIRON and prefixes the leading `../` of the
+    // TERMINAL copy only (`tee` first writes the raw output into the
+    // record). The exit code below stays make's, not awk's.
     `srcRoot=\${PWD%/*}\n` +
-    `srcRoot=\${srcRoot//&/\\\\&}\n` +
-    `srcRoot=\${srcRoot//|/\\\\|}\n` +
     // (re-)create the record directory — a temp cleanup landing between
     // wrapper generation and launch must not kill the build
     `mkdir -p "$(dirname "$record")"\n` +
     (label ? `echo ${shQuote('MRS: ' + label)}\n` : '') +
     `rm -f "$record"\n` +
-    `${make} ${spec.makeArgs.join(' ')} 2>&1 | tee "$record" | sed "s|^\\.\\./|\${srcRoot}/|"\n` +
+    `${make} ${spec.makeArgs.join(' ')} 2>&1 | tee "$record" | MRVC_SRC_ROOT="$srcRoot" awk '{ if (substr($0,1,3)=="../") printf "%s/%s\\n", ENVIRON["MRVC_SRC_ROOT"], substr($0,4); else print }'\n` +
     `code=\${PIPESTATUS[0]}\n` +
     // success line (static libraries: terminal-only — see BuildWrapperSpec)
     (spec.doneLine ? `if [ "$code" -eq 0 ]; then echo ${shQuote(spec.doneLine)}; fi\n` : '') +

@@ -22,7 +22,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { parseXml, XElement } from './xml';
-import { Cproject } from './cproject';
+import { Cproject, configurationName } from './cproject';
 import { readTemplate, templateSet } from './templateFile';
 import { ADDRESS_RE } from './flash';
 import { danglingSourceEntries } from './scan';
@@ -44,11 +44,25 @@ export interface AuditFinding {
   fixable: boolean;
   /** the option id, for enum-value-missing repair lookup */
   optionId?: string;
+  /** display name of the configuration the finding belongs to (every
+   *  <cconfiguration> is audited, not only the active first one) */
+  configuration?: string;
+  /** file-order index of that configuration (0 = active) — repair uses it
+   *  to remove the option from the RIGHT block (round16 P3-55) */
+  configurationIndex?: number;
 }
 
 export interface AuditResult {
   findings: AuditFinding[];
 }
+
+/** XML 1.0 XMLDecl ::= '<?xml' VersionInfo EncodingDecl? SDDecl? S? '?>' —
+ *  the version is MANDATORY and comes first; only encoding (an EncName) and
+ *  standalone ("yes"/"no") may follow, in that order. `<?xml?>`, an
+ *  encoding-only declaration and `<?XML …?>` are all refused by standard
+ *  parsers (round16 P3-56). */
+const XML_DECL_RE =
+  /^<\?xml\s+version\s*=\s*(?:"1\.[0-9]+"|'1\.[0-9]+')(?:\s+encoding\s*=\s*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?\s*\?>$/;
 
 /** strict validation of the RAW source: the bundled parser is lenient by
  *  design (it must round-trip MRS's odd spellings for the editors), so
@@ -98,8 +112,14 @@ export function strictXmlStructureError(src: string, expectRoot: string): string
     const cp = ch.codePointAt(0)!;
     if (!isXmlChar(cp)) return `invalid XML character U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;
   }
+  // XML Name syntax in the ASCII subset MRS writes: a NameStartChar
+  // ([A-Za-z_:]) followed by name chars — an attribute NAME may not start
+  // with a digit (`<cproject 1b="2"/>` is refused by every strict parser).
+  // The empty-element tag is Name (S Attribute)* S? '/>' — whitespace before
+  // the closing '>' may only precede the '/', never sit between '/' and '>'
+  // (`<cproject / >` is invalid; round16 P3-56).
   const tokenRe =
-    /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<!DOCTYPE(?:[^>["']|"[^"]*"|'[^']*'|\[[\s\S]*?\])*>|<\?[\s\S]*?\?>|<\/([A-Za-z_][\w.:_-]*)\s*>|<([A-Za-z_][\w.:_-]*)((?:\s+[\w.:_-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)\s*>/g;
+    /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<!DOCTYPE(?:[^>["']|"[^"]*"|'[^']*'|\[[\s\S]*?\])*>|<\?[\s\S]*?\?>|<\/([A-Za-z_:][\w.:_-]*)\s*>|<([A-Za-z_:][\w.:_-]*)((?:\s+[A-Za-z_:][\w.:_-]*\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/g;
   const stack: string[] = [];
   let rootClosed = false;
   let pos = 0;
@@ -150,12 +170,21 @@ export function strictXmlStructureError(src: string, expectRoot: string): string
     const isFirst = firstToken;
     firstToken = false;
     if (token.startsWith('<?')) {
-      // a PI has a target Name and ends with '?>'; target "xml" (any case)
-      // IS the declaration — first token of the document only, never inside
-      // an element, never after the root. Other PIs are legal in the prolog,
-      // the epilog and element content.
+      // a PI has a target Name and ends with '?>'; a target folding to "xml"
+      // IS the declaration — it must be spelled lowercase, be the document's
+      // FIRST token and carry the real XMLDecl grammar (version required;
+      // `<?xml?>`, an encoding-only declaration and `<?XML …?>` are refused
+      // by standard parsers; round16 P3-56). Other PIs — including
+      // xml-stylesheet — are legal in the prolog, the epilog and content.
       if (!/^<\?[A-Za-z_][\w.:-]*(?:\s[\s\S]*?)?\?>$/.test(token)) return 'invalid processing instruction';
-      if (/^<\?xml(?:\s|\?>)/i.test(token) && !isFirst) return 'XML declaration is not at the start of the document';
+      const target = /^<\?([A-Za-z_][\w.:-]*)/.exec(token)?.[1] ?? '';
+      if (target.toLowerCase() === 'xml') {
+        if (target !== 'xml') return 'XML declaration target must be lowercase "xml"';
+        if (!isFirst) return 'XML declaration is not at the start of the document';
+        if (!XML_DECL_RE.test(token)) {
+          return 'invalid XML declaration (version="1.x" is required; only encoding and standalone may follow)';
+        }
+      }
       continue;
     }
     if (token.startsWith('<!DOCTYPE')) {
@@ -190,7 +219,7 @@ export function strictXmlStructureError(src: string, expectRoot: string): string
     // must be a valid reference — all of these are strict-parser rejections
     if (attrs) {
       const seen = new Set<string>();
-      for (const am of attrs.matchAll(/([\w.:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+      for (const am of attrs.matchAll(/([A-Za-z_:][\w.:_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
         const name = am[1];
         if (seen.has(name)) return `duplicate attribute "${name}" on <${openName}>`;
         seen.add(name);
@@ -328,25 +357,52 @@ export function auditProjectConfig(root: string): AuditResult {
           fixable: false,
         });
       }
-      for (const opt of cp.config.findAll((e) => e.name === 'option')) {
-        const id = opt.attr('id') ?? '';
-        const valueType = opt.attr('valueType');
-        const value = opt.attr('value');
-        if (valueType === 'enumerated' && value === undefined) {
-          findings.push({
-            code: 'enum-value-missing',
-            file: '.cproject',
-            detail: id.slice(id.lastIndexOf('.') + 1) || id,
-            fixable: true,
-            optionId: id,
-          });
-          continue;
+      // EVERY <cconfiguration>, not just the active (first) one: a broken
+      // option in a non-active configuration crashes MRS the moment that
+      // configuration is built, and "ReBuild All Configurations" walks all
+      // of them (round16 P3-55). Synthetic fixtures without <cconfiguration>
+      // keep the single resolved <configuration>.
+      const configs = cp.configurationElements.length ? cp.configurationElements : [cp.config];
+      const multi = configs.length > 1;
+      configs.forEach((cfgEl, configurationIndex) => {
+        let cfgName = '';
+        try {
+          cfgName = configurationName(cfgEl);
+        } catch {
+          cfgName = `#${configurationIndex}`;
         }
-        const isRvGcc = id.includes('.target.rvGcc.') || (opt.attr('superClass') ?? '').includes('.target.rvGcc');
-        if (isRvGcc && value !== undefined && !rvGccFormOk(value)) {
-          findings.push({ code: 'rvgcc-form', file: '.cproject', detail: `${id.slice(0, 48)}… value=${value}`, fixable: false });
+        // with several configurations the detail must say WHICH one, or two
+        // same-named findings are indistinguishable in the report
+        const where = multi ? `${cfgName}: ` : '';
+        for (const opt of cfgEl.findAll((e) => e.name === 'option')) {
+          const id = opt.attr('id') ?? '';
+          const valueType = opt.attr('valueType');
+          const value = opt.attr('value');
+          if (valueType === 'enumerated' && value === undefined) {
+            findings.push({
+              code: 'enum-value-missing',
+              file: '.cproject',
+              detail: where + (id.slice(id.lastIndexOf('.') + 1) || id),
+              fixable: true,
+              optionId: id,
+              configuration: cfgName,
+              configurationIndex,
+            });
+            continue;
+          }
+          const isRvGcc = id.includes('.target.rvGcc.') || (opt.attr('superClass') ?? '').includes('.target.rvGcc');
+          if (isRvGcc && value !== undefined && !rvGccFormOk(value)) {
+            findings.push({
+              code: 'rvgcc-form',
+              file: '.cproject',
+              detail: where + `${id.slice(0, 48)}… value=${value}`,
+              fixable: false,
+              configuration: cfgName,
+              configurationIndex,
+            });
+          }
         }
-      }
+      });
     }
   }
 
@@ -380,9 +436,26 @@ function backup(root: string, backupDir: string, basename: string): void {
   fs.copyFileSync(src, path.join(backupDir, basename));
 }
 
+let repairBackupSeq = 0;
+
+/** unique repair-backup directory stamp. The old one-second stamp let two
+ *  repairs within the same second share a directory, so the later backup
+ *  silently overwrote the earlier pre-write snapshot (round16 P3-76).
+ *  Milliseconds plus an in-process counter make the common case unique; the
+ *  caller additionally steps past an existing directory (another process). */
+function repairBackupStamp(): string {
+  const iso = new Date().toISOString().replace(/[-:T]/g, ''); // "20261203022745.123Z"
+  const ms = iso.slice(0, 14) + iso.slice(15, 18); // seconds + milliseconds
+  repairBackupSeq = (repairBackupSeq % 99999) + 1;
+  return `${ms}-${String(process.pid % 10000).padStart(4, '0')}-${String(repairBackupSeq).padStart(5, '0')}`;
+}
+
 export function repairProjectConfig(root: string, findings: AuditFinding[]): RepairOutcome {
-  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14) + '-' + String(process.pid % 10000).padStart(4, '0');
-  const backupDir = path.join(root, '.vscode', 'mrvc', 'repair-backup', stamp);
+  let backupDir = path.join(root, '.vscode', 'mrvc', 'repair-backup', repairBackupStamp());
+  for (let n = 1; fs.existsSync(backupDir); n++) {
+    backupDir = path.join(root, '.vscode', 'mrvc', 'repair-backup', `${repairBackupStamp()}-${n}`);
+  }
+
   const repairedFiles: string[] = [];
 
   // --- .cproject findings share one load → edit → save cycle
@@ -395,10 +468,31 @@ export function repairProjectConfig(root: string, findings: AuditFinding[]): Rep
     // findings the caller agreed to fix (v0.3.8 review H4; stale links have
     // their own explicit, counted repair path — repairLinkedResources)
     const cp = Cproject.load(root, { repairProject: false });
+    const configEls = cp.configurationElements.length ? cp.configurationElements : [cp.config];
     for (const f of cprojectFindings) {
       if (f.code !== 'enum-value-missing' || !f.optionId) continue;
-      const opt = cp.config.findAll((e) => e.name === 'option' && e.attr('id') === f.optionId)[0];
-      if (opt?.parent) opt.parent.removeChild(opt);
+      // repairs are per CONFIGURATION: a finding from a non-active
+      // configuration must be removed from ITS block, not from the active
+      // one (round16 P3-55). Address the block by its NAME first: the
+      // file-order index in a finding can be stale by the time the user
+      // confirms the repair (an external writer may have reordered the
+      // configurations — MRS and MCP setActive both move blocks to index 0),
+      // and option ids repeat across configurations, so a stale index would
+      // delete the id from a HEALTHY configuration (round16 follow-up).
+      const byName = f.configuration
+        ? configEls.find((el) => {
+            try {
+              return configurationName(el).toLowerCase() === f.configuration!.toLowerCase();
+            } catch {
+              return false;
+            }
+          })
+        : undefined;
+      const cfgEl = byName ?? configEls[f.configurationIndex ?? 0] ?? configEls[0];
+      const opt = cfgEl.findAll((e) => e.name === 'option' && e.attr('id') === f.optionId)[0];
+      // re-check the defect right before deleting: an external writer may
+      // have repaired (or replaced) the option while the user was deciding
+      if (opt?.parent && opt.attr('value') === undefined) opt.parent.removeChild(opt);
     }
     cp.save();
     repairedFiles.push('.cproject');

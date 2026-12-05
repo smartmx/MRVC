@@ -14,8 +14,10 @@
  * the companion action that makes the new mode effective.
  */
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { PowerVoltage, openocdLogArgs, transientOpenOcdFailure } from './flash';
+import { ensureMrvcGitignoreEntries, resolveContainedMetaDir } from './outputHistory';
 
 export interface PowerPassOptions {
   boardCfg: string;
@@ -67,32 +69,86 @@ export function clampPowerOffDelay(ms: number): number {
   return Math.min(10000, Math.max(0, Math.round(ms)));
 }
 
-/**
- * This attempt's `-l` target inside a build directory. Two real-world hazards
- * are handled here (round-11 P2-1 fix, extracted for direct FS testing in
- * round 12):
- *   - a never-compiled project has no build dir at all, and OpenOCD neither
- *     creates it nor fails — it exits 0 with NO log, so the pass would carry
- *     no evidence and the marker-based verdict reports failure. mkdir fixes it
- *     (an unwritable dir is tolerated: the missing log then fails the pass
- *     instead of crashing the command).
- *   - if the previous log cannot be deleted (indexer/AV holds the file), a
- *     per-attempt UNIQUE name is used instead — a STALE log must never
- *     classify a fresh attempt.
- * Containment: the resolved build dir must stay inside the project root (both
- * operands are code constants today; the check keeps future callers honest).
- */
-export function freshLogPath(root: string, buildDir: string, base: string, attempt: number): string {
-  const rootAbs = path.resolve(root);
-  const dir = path.resolve(buildDir);
-  if (dir !== rootAbs && !dir.startsWith(rootAbs + path.sep)) throw new Error('power log path escaped the project root');
+/** where MRVC keeps its own power-pass session logs, relative to the project
+ *  root: NOT inside the build output directory (round16 P2 #6) — a log left
+ *  there made the output directory hold files the batch delete treats as
+ *  foreign, so `mrvc_delete_output` refused a directory MRVC itself had only
+ *  touched with these logs. */
+const POWER_LOG_DIR = ['.vscode', 'mrvc', 'power'] as const;
+/** `.vscode/mrvc/.gitignore` entry for the power log directory: these files
+ *  are MRVC's own session evidence, never project content (round16 follow-up:
+ *  they used to show up in `git status`). */
+const POWER_IGNORE_ENTRIES = ['power/'] as const;
+
+/** a private temp log file when the project's metadata chain cannot be
+ *  trusted (junction/symlink/unwritable): the power pass still gets its
+ *  evidence marker without mkdir/rm/write ever touching the hostile path. */
+function tempPowerLogPath(base: string, attempt: number): string {
+  const dir = path.join(os.tmpdir(), 'mrvc-power');
   try {
     fs.mkdirSync(dir, { recursive: true });
   } catch {
-    // unwritable build dir: the session then writes no log and the marker
-    // evidence fails the pass — never crash the command here
+    /* the caller's log write then fails and the pass reports no evidence */
   }
+  return path.join(dir, `${base}.${process.pid}-${attempt}-${Date.now().toString(36)}.log`);
+}
+
+/**
+ * This attempt's `-l` target under `<root>/.vscode/mrvc/power/`. Two
+ * real-world hazards are handled here (round-11 P2-1 fix, extracted for
+ * direct FS testing in round 12):
+ *   - a first run (or a never-compiled project) has no metadata dir at all,
+ *     and OpenOCD neither creates it nor fails — it exits 0 with NO log, so
+ *     the pass would carry no evidence and the marker-based verdict reports
+ *     failure. mkdir fixes it (an unwritable dir is tolerated: the missing
+ *     log then fails the pass instead of crashing the command).
+ *   - if the previous log cannot be deleted (indexer/AV holds the file), a
+ *     per-attempt UNIQUE name is used instead — a STALE log must never
+ *     classify a fresh attempt.
+ * Containment: the metadata chain is validated with the SAME per-segment
+ * lstat/realpath guards the `.vscode/mrvc` history files use — a junction or
+ * symlink there must never let MRVC create/delete/write outside the project
+ * (round16 follow-up). When the chain is hostile (or cannot be created) the
+ * log falls back to a private temp directory, so the pass itself still runs.
+ */
+export function freshLogPath(root: string, buildDir: string, base: string, attempt: number): string {
+  const rootAbs = path.resolve(root);
+  // the build dir is no longer where the log lands, but a caller that hands
+  // us one outside the project is still a bug worth surfacing
+  const buildAbs = path.resolve(buildDir);
+  if (buildAbs !== rootAbs && !buildAbs.startsWith(rootAbs + path.sep)) throw new Error('power log path escaped the project root');
+  let realDir: string | undefined;
+  try {
+    realDir = resolveContainedMetaDir(rootAbs, POWER_LOG_DIR, true);
+  } catch {
+    realDir = undefined;
+  }
+  if (!realDir) return tempPowerLogPath(base, attempt);
+  // ignore file is best effort: never block the power pass on it
+  try {
+    ensureMrvcGitignoreEntries(path.dirname(realDir), POWER_IGNORE_ENTRIES);
+  } catch {
+    /* best effort */
+  }
+  // the chain is link-free now, so the LOGICAL path addresses the same tree
+  // (keeping the caller's project spelling — an SMB realpath is a UNC path)
+  const dir = path.join(rootAbs, ...POWER_LOG_DIR);
   const primary = path.join(dir, `${base}.log`);
+  try {
+    // the FILE itself must be a regular file as well: a symlink named
+    // `<base>.log` would redirect the rm/write outside the project, and a
+    // hardlink (nlink > 1) would let the write reach another name
+    const st = fs.lstatSync(primary);
+    if (st.isSymbolicLink() || st.nlink > 1) return tempPowerLogPath(base, attempt);
+    if (st.isDirectory()) {
+      // an indexer/lock stand-in: a directory cannot be replaced by the log,
+      // so use a unique sibling name in the SAME (verified) directory
+      return path.join(dir, `${base}.${process.pid}-${attempt}-${Date.now().toString(36)}.log`);
+    }
+    if (!st.isFile()) return tempPowerLogPath(base, attempt);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return tempPowerLogPath(base, attempt);
+  }
   try {
     fs.rmSync(primary, { force: true });
     return primary;

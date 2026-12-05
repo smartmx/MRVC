@@ -10,6 +10,7 @@ import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 
 const require = createRequire(import.meta.url);
+const testEnv = require('./test-env.js');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const { Cproject } = require(path.join(here, '..', 'out', 'core', 'cproject.js'));
 const { generateMakefiles } = require(path.join(here, '..', 'out', 'core', 'makefile.js'));
@@ -18,11 +19,8 @@ const { locateInstall, selectToolchain } = require(path.join(here, '..', 'out', 
 const scratch = path.join(here, '..', '.scratch', 'define-test');
 fs.rmSync(scratch, { recursive: true, force: true });
 fs.mkdirSync(path.join(scratch, 'src'), { recursive: true });
-// real EVT tree: the dev-machine TEST copy, the F:/ layout, or the local
-// E:/WORK tree — first existing wins
-const LED_PROJ = ['F:/CH585/EVT/V1_2/EXAM/LED', 'E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM/LED', 'E:/WORK/CH585/V1_7/EXAM/LED'].find(
-  (p) => fs.existsSync(path.join(p, '.project'))
-);
+// real EVT tree resolved through the shared environment contract
+const LED_PROJ = testEnv.evtProject('CH585', 'LED');
 if (!LED_PROJ) {
   console.log('SKIP  define-test (no real LED tree found)');
   process.exit(0);
@@ -88,11 +86,11 @@ fs.writeFileSync(
 
 // regenerate makefiles and build with the real toolchain
 const cp2 = Cproject.load(scratch);
-const MRS2_ROOT =
-  process.env.MRS2_HOME ||
-  ['C:/MounRiver/MounRiver_Studio2', 'D:/MounRiver/MounRiver_Studio2'].find((r) =>
-    fs.existsSync(path.join(r, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'manifest.json'))
-  );
+const MRS2_ROOT = testEnv.mrs('mrs2');
+if (!MRS2_ROOT) {
+  console.log('SKIP  define-test: no MRS2 install found (set MRVC_TEST_MRS2)');
+  process.exit(0);
+}
 const install = locateInstall(MRS2_ROOT);
 const tc = selectToolchain(install, 'auto', cp2.rvGccVersion, cp2.storedPrefix);
 generateMakefiles(cp2, tc);

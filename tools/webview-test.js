@@ -8,11 +8,15 @@
 const Module = require('module');
 const path = require('path');
 const fs = require('fs');
+const testEnv = require('./test-env.js');
 
 // each createWebviewPanel() yields a FRESH panel (multi-session Properties):
 // `stubPanel` always points at the newest one, `panels` keeps every panel
 let stubPanel;
 const panels = [];
+// the Properties session panel of the main store (PROJ): its position in
+// `panels` is not stable — earlier fixtures create panels too
+let projPanel;
 const makePanel = () => {
   const p = {
     title: '',
@@ -52,7 +56,8 @@ const vscodeStub = {
   window: {
     createWebviewPanel: makePanel,
     showErrorMessage: () => undefined,
-    showInformationMessage: () => undefined,
+    // real VSCode returns a Thenable; announceInstallNotes chains .then on it
+    showInformationMessage: () => Promise.resolve(undefined),
     showWarningMessage: () => undefined,
     showOpenDialog: () => Promise.resolve([]),
     createOutputChannel: () => ({ appendLine() {}, show() {}, dispose() {} }),
@@ -63,6 +68,7 @@ const vscodeStub = {
     showQuickPick: () => Promise.resolve(undefined),
     showInputBox: () => Promise.resolve(undefined),
   },
+  ProgressLocation: { Notification: 15, Window: 10 },
   workspace: {
     // mrvc.mrs2InstallPath resolves to a real MRS2 install when one exists
     // on this machine (default C:\MounRiver otherwise) — the chip picker
@@ -72,9 +78,8 @@ const vscodeStub = {
     getConfiguration: () => ({
       get: (k, d) => {
         if (k === 'mrs2InstallPath') {
-          for (const c of [process.env.MRS2_HOME, 'C:\\MounRiver\\MounRiver_Studio2', 'D:\\MounRiver\\MounRiver_Studio2']) {
-            if (c && fs.existsSync(path.join(c, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'manifest.json'))) return c;
-          }
+          const found = testEnv.mrs('mrs2');
+          if (found) return found;
         }
         return d;
       },
@@ -82,9 +87,7 @@ const vscodeStub = {
         key: 'mrvc.' + k,
         globalValue:
           k === 'mrs2InstallPath'
-            ? [process.env.MRS2_HOME, 'C:\\MounRiver\\MounRiver_Studio2', 'D:\\MounRiver\\MounRiver_Studio2'].find(
-                (c) => c && fs.existsSync(path.join(c, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'manifest.json'))
-              )
+            ? testEnv.mrs('mrs2')
             : undefined,
         workspaceValue: undefined,
         workspaceFolderValue: undefined,
@@ -98,8 +101,39 @@ const vscodeStub = {
   commands: { registerCommand: () => ({ dispose() {} }), executeCommand: () => Promise.resolve() },
   tasks: {
     taskExecutions: [],
-    onDidEndTaskProcess: () => ({ dispose() {} }),
+    _endListeners: [],
+    onDidEndTaskProcess(cb) {
+      this._endListeners.push(cb);
+      return { dispose: () => { const i = this._endListeners.indexOf(cb); if (i >= 0) this._endListeners.splice(i, 1); } };
+    },
+    _fireEnd(exec, exitCode) {
+      for (const cb of [...this._endListeners]) cb({ execution: exec, exitCode });
+    },
     executeTask: () => Promise.resolve({ task: {}, terminate() {} }),
+  },
+  Task: class {
+    constructor(definition, scope, name, execution, problemMatchers) {
+      if (typeof scope === 'string') {
+        this.definition = definition;
+        this.name = scope;
+        this.source = name;
+        this.execution = execution;
+        this.problemMatchers = problemMatchers;
+      } else {
+        this.definition = definition;
+        this.scope = scope;
+        this.name = name;
+        this.source = execution;
+        this.execution = problemMatchers;
+      }
+    }
+  },
+  ProcessExecution: class {
+    constructor(processPath, args, options) {
+      this.process = processPath;
+      this.args = args;
+      this.options = options;
+    }
   },
   Uri: { file: (f) => ({ fsPath: f, with: () => ({}) }) },
   TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
@@ -141,26 +175,505 @@ const check = (name, cond, extra) => {
   if (!cond) failures++;
 };
 
-const PROJ = [
-  'F:/CH585/EVT/V1_2/EXAM/LED',
-  'E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM/LED',
-  'E:/WORK/CH585/V1_7/EXAM/LED',
-  // local EVT tree in this repo — keeps the render (and the linker-widget
-  // assertions below) from SKIPping on a machine without the CH585 trees
-  'F:/MyProjects/MRS2_VSCODE/CH394QEVT/CH394Q__DHCP_CLIENT',
-].find((p) => fs.existsSync(path.join(p, '.cproject')));
-if (!PROJ) {
-  console.log('SKIP  webview render (no real LED tree found)');
-  process.exit(0);
-}
-// build the stub store from the REAL project files so render() exercises
-// the genuine option model
-const { Cproject } = require(path.join(__dirname, '..', 'out', 'core', 'cproject.js'));
+const { Cproject, validateBuildIdentityField } = require(path.join(__dirname, '..', 'out', 'core', 'cproject.js'));
 const { readTemplate } = require(path.join(__dirname, '..', 'out', 'core', 'templateFile.js'));
 const { readProjectFile } = require(path.join(__dirname, '..', 'out', 'core', 'projectFile.js'));
-const realCp = Cproject.load(PROJ);
-const realTpl = readTemplate(PROJ);
-const realPf = readProjectFile(PROJ);
+const { syncableRows } = require('../out/vscode/syncPage.js');
+
+/** Drive the config-view confirm overlay: take its script VERBATIM out of
+ * the rendered HTML and run it against a fake DOM. The round16 P2-7 defect
+ * was a confirm that never resolved inside the sandboxed webview, so the
+ * test must observe the promises settle: clean → true without opening;
+ * Discard → true; Cancel/Escape → false; a superseding request resolves the
+ * earlier one false (round16 follow-up — text matching alone could not
+ * catch a settleConfirm bound to the wrong button/value). */
+async function driveConfirmOverlay(html) {
+  const start = html.indexOf('let confirmResolve = null;');
+  const end = html.indexOf('const rebaseAndFlash', start);
+  check('webview: confirm overlay block located', start >= 0 && end > start);
+  const handlers = {};
+  const dlg = { hidden: true, addEventListener: (ev, fn) => (handlers['dlg:' + ev] = fn) };
+  const msgEl = { textContent: '' };
+  const mkBtn = (name) => ({ addEventListener: (ev, fn) => (handlers[name + ':' + ev] = fn), focus() {} });
+  const okBtn = mkBtn('ok');
+  const cancelBtn = mkBtn('cancel');
+  const fakeDocument = {
+    getElementById: (id) =>
+      id === 'confirmdlg' ? dlg : id === 'confirmdmsg' ? msgEl : id === 'confirmdok' ? okBtn : id === 'confirmdcancel' ? cancelBtn : null,
+  };
+  let dirty = false;
+  const src = html.slice(start, end);
+  const api = new Function('document', 'pageDirty', `${src}; return { confirmDiscard, settleConfirm };`)(fakeDocument, () => dirty);
+  const cleanRes = await api.confirmDiscard('clean?');
+  check('webview: a clean page resolves true without opening the overlay', cleanRes === true && dlg.hidden === true);
+  dirty = true;
+  const discardP = api.confirmDiscard('discard?');
+  check('webview: dirty page opens the overlay with the message', dlg.hidden === false && msgEl.textContent === 'discard?');
+  handlers['ok:click']();
+  check('webview: Discard resolves true and closes the overlay', (await discardP) === true && dlg.hidden === true);
+  const cancelP = api.confirmDiscard('cancel?');
+  handlers['cancel:click']();
+  check('webview: Cancel resolves false and closes the overlay', (await cancelP) === false && dlg.hidden === true);
+  const escP = api.confirmDiscard('escape?');
+  handlers['dlg:keydown']({ key: 'Enter' });
+  check('webview: other keys leave the overlay open', dlg.hidden === false);
+  handlers['dlg:keydown']({ key: 'Escape' });
+  check('webview: Escape resolves false', (await escP) === false && dlg.hidden === true);
+  const first = api.confirmDiscard('first?');
+  const second = api.confirmDiscard('second?');
+  check('webview: a superseding request resolves the earlier one false', (await first) === false && dlg.hidden === false && msgEl.textContent === 'second?');
+  api.settleConfirm(true);
+  check('webview: the newer request still settles true', (await second) === true && dlg.hidden === true);
+}
+
+(async () => {
+  // ---- standalone webview & SyncPage assertions (run even without EVT LED tree) ----
+  {
+    const r14W = path.join(__dirname, '..', '.scratch', 'r14-webview-standalone');
+    fs.rmSync(r14W, { recursive: true, force: true });
+    fs.mkdirSync(r14W, { recursive: true });
+    fs.writeFileSync(path.join(r14W, '.project'), '<?xml version="1.0"?><projectDescription><name>S</name></projectDescription>');
+    fs.writeFileSync(
+      path.join(r14W, '.cproject'),
+      '<?xml version="1.0"?><cproject><cconfiguration id="x" name="obj"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="x" artifactName="S" name="obj"><folderInfo><toolChain superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release"><tool id="ilg.gnumcueclipse.managedbuild.cross.riscv.tool.c.linker.1" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.tool.c.linker"/></toolChain></folderInfo></configuration></storageModule></cconfiguration></cproject>'
+    );
+    fs.writeFileSync(path.join(r14W, '.template'), 'Series=CH32V30X\nMCU=CH32V307VCT6\nAddress=0x08000000\n');
+
+    // round13 P2 #4 + round14 #11: exported syncableRows aligns bool model defaults
+    const projS = {
+      root: r14W,
+      projectName: 'S',
+      projectDisplayName: 'S',
+      cproject: Cproject.load(r14W, { repairProject: false }),
+      projectFile: readProjectFile(r14W),
+      template: readTemplate(r14W),
+      toolchain: () => undefined,
+      logicPathOf: () => undefined,
+      reload() {
+        this.cproject = Cproject.load(r14W, { repairProject: false });
+      },
+      buildDir: path.join(r14W, 'obj'),
+      hexPath: path.join(r14W, 'obj', 'S.hex'),
+    };
+    const rows = syncableRows(projS);
+    const rowVal = (suf) => rows.find((r) => r.field.suffix === suf)?.value;
+    check('round13 P2 #4 / round14 #11: omitted createflash seeds "1"', rowVal('addtools.createflash') === '1', String(rowVal('addtools.createflash')));
+    check('round13 P2 #4 / round14 #11: omitted c.linker.gcsections seeds "1"', rowVal('c.linker.gcsections') === '1', String(rowVal('c.linker.gcsections')));
+    check('round13 P2 #4 / round14 #11: omitted createlisting & printsize align with Cproject default ("0")', rowVal('addtools.createlisting') === '0' && rowVal('addtools.printsize') === '0');
+
+    // round14 #8: ConfigView fieldHtml renders omitted createlisting & printsize UNCHECKED (aligns with readBool)
+    const standaloneStore = {
+      active: projS,
+      all: [projS],
+      onDidChange: () => ({ dispose() {} }),
+      get: (r) => (r === projS.root ? projS : undefined),
+      setActive() {},
+      // a BuildManager run suspends watcher-driven tree refreshes for the
+      // whole run; the stub has no watchers but needs the methods
+      suspendTreeRefresh() {},
+      resumeTreeRefresh() {},
+    };
+    const standaloneCtx = { subscriptions: [], extensionUri: { fsPath: path.join(__dirname, '..') } };
+    const viewS = new ConfigView(standaloneStore, standaloneCtx);
+    await viewS.show(projS);
+    const htmlS = stubPanel.webview.html;
+    const initS = viewS.initialFor(r14W);
+    const tagChecked = (key) => new RegExp(`<input[^>]*data-key="${key}"[^>]*checked`).test(htmlS);
+    check(
+      'round14 #8: Properties HTML renders omitted createlisting/printsize unchecked and createflash checked',
+      !tagChecked('lst') && !tagChecked('size') && tagChecked('flash') && initS?.get('lst') === '0' && initS?.get('size') === '0' && initS?.get('flash') === '1',
+      JSON.stringify({ lstInit: initS?.get('lst'), sizeInit: initS?.get('size'), flashInit: initS?.get('flash') })
+    );
+
+    // round14 #3: build identity validation in core & ConfigView Apply
+    check(
+      'round14 #3: validateBuildIdentityField validates dangerous identity strings and allows ProjName/empty when permitted',
+      typeof validateBuildIdentityField('artifactName', 'bad#1') === 'string' &&
+        typeof validateBuildIdentityField('outputPrefix', 'dir/pre', { allowEmpty: true }) === 'string' &&
+        typeof validateBuildIdentityField('artifactExtension', 'elf;rm', { allowEmpty: true }) === 'string' &&
+        validateBuildIdentityField('artifactName', '${ProjName}', { allowProjNameMacro: true }) === undefined &&
+        validateBuildIdentityField('outputPrefix', '', { allowEmpty: true }) === undefined
+    );
+    const beforeCp = fs.readFileSync(path.join(r14W, '.cproject'), 'utf8');
+    const untouchedS = Object.fromEntries(initS ?? []);
+    const badPanel = stubPanel;
+    const badValues = { ...untouchedS, artifactname: 'fw#bad' };
+    for (const h of badPanel.webview._handlers) await h({ command: 'save', values: badValues });
+    await new Promise((r) => setTimeout(r, 100));
+    const afterCp = fs.readFileSync(path.join(r14W, '.cproject'), 'utf8');
+    check('round14 #3: ConfigView save rejects invalid artifactname without modifying .cproject', afterCp === beforeCp);
+
+    // round15 #12: Apply persists trimmed identity values so leading/trailing spaces never break makefile generation
+    const { generateMakefiles: genMk15 } = require(path.join(__dirname, '..', 'out', 'core', 'makefile.js'));
+    const trimValues = { ...untouchedS, artifactname: '   ', artifactext: ' axf ', outprefix: ' pre_ ' };
+    for (const h of badPanel.webview._handlers) await h({ command: 'save', values: trimValues });
+    await new Promise((r) => setTimeout(r, 100));
+    const trimmedCp = Cproject.load(r14W, { repairProject: false });
+    let genOkAfterTrim = false;
+    try {
+      genMk15(trimmedCp, {
+        name: 'GCC12', dir: '', prefix: 'riscv-wch-elf-',
+        compilerC: 'riscv-wch-elf-gcc', compilerCpp: 'riscv-wch-elf-g++',
+        linkerC: 'riscv-wch-elf-gcc', linkerCpp: 'riscv-wch-elf-g++',
+        debugger: 'riscv-wch-elf-gdb', objcopy: 'riscv-wch-elf-objcopy',
+        objdump: 'riscv-wch-elf-objdump', size: 'riscv-wch-elf-size',
+      });
+      genOkAfterTrim = true;
+    } catch {
+      genOkAfterTrim = false;
+    }
+    check(
+      'round15 #12: ConfigView save persists trimmed artifactname/artifactext/outprefix and generates makefiles cleanly',
+      trimmedCp.artifactNameRaw === '${ProjName}' &&
+        trimmedCp.artifactExtension === 'axf' &&
+        trimmedCp.outputPrefix === 'pre_' &&
+        genOkAfterTrim,
+      JSON.stringify({ raw: trimmedCp.artifactNameRaw, ext: trimmedCp.artifactExtension, pre: trimmedCp.outputPrefix, genOkAfterTrim })
+    );
+
+    // round15 #5 third point: describeLinkLockFailure distinguishes held vs symlink/io_error
+    const powerCycleMod = require('../out/vscode/powerCycle.js');
+    const heldDesc = powerCycleMod.describeLinkLockFailure({ acquired: false, lockPath: '/tmp/l', reason: 'held', owner: 'mcp:mrvc_flash', pid: 42 });
+    const symDesc = powerCycleMod.describeLinkLockFailure({ acquired: false, lockPath: '/tmp/l', reason: 'symlink', error: 'symlink dir' });
+    check(
+      'round15 #5: describeLinkLockFailure reports holder for held and diagnostic error for symlink/io_error',
+      heldDesc.isBusy === true && heldDesc.message.includes('mcp:mrvc_flash') && heldDesc.message.includes('42') &&
+        symDesc.isBusy === false && symDesc.message.includes('/tmp/l'),
+      JSON.stringify({ heldDesc, symDesc })
+    );
+
+    // round15 #6: powerOffBeforeDownload restores ON even when OFF fails without cancellation
+    {
+      const fakeOcd = path.join(r14W, 'fake-ocd.exe');
+      const fakeCfg = path.join(r14W, 'fake.cfg');
+      fs.writeFileSync(fakeOcd, 'ocd');
+      fs.writeFileSync(fakeCfg, 'cfg');
+      const savedExec = vscodeStub.tasks.executeTask;
+      const savedGetCfg = vscodeStub.workspace.getConfiguration;
+      const seenTasks = [];
+      vscodeStub.workspace.getConfiguration = () => ({
+        get: (k, d) => (k === 'openocd.path' ? fakeOcd : k === 'openocd.config' ? fakeCfg : d),
+        inspect: () => ({}),
+        update: async () => {},
+      });
+      vscodeStub.tasks.executeTask = (task) => {
+        seenTasks.push(task.definition.task);
+        const exec = { task, terminate() {} };
+        setTimeout(() => vscodeStub.tasks._fireEnd(exec, 1), 15);
+        return Promise.resolve(exec);
+      };
+      const origSleep = powerCycleMod.sleep;
+      try {
+        const resOff = await powerCycleMod.powerOffBeforeDownload(
+          projS,
+          { root: r14W, openocdExe: fakeOcd, openocdCfg: fakeCfg, flavor: 'mrs2', label: 'MRS2', resourcesDir: r14W, makeBin: r14W, toolchains: [] },
+          vscodeStub.workspace.getConfiguration(),
+          '3v3'
+        );
+        check(
+          'round15 #6: non-cancelled OFF failure triggers ON restore pass',
+          resOff === null && seenTasks.includes('power-off') && seenTasks.includes('power-on'),
+          JSON.stringify({ resOff, seenTasks })
+        );
+      } finally {
+        vscodeStub.tasks.executeTask = savedExec;
+        vscodeStub.workspace.getConfiguration = savedGetCfg;
+        void origSleep;
+      }
+    }
+
+    // round16 #17 (was round15 #15): openLinkUtility holds the cross-process
+    // lock but does NOT raise the in-process operation latch, and build
+    // gates IGNORE a utility-owned lock (a utility session does not write
+    // outputs) — a Build during it must start, while flash/power stay strict.
+    {
+      const flashMod = require('../out/vscode/flash.js');
+      const projectsMod = require('../out/vscode/projects.js');
+      const tasksMod = require('../out/vscode/tasks.js');
+      const { BuildManager } = tasksMod;
+      const fakeUtil = path.join(r14W, 'WCH-LinkUtility.exe');
+      fs.writeFileSync(fakeUtil, 'util');
+      const savedGetInstall = projectsMod.getInstall;
+      const savedExec = vscodeStub.tasks.executeTask;
+      const savedWarn = vscodeStub.window.showWarningMessage;
+      const warnings = [];
+      vscodeStub.window.showWarningMessage = (m) => {
+        warnings.push(m);
+        return undefined;
+      };
+      const execs = [];
+      vscodeStub.tasks.executeTask = (task) => {
+        const exec = { task, terminate() {} };
+        execs.push(exec);
+        return Promise.resolve(exec);
+      };
+      projectsMod.getInstall = () => ({ linkUtilityExe: fakeUtil, makeBin: r14W, openocdExe: r14W, openocdCfg: r14W, resourcesDir: r14W, toolchains: [] });
+      const prevLockEnv = process.env.MRVC_LINK_LOCK_PATH;
+      process.env.MRVC_LINK_LOCK_PATH = path.join(r14W, 'r15-util.lock');
+      try {
+        flashMod.openLinkUtility();
+        await new Promise((r) => setTimeout(r, 30));
+        const activeWhileUtil = powerCycleMod.linkOpActive();
+        const lockFileExists = fs.existsSync(process.env.MRVC_LINK_LOCK_PATH);
+        const utilExec = execs[0];
+        const bt = new BuildManager(standaloneStore);
+        // the build must reach runInner (past the link gate): stub it out so
+        // the fixture needs no toolchain/make, and count the call
+        const origRunInner = BuildManager.prototype.runInner;
+        let started = 0;
+        BuildManager.prototype.runInner = async function () {
+          started++;
+        };
+        try {
+          await bt.run('build', projS);
+        } finally {
+          BuildManager.prototype.runInner = origRunInner;
+        }
+        const buildStarted = started === 1;
+        const busyWarned = warnings.some((w) => /WCH-Link/i.test(String(w)));
+        vscodeStub.tasks._fireEnd(utilExec, 0);
+        await new Promise((r) => setTimeout(r, 30));
+        const releasedAfterEnd = !fs.existsSync(process.env.MRVC_LINK_LOCK_PATH);
+        check(
+          'round16 #17: utility holds the link lock but not the operation latch; a Build during it starts and the lock releases at exit',
+          !activeWhileUtil && lockFileExists && buildStarted && !busyWarned && releasedAfterEnd,
+          JSON.stringify({ activeWhileUtil, lockFileExists, buildStarted, busyWarned, releasedAfterEnd, warnings })
+        );
+      } finally {
+        projectsMod.getInstall = savedGetInstall;
+        vscodeStub.tasks.executeTask = savedExec;
+        vscodeStub.window.showWarningMessage = savedWarn;
+        if (prevLockEnv === undefined) delete process.env.MRVC_LINK_LOCK_PATH;
+        else process.env.MRVC_LINK_LOCK_PATH = prevLockEnv;
+      }
+    }
+
+    // round16 follow-up: the utility exemption must not swallow the whole
+    // build gate — a lock owned by anything else refuses the build entry
+    // (the old assertions stay green if linkLockBuildBlock is deleted).
+    {
+      const linkLock = require('../out/core/linkLock.js');
+      const tasksMod = require('../out/vscode/tasks.js');
+      const { BuildManager } = tasksMod;
+      const warnings = [];
+      const savedWarn = vscodeStub.window.showWarningMessage;
+      vscodeStub.window.showWarningMessage = (m) => {
+        warnings.push(m);
+        return undefined;
+      };
+      const prevLockEnv = process.env.MRVC_LINK_LOCK_PATH;
+      process.env.MRVC_LINK_LOCK_PATH = path.join(r14W, 'r16-flash.lock');
+      const lock = linkLock.tryAcquireLinkLock({ owner: 'test:flash' });
+      try {
+        check('round16 follow-up: the test lock was acquired', lock.acquired === true, JSON.stringify(lock));
+        const bt = new BuildManager(standaloneStore);
+        const origRunInner = BuildManager.prototype.runInner;
+        let started = 0;
+        BuildManager.prototype.runInner = async function () {
+          started++;
+        };
+        try {
+          await bt.run('build', projS);
+        } finally {
+          BuildManager.prototype.runInner = origRunInner;
+        }
+        check(
+          'round16 follow-up: a non-utility lock REFUSES a Build',
+          started === 0 && warnings.some((w) => /WCH-Link/i.test(String(w))),
+          JSON.stringify({ started, warnings })
+        );
+      } finally {
+        if (lock.acquired) lock.handle.release();
+        vscodeStub.window.showWarningMessage = savedWarn;
+        if (prevLockEnv === undefined) delete process.env.MRVC_LINK_LOCK_PATH;
+        else process.env.MRVC_LINK_LOCK_PATH = prevLockEnv;
+      }
+    }
+
+    // round15 #16: recoverSolutionPath awaits updateMrsSetting, checks addSolution null, and never emits false success or unhandledRejection
+    {
+      const { recoverSolutionPath } = require('../out/vscode/solutionLife.js');
+      const slnDir = path.join(r14W, 'sln-test');
+      fs.mkdirSync(slnDir, { recursive: true });
+      fs.writeFileSync(path.join(slnDir, 'demo.wvsln'), 'Solution\n');
+      const savedFolders = vscodeStub.workspace.workspaceFolders;
+      const savedGetCfg = vscodeStub.workspace.getConfiguration;
+      const savedInfo = vscodeStub.window.showInformationMessage;
+      const savedErr = vscodeStub.window.showErrorMessage;
+      let unhandled = 0;
+      const onRej = () => { unhandled++; };
+      process.on('unhandledRejection', onRej);
+      const infos = [];
+      const errs = [];
+      vscodeStub.workspace.workspaceFolders = [{ uri: { fsPath: slnDir } }];
+      vscodeStub.window.showInformationMessage = (m) => { infos.push(m); };
+      vscodeStub.window.showErrorMessage = (m) => { errs.push(m); };
+      try {
+        // Case A: updateMrsSetting rejects
+        vscodeStub.workspace.getConfiguration = () => ({
+          get: (_k, d) => d,
+          inspect: () => ({}),
+          update: () => Promise.reject(new Error('settings read-only')),
+        });
+        await recoverSolutionPath({ addSolution: (f) => ({ file: f }) }, 'old.wvsln');
+        // Case B: addSolution returns null
+        await recoverSolutionPath({ addSolution: () => null }, 'old.wvsln');
+        await new Promise((r) => setTimeout(r, 30));
+        check(
+          'round15 #16: recoverSolutionPath handles rejected update & null addSolution cleanly without unhandledRejection or false success toast',
+          unhandled === 0 && infos.length === 0 && errs.length === 2,
+          JSON.stringify({ unhandled, infos, errs })
+        );
+      } finally {
+        process.removeListener('unhandledRejection', onRej);
+        vscodeStub.workspace.workspaceFolders = savedFolders;
+        vscodeStub.workspace.getConfiguration = savedGetCfg;
+        vscodeStub.window.showInformationMessage = savedInfo;
+        vscodeStub.window.showErrorMessage = savedErr;
+      }
+    }
+
+    // round16 P3-85: Apply re-posts the Download Settings chip context so the
+    // hardware buttons act on the NEW chip identity / support mask
+    {
+      const ctxMsgs = badPanel.webview._posted.filter((m) => m.command === 'dlCtx');
+      check(
+        'round16 #85: Apply posts a fresh DL_CTX (chip id + support mask)',
+        ctxMsgs.length >= 1 &&
+          ctxMsgs.every(
+            (m) =>
+              m.ctx &&
+              m.ctx.support &&
+              typeof m.ctx.chipId === 'number' &&
+              typeof m.ctx.mcuType === 'string' &&
+              typeof m.ctx.support.readProtectOpts === 'boolean' &&
+              typeof m.ctx.support.memoryAssign === 'boolean' &&
+              typeof m.ctx.support.eraseCodeFlash === 'boolean' &&
+              typeof m.ctx.support.spiPrintf === 'boolean'
+          ),
+        JSON.stringify(ctxMsgs[0] && ctxMsgs[0].ctx)
+      );
+    }
+
+    // round16 P3-28: outputPrefix has no home in a .cproject without a C/C++
+    // linker <tool>; the Apply must fail loudly and keep the value
+    // un-baselined so the next Apply retries instead of silently skipping
+    {
+      const r16N = path.join(__dirname, '..', '.scratch', 'r16-webview-nolinker');
+      fs.rmSync(r16N, { recursive: true, force: true });
+      fs.mkdirSync(r16N, { recursive: true });
+      fs.writeFileSync(path.join(r16N, '.project'), '<?xml version="1.0"?><projectDescription><name>N</name></projectDescription>');
+      fs.writeFileSync(
+        path.join(r16N, '.cproject'),
+        '<?xml version="1.0"?><cproject><cconfiguration id="x" name="obj"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="x" artifactName="N" name="obj"><folderInfo><toolChain superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release"><tool id="ilg.gnumcueclipse.managedbuild.cross.riscv.tool.c.compiler.1" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.tool.c.compiler"/></toolChain></folderInfo></configuration></storageModule></cconfiguration></cproject>'
+      );
+      fs.writeFileSync(path.join(r16N, '.template'), 'Series=CH32V30X\r\nMCU=CH32V307VCT6\r\nAddress=0x08000000\r\n');
+      const projN = {
+        root: r16N,
+        projectName: 'N',
+        projectDisplayName: 'N',
+        cproject: Cproject.load(r16N, { repairProject: false }),
+        projectFile: readProjectFile(r16N),
+        template: readTemplate(r16N),
+        toolchain: () => null,
+        logicPathOf: () => undefined,
+        reload() {
+          this.cproject = Cproject.load(r16N, { repairProject: false });
+        },
+        buildDir: path.join(r16N, 'obj'),
+        hexPath: path.join(r16N, 'obj', 'N.hex'),
+      };
+      const storeN = { active: projN, all: [projN], onDidChange: () => ({ dispose() {} }), get: (r) => (r === r16N ? projN : undefined) };
+      const viewN = new ConfigView(storeN, { subscriptions: [], extensionUri: { fsPath: path.join(__dirname, '..') } });
+      await viewN.show(projN);
+      const panelN = stubPanel;
+      // round16 follow-up: drive the confirm overlay on a SYNTHETIC project
+      // so this behavior check runs on machines without the EVT tree too
+      await driveConfirmOverlay(panelN.webview.html);
+      const initN = viewN.initialFor(r16N);
+      // snapshot BEFORE Apply: initialFor() returns the LIVE baseline map, so
+      // comparing against it afterwards would be vacuously true
+      const initPrefix = initN?.get('outprefix') ?? '';
+      const valuesN = { ...Object.fromEntries(initN ?? []), outprefix: 'pre_' };
+      const reportedN = [];
+      const savedErrN = vscodeStub.window.showErrorMessage;
+      vscodeStub.window.showErrorMessage = (m) => { reportedN.push(m); };
+      try {
+        for (const h of panelN.webview._handlers) await h({ command: 'save', values: valuesN });
+      } finally {
+        vscodeStub.window.showErrorMessage = savedErrN;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+      check(
+        'round16 #28: outputPrefix without a linker <tool> reports failure and stays re-appliable',
+        !panelN.webview._posted.some((m) => m.command === 'saved') &&
+          initPrefix !== 'pre_' &&
+          viewN.initialFor(r16N)?.get('outprefix') === initPrefix &&
+          reportedN.length === 1 &&
+          /outputPrefix/.test(reportedN[0]),
+        JSON.stringify({ posted: panelN.webview._posted.map((m) => m.command), base: viewN.initialFor(r16N)?.get('outprefix'), init: initPrefix, reported: reportedN })
+      );
+      viewN.dispose();
+      fs.rmSync(r16N, { recursive: true, force: true });
+    }
+
+    // round16 P3-84: tree rels must stay POSIX at every depth so the lazy
+    // tree's data-parent lookups match (path.normalize produced a\b on Windows)
+    {
+      const treeRoot = path.join(__dirname, '..', '.scratch', 'r16-webview-tree');
+      fs.rmSync(treeRoot, { recursive: true, force: true });
+      fs.mkdirSync(path.join(treeRoot, 'a', 'b', 'c'), { recursive: true });
+      const treeView = new ConfigView(
+        { active: null, all: [], onDidChange: () => ({ dispose() {} }) },
+        { subscriptions: [], extensionUri: { fsPath: path.join(__dirname, '..') } }
+      );
+      const t1 = treeView.listImmediate(treeRoot, '', 'dir', 'obj');
+      const t2 = t1.length === 1 ? treeView.listImmediate(treeRoot, t1[0].rel, 'dir', 'obj') : [];
+      const t3 = t2.length === 1 ? treeView.listImmediate(treeRoot, t2[0].rel, 'dir', 'obj') : [];
+      check(
+        'round16 #84: tree rels stay POSIX at third level (expansion works on Windows)',
+        t1.length === 1 &&
+          t1[0].rel === 'a' &&
+          t2.length === 1 &&
+          t2[0].rel === 'a/b' &&
+          t3.length === 1 &&
+          t3[0].rel === 'a/b/c' &&
+          [t1, t2, t3].every((rows) => rows.every((r) => !r.rel.includes('\\'))),
+        JSON.stringify({ t1, t2, t3 })
+      );
+      treeView.dispose();
+      fs.rmSync(treeRoot, { recursive: true, force: true });
+    }
+
+    viewS.dispose();
+    fs.rmSync(r14W, { recursive: true, force: true });
+  }
+
+  const resolveProjectDir = (candidate) => {
+    if (!candidate) return undefined;
+    if (fs.existsSync(path.join(candidate, '.cproject'))) return candidate;
+    try {
+      for (const e of fs.readdirSync(candidate, { withFileTypes: true })) {
+        if (!e.isDirectory() || e.name.startsWith('.')) continue;
+        const sub = path.join(candidate, e.name);
+        if (fs.existsSync(path.join(sub, '.cproject'))) return sub;
+      }
+    } catch {}
+    return undefined;
+  };
+  const PROJ =
+    resolveProjectDir(testEnv.evtProject('CH585', 'LED')) ??
+    resolveProjectDir(testEnv.evtProject('CH394Q', 'CH394Q__DHCP_CLIENT')) ??
+    resolveProjectDir(testEnv.evtRoot('CH394Q'));
+  if (!PROJ) {
+    console.log(failures ? `\n${failures} FAILURES` : 'SKIP  webview render (no real LED/CH394Q project found)');
+    process.exit(failures ? 1 : 0);
+  }
+  // build the stub store from the REAL project files so render() exercises
+  // the genuine option model
+  const realCp = Cproject.load(PROJ);
+  const realTpl = readTemplate(PROJ);
+  const realPf = readProjectFile(PROJ);
 const store = {
   // multi-session wiring: ConfigView subscribes onDidChange and resolves
   // sessions via get(root) — method shorthand so {...store} spreads (the
@@ -205,6 +718,7 @@ const stubStore = (active) => ({ active, all: [], onDidChange: () => ({ dispose(
 const view = new ConfigView(store, ctx);
 (async () => {
 await view.show(store.active);
+projPanel = stubPanel;
   const html = stubPanel.webview.html;
   check('HTML rendered (non-empty)', html.length > 5000);
   check('panel title set', stubPanel.title.includes('LED'));
@@ -227,6 +741,23 @@ await view.show(store.active);
         html.includes("command: 'switchConfig'") &&
         html.includes('Switch configuration?')
     );
+    // round16 P2-7: VS Code's webview iframe is sandboxed WITHOUT
+    // allow-modals, where the native confirm() returns false without ever
+    // showing a dialog. The dirty-page discard flow must be an in-page
+    // promise overlay, and no native confirm call may remain.
+    check(
+      'webview: dirty confirm is an in-page promise overlay (no native confirm)',
+      html.includes('id="confirmdlg"') &&
+        /function confirmDiscard\(message\)[\s\S]{0,400}new Promise/.test(html) &&
+        html.includes('settleConfirm(true)') &&
+        !/\bconfirm\s*\(/.test(html)
+    );
+    check(
+      'webview: every switch/Manage action awaits the discard confirmation',
+      (html.match(/await manageDiscardOk\(\)/g) || []).length >= 5 &&
+        /await confirmDiscard\('Switch configuration\? Unapplied changes/.test(html)
+    );
+    await driveConfirmOverlay(html);
     // MRS "配置管理": Manage button + dialog (add / rename / delete / activate)
     check('header: Manage button present', html.includes('id="cfgmanage"'));
     check(
@@ -498,6 +1029,37 @@ await view.show(store.active);
     check('path gate: pre-existing rows are not re-reported', untouched.missing.length === 0);
     const textMode = checkPathEntries({ defs: '${BAD', ldflags: '${BAD' }, none, PROJ);
     check('path gate: symbol/flag lists are not path-checked', textMode.malformed.length === 0);
+    // round16 P3-87: a literal `}` is a legal Windows file-name character;
+    // only the doubled tail of an already-closed macro stays malformed
+    const literalBrace = pathSyntaxProblem('{gen}/inc');
+    check('path gate: a literal `}` in a folder name is accepted', !literalBrace.problem && literalBrace.names.length === 0, JSON.stringify(literalBrace));
+    const literalBraceEntries = checkPathEntries({ incs: '{gen}/inc' }, none, PROJ);
+    check(
+      'path gate: `{gen}/inc` is not reported malformed (only the existence prompt)',
+      literalBraceEntries.malformed.length === 0,
+      JSON.stringify(literalBraceEntries)
+    );
+    const doubledBrace = pathSyntaxProblem('${a}}');
+    check('path gate: unbalanced `${a}}` is still malformed', !!doubledBrace.problem && /unexpected/.test(doubledBrace.problem), JSON.stringify(doubledBrace));
+    // round16 P3-83: the linked-MCU id is only trusted when the link init
+    // completed; otherwise the raw id is shown and never mapped to a chip type
+    const { describeMcuQuery } = require('../out/vscode/configView.js');
+    const db6 = { available: true, series: [{ id: 6, mcuType: 'CH32V30x' }] };
+    const verifiedQ = describeMcuQuery(6, 'ok', db6);
+    const unverifiedQ = describeMcuQuery(6, 'failed', db6);
+    check(
+      'round16 #83: verified query resolves the chip-db type',
+      verifiedQ.verified === true && verifiedQ.mcuType === 'CH32V30x' && /Linked MCU type: CH32V30x/.test(verifiedQ.text),
+      JSON.stringify(verifiedQ)
+    );
+    check(
+      'round16 #83: unverified query shows the raw id, never the chip-db type',
+      unverifiedQ.verified === false &&
+        unverifiedQ.mcuType === undefined &&
+        /Linked MCU chip id: 6/.test(unverifiedQ.text) &&
+        /unverified/.test(unverifiedQ.text),
+      JSON.stringify(unverifiedQ)
+    );
   }
   check('CSP meta present', html.includes("http-equiv=\"Content-Security-Policy\""));
   check('hostile project name escaped in PROJ_NAME (no </script> leak)', !/>const PROJ_NAME = \"LED<x>\"<\/script>/.test(html) || html.includes('\\u003C'));
@@ -773,9 +1335,15 @@ await view.show(store.active);
     const key = path.resolve('X:/proj').toLowerCase();
     const fakeSelf = {
       building: new Map([[key, {}]]),
+      cleaning: new Map(),
       store: { suspendTreeRefresh() {}, resumeTreeRefresh() {} },
       // cleanOne delegates to cleanOneInner on `this` — the stub supplies it
       cleanOneInner: () => Promise.resolve({ project: 'P', ok: true, detail: 'inner' }),
+      // the 0.3.9 build/link gate is consulted before the building map
+      linkGateRefusal: () => undefined,
+      guardHeld: function (k) {
+        return this.building.has(k) || this.cleaning.has(k);
+      },
     };
     const fakeProj = { root: 'X:/proj', projectName: 'P', buildDir: 'X:/proj/obj' };
     const r1 = await BuildManager.prototype.cleanOne.call(fakeSelf, fakeProj, { makeBin: 'X:/make' });
@@ -784,8 +1352,13 @@ await view.show(store.active);
     check('batch delete outputs: skipped while the project is building', r2.ok === true && r2.detail.length > 0);
     const freeSelf = {
       building: new Map(),
+      cleaning: new Map(),
       store: { suspendTreeRefresh() {}, resumeTreeRefresh() {} },
       cleanOneInner: () => Promise.resolve({ project: 'P', ok: true, detail: 'inner-free' }),
+      linkGateRefusal: () => undefined,
+      guardHeld: function (k) {
+        return this.building.has(k) || this.cleaning.has(k);
+      },
     };
     const r3 = await BuildManager.prototype.cleanOne.call(freeSelf, fakeProj, { makeBin: 'X:/make' });
     check('batch clean: proceeds (not just always skipping)', r3.ok === true && r3.detail !== r1.detail);
@@ -1162,12 +1735,19 @@ await view.show(store.active);
     fs.rmSync(mscratch2, { recursive: true, force: true });
     fs.cpSync(PROJ, mscratch1, { recursive: true });
     fs.cpSync(PROJ, mscratch2, { recursive: true });
-    // a private macro the batch must never delete ("unmentioned stays
-    // untouched" needs a real unmentioned macro to assert against)
-    {
-      const pre = Cproject.load(mscratch1);
-      pre.setOptionList('c.compiler.defs', [...pre.listOption('c.compiler.defs').values, 'PRIVATE_MACRO']);
-      pre.save();
+    // ensure both scratch projects start with DEBUG=0 (CH585/LED has it out of
+    // the box; CH394Q fallback projects may not) and seed PRIVATE_MACRO on m1
+    // so "unmentioned stays untouched" has a real macro to assert against
+    for (const [idx, root] of [mscratch1, mscratch2].entries()) {
+      const pre = Cproject.load(root);
+      const cur = pre.listOption('c.compiler.defs').values;
+      const needsDebug0 = !cur.includes('DEBUG=0');
+      if (needsDebug0 || idx === 0) {
+        const next = needsDebug0 ? [...cur.filter((v) => !/^DEBUG(?:=|$)/.test(v)), 'DEBUG=0'] : [...cur];
+        if (idx === 0) next.push('PRIVATE_MACRO');
+        pre.setOptionList('c.compiler.defs', next);
+        pre.save();
+      }
     }
     const mbStore = {
       active: null,
@@ -1696,9 +2276,11 @@ await view.show(store.active);
     // ---- C++ project render: the C++ Compiler pages must appear and show
     // the MRS2-aligned controls (user report 2026-11-16) ----
     {
-      const CPP = ['F:/MyProjects/MRS2_VSCODE/TEST/FingerCode/FingerCode/FingerCode'].find((p) =>
-        fs.existsSync(path.join(p, '.cproject'))
-      );
+      const cppCandidates = [
+        process.env.MRVC_TEST_CPP_PROJECT,
+        ...(testEnv.legacyEnabled() ? ['F:/MyProjects/MRS2_VSCODE/TEST/FingerCode/FingerCode/FingerCode'] : []),
+      ].filter(Boolean);
+      const CPP = cppCandidates.find((p) => fs.existsSync(path.join(p, '.cproject')));
       if (!CPP) {
         console.log('SKIP  C++ render (no C++ project tree found)');
       } else {
@@ -1745,7 +2327,7 @@ await view.show(store.active);
 
     // ---- multi-session Properties panels (antigravity multiproperties) ----
     {
-      const panelA = panels[0]; // view's first session (PROJ), created at the top
+      const panelA = projPanel; // view's session for the main store (captured at show time)
       const n0 = panels.length;
       // re-show of the ALREADY-OPEN project: reveal only — no new panel, the
       // rendered HTML (and any unsaved edits it carries) stays untouched
@@ -2183,3 +2765,7 @@ await view.show(store.active);
     process.exit(failures ? 1 : 0);
   })();
 })();
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

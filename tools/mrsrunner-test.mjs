@@ -29,6 +29,11 @@ const messages = [];
 const errCount = () => messages.filter((m) => m.kind === 'error').length;
 const warnCount = () => messages.filter((m) => m.kind === 'warn').length;
 
+// settings seam: `<section>.<key>` → raw value (undefined means "not set", so
+// getConfiguration().get returns the caller's default). Used by the round16
+// P3 #49 timeout-sanitizer cases.
+const settings = new Map();
+
 class Emitter {
   constructor() {
     this.listeners = [];
@@ -98,8 +103,11 @@ const vscodeStub = {
   },
   workspace: {
     workspaceFolders: [],
-    getConfiguration: () => ({
-      get: (key, def) => def,
+    getConfiguration: (section) => ({
+      get: (key, def) => {
+        const full = `${section}.${key}`;
+        return settings.has(full) ? settings.get(full) : def;
+      },
       inspect: () => ({ defaultValue: undefined }),
     }),
     onDidChangeConfiguration: () => ({ dispose() {} }),
@@ -212,7 +220,13 @@ let currentInstall = INSTALLS.ide;
 projects.getInstall = () => currentInstall;
 toolchain.installLauncherPath = (install) => (install.kind === 'ide' ? 'C:/fake/MRS.exe' : '');
 
-const { mrsValidateCmd, mrsValidateAllCmd, buildWithMrsCmd } = require_(path.join(DEVELOP_DIR, 'out', 'vscode', 'mrsValidate.js'));
+const { mrsValidateCmd, mrsValidateAllCmd, buildWithMrsCmd, readTimeoutSetting, mrsRunRefused } = require_(
+  path.join(DEVELOP_DIR, 'out', 'vscode', 'mrsValidate.js')
+);
+// round16 P3 #99: the real helpers mrsValidate coordinates with — the gate
+// reads the SAME BuildManager/link-lock state these expose
+const tasksApi = require_(path.join(DEVELOP_DIR, 'out', 'vscode', 'tasks.js'));
+const linkLockApi = require_(path.join(DEVELOP_DIR, 'out', 'core', 'linkLock.js'));
 
 // wire task-end events through a controllable list
 const endListeners = [];
@@ -270,11 +284,111 @@ const item = { project };
   check('batch preflight: exactly one error for the whole batch', errCount() === 1 && warnCount() === 0);
   currentInstall = INSTALLS.ide;
 }
+// round16 P3 #49: the timeout setting is sanitized — a string/NaN/Infinity
+// falls back to the default with a warning, out-of-range numbers clamp into
+// [30, 3600], and a valid value passes through untouched
+{
+  const key = 'mrvc.mrsValidate.timeoutSec';
+  messages.length = 0;
+  check(
+    'timeout sanitizer: an unset valid default passes through untouched',
+    readTimeoutSetting('mrsValidate.timeoutSec', 180) === 180 && warnCount() === 0,
+    JSON.stringify(messages)
+  );
+  settings.set(key, '600');
+  messages.length = 0;
+  check('timeout sanitizer: a string falls back to the default', readTimeoutSetting('mrsValidate.timeoutSec', 180) === 180);
+  check(
+    'timeout sanitizer: the string fallback warns once and names the setting',
+    warnCount() === 1 && messages[0].text.includes(key),
+    JSON.stringify(messages)
+  );
+  settings.set(key, Number.NaN);
+  messages.length = 0;
+  check(
+    'timeout sanitizer: NaN falls back to the default with a warning',
+    readTimeoutSetting('mrsValidate.timeoutSec', 180) === 180 && warnCount() === 1
+  );
+  settings.set(key, Number.POSITIVE_INFINITY);
+  messages.length = 0;
+  check(
+    'timeout sanitizer: Infinity falls back to the default with a warning',
+    readTimeoutSetting('mrsValidate.timeoutSec', 180) === 180 && warnCount() === 1
+  );
+  settings.set(key, 5);
+  messages.length = 0;
+  check('timeout sanitizer: a too-small value clamps to 30 s', readTimeoutSetting('mrsValidate.timeoutSec', 180) === 30);
+  settings.set(key, 1e9);
+  messages.length = 0;
+  check('timeout sanitizer: a huge value clamps to 3600 s', readTimeoutSetting('mrsValidate.timeoutSec', 180) === 3600);
+  check('timeout sanitizer: the huge-value clamp warns', warnCount() === 1, JSON.stringify(messages));
+  settings.delete(key);
+}
+// round16 P3 #99: an active MRVC build (BuildManager registration seen via
+// anyBuildActive) refuses the MRS run before anything starts, and releasing
+// the registration frees the gate again
+{
+  messages.length = 0;
+  const release = tasksApi.beginExternalBuild(projRoot);
+  const refused = mrsRunRefused(projRoot, 'Demo');
+  release();
+  check('build gate: an active MRVC build refuses the MRS run', refused === true);
+  check(
+    'build gate: the refusal uses the already-building wording',
+    messages.some((m) => m.kind === 'warn' && m.text.includes('already building')),
+    JSON.stringify(messages)
+  );
+  messages.length = 0;
+  check(
+    'build gate: the released registration frees the gate',
+    mrsRunRefused(projRoot, 'Demo') === false && messages.length === 0,
+    JSON.stringify(messages)
+  );
+}
+// round16 P3 #99: a held WCH-Link lock refuses the MRS run with the holder
+// named, while the WCH-LinkUtility owner is ignored (it never writes the
+// project tree and keeps the lock only while its GUI is open)
+{
+  messages.length = 0;
+  const held = linkLockApi.tryAcquireLinkLock({ owner: 'test:flash' });
+  check('link gate: the probe lock was acquired', held.acquired === true, JSON.stringify(held));
+  let refused = false;
+  if (held.acquired) {
+    try {
+      refused = mrsRunRefused(projRoot, 'Demo');
+    } finally {
+      held.handle.release();
+    }
+  }
+  check('link gate: a foreign link lock refuses the MRS run', refused === true);
+  check(
+    'link gate: the refusal names the holder',
+    messages.some((m) => m.kind === 'warn' && m.text.includes('test:flash')),
+    JSON.stringify(messages)
+  );
+
+  messages.length = 0;
+  const utility = linkLockApi.tryAcquireLinkLock({ owner: linkLockApi.LINK_UTILITY_OWNER });
+  check('link gate: the utility-owner probe lock was acquired', utility.acquired === true, JSON.stringify(utility));
+  let allowed = false;
+  if (utility.acquired) {
+    try {
+      allowed = mrsRunRefused(projRoot, 'Demo') === false;
+    } finally {
+      utility.handle.release();
+    }
+  }
+  check('link gate: the LinkUtility owner is ignored', allowed === true, JSON.stringify(messages));
+}
 // 5. happy path
 {
   messages.length = 0;
   terminals.length = 0;
+  let activeDuringRun = null;
   vscodeStub.tasks.executeTask = (task) => {
+    // round16 P3 #99: the command must have registered this root as an
+    // external build BEFORE the task starts, so MRVC Build/Delete see it
+    activeDuringRun = tasksApi.anyBuildActive(projRoot);
     // seed AFTER the runner captured its `before` snapshot (executeTask runs
     // post-capture), so the poller sees this session as new
     seedSession('[07:16:55] Build Finished. (took 1s760ms)');
@@ -287,6 +401,8 @@ const item = { project };
   check('happy path: the dedicated terminal was created', terminals.length === 1 && terminals[0].name.includes('MRVC MRS validate'));
   check('happy path: the command line is echoed', terminals[0].written.some((w) => w.includes('C:/fake/MRS.exe')));
   check('happy path: build markers streamed into the terminal', terminals[0].written.some((w) => w.includes('Build Finished')));
+  check('happy path: the run registers as an external build while running', activeDuringRun === true);
+  check('happy path: the external-build registration is released afterwards', tasksApi.anyBuildActive(projRoot) === false);
 }
 // 6. batch run
 {

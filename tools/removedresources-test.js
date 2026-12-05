@@ -4,6 +4,7 @@
  * filtering, restore, idempotence, foreign-filter preservation.
  */
 const fs = require('fs');
+const testEnv = require('./test-env.js');
 const path = require('path');
 
 let failures = 0;
@@ -26,12 +27,10 @@ const WS = path.join(__dirname, '..', '.scratch', 'removed-ws');
 const PROJ = path.join(WS, 'LED');
 fs.rmSync(WS, { recursive: true, force: true });
 fs.mkdirSync(WS, { recursive: true });
-const LED_SRC = ['F:/CH585/EVT/V1_2/EXAM/LED', 'E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM/LED', 'E:/WORK/CH585/V1_7/EXAM/LED'].find(
-  (r) => fs.existsSync(r)
-);
+const LED_SRC = testEnv.evtProject('CH585', 'LED');
 if (!LED_SRC) {
-  console.error('removedresources-test: no CH585 EVT LED project found (TEST/ or F:/ or E:/WORK/)');
-  process.exit(2);
+  console.log('SKIP  removedresources-test: no CH585 EVT LED project (set MRVC_TEST_EVT_ROOT)');
+  process.exit(0);
 }
 fs.cpSync(LED_SRC, PROJ, { recursive: true });
 

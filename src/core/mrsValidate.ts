@@ -37,8 +37,18 @@ export function hasMakeFailure(text: string): boolean {
   );
 }
 
-const PASS_MARKERS = ['Build Finished', '编译完成'];
-const PARSE_FAIL_MARKERS = ['Build Failed', '编译失败'];
+const PASS_MARKERS = ['Build Finished', '编译完成', 'Clean Finished'];
+const PARSE_FAIL_MARKERS = ['Build Failed', '编译失败', 'Clean Failed'];
+/** the BUILD failed markers alone: a rebuild log may carry "Clean Finished"
+ *  AND "Build Failed"; the clean marker must not mask the failed build
+ *  (round16 follow-up). */
+const BUILD_FAIL_MARKERS = ['Build Failed', '编译失败'];
+
+/** the run's log carried MRS3's clean-failure marker — a failed CLEAN is a
+ *  failure even when MRS itself accepted the project (round16 P2 #14). */
+function hasCleanFailure(text: string): boolean {
+  return /clean failed/i.test(text);
+}
 
 export type MRSValidateVerdict = 'built' | 'parsed' | 'rejected' | 'inconclusive';
 
@@ -48,18 +58,34 @@ export interface MRSValidateOutcome {
   detail?: string;
   /** killed after the timeout — set on inconclusive to steer the user message */
   timedOut?: boolean;
+  /** the log carried MRS3's "Clean Failed." marker — a failed clean must be
+   *  reported as a failure, never as a successful quiet run (round16 P2 #14) */
+  cleanFailed?: boolean;
+  /** the log carried a BUILD failure marker (also when a rebuild's clean
+   *  finished first) — round16 follow-up */
+  buildFailed?: boolean;
 }
 
 /**
  * Unrelated extension-host log noise that appears in EVERY session
  * (probed: the bundled vim extension's missing .registers file). Must never
  * contribute to a rejection verdict.
+ *
+ * Also the extension host's own shutdown/cancellation path (round16 P3 #67):
+ * MRS3's exthost.log records `Canceled: Canceled` (and `Error: Canceled`
+ * forms) when the window/dispose/MessagePort path terminates the host. A
+ * finished or timed-out run must not read as "MRS rejected/crashed" because
+ * of those. The stack continuation lines carry no `[error]` tag, so
+ * errorLinesFromExthost already drops them; matching the message line is all
+ * the poller needs — it judges through the same helper.
  */
 export function noiseError(line: string): boolean {
   return (
     line.indexOf('globalStorage') >= 0 ||
     line.indexOf('vscodevim') >= 0 ||
-    line.indexOf('.registers') >= 0
+    line.indexOf('.registers') >= 0 ||
+    line.indexOf('Canceled: Canceled') >= 0 ||
+    /^(?:error:\s*)?cancell?ed(?::\s*cancell?ed)?$/i.test(line.trim())
   );
 }
 
@@ -102,22 +128,28 @@ export function mrsValidateVerdict(input: {
   timedOut?: boolean;
 }): MRSValidateOutcome {
   const main = input.mainLog ?? '';
+  const cleanFailed = hasCleanFailure(main) || undefined;
+  const buildFailed = BUILD_FAIL_MARKERS.some((m) => main.indexOf(m) >= 0) || undefined;
+  const extra = { ...(cleanFailed ? { cleanFailed } : {}), ...(buildFailed ? { buildFailed } : {}) };
+  // a failed BUILD wins over a successful clean marker: rebuild logs carry
+  // both ("Clean Finished." then "Build Failed.") — round16 follow-up
+  if (buildFailed) return { verdict: 'parsed', ...extra };
   for (const m of PASS_MARKERS) {
-    if (main.indexOf(m) >= 0) return { verdict: 'built' };
+    if (main.indexOf(m) >= 0) return { verdict: 'built', ...extra };
   }
   for (const m of PARSE_FAIL_MARKERS) {
-    if (main.indexOf(m) >= 0) return { verdict: 'parsed' };
+    if (main.indexOf(m) >= 0) return { verdict: 'parsed', ...extra };
   }
-  if (hasMakeFailure(main)) return { verdict: 'parsed' };
+  if (hasMakeFailure(main)) return { verdict: 'parsed', ...extra };
   const errors = input.exthostLog ? errorLinesFromExthost(input.exthostLog) : [];
-  if (errors.length) return { verdict: 'rejected', detail: errors[0], timedOut: input.timedOut };
-  return { verdict: 'inconclusive', timedOut: input.timedOut };
+  if (errors.length) return { verdict: 'rejected', detail: errors[0], timedOut: input.timedOut, ...extra };
+  return { verdict: 'inconclusive', timedOut: input.timedOut, ...extra };
 }
 
 // ---- build-with-MRS semantics (0.3.1) ---------------------------------------
 
 /** what a Build/Rebuild/Clean With MRS IDE run means to the USER */
-export type MrsBuildStatus = 'ok' | 'compile-failed' | 'rejected' | 'no-result';
+export type MrsBuildStatus = 'ok' | 'compile-failed' | 'clean-failed' | 'rejected' | 'no-result';
 /** the silent actions this feature drives */
 export type MrsSilentAction = 'build' | 'rebuild' | 'clean';
 
@@ -126,9 +158,19 @@ export type MrsSilentAction = 'build' | 'rebuild' | 'clean';
  * asks "did MRS accept the project", so 'parsed' (accepted, code failed)
  * passes; a real build must fail there. Clean is marker-less by design
  * (probed + competitor parity): a clean that exited without a crash and
- * without timing out is 'ok' even with no Build Finished marker.
+ * without timing out is 'ok' even with no Build Finished marker — but MRS3
+ * DOES emit "Clean Failed." on a failed clean (round16 P2 #14), and that is
+ * a failure even though MRS accepted the project.
  */
 export function mrsBuildResult(action: MrsSilentAction, o: MRSValidateOutcome): MrsBuildStatus {
+  // a clean that MRS itself reported as failed is never a success; a failed
+  // BUILD is a compile failure even when a rebuild's clean finished first
+  // (round16 follow-up). A failed clean gets its OWN status: the log DID
+  // carry an error signature ("Clean Failed."), so the generic
+  // "no result marker — maybe slow" message would be wrong (round16
+  // follow-up).
+  if (action === 'clean' && o.cleanFailed) return 'clean-failed';
+  if (action !== 'clean' && o.buildFailed) return 'compile-failed';
   if (o.verdict === 'built') return 'ok';
   if (o.verdict === 'parsed') return action === 'clean' ? 'ok' : 'compile-failed';
   if (o.verdict === 'rejected') return 'rejected';

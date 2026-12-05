@@ -78,58 +78,87 @@ const PARSE_ERROR = -32700;
 const METHOD_NOT_FOUND = -32601;
 const INVALID_PARAMS = -32602;
 
+/** tools/call requests currently running, keyed by String(msg.id) — a
+ *  notifications/cancelled carrying that requestId aborts the controller,
+ *  which tools.ts turns into a process-tree kill (round16 P3 #98). */
+const inFlight = new Map<string, AbortController>();
+
 async function dispatch(msg: JsonRpcRequest): Promise<void> {
-  const id = msg.id ?? null;
+  // JSON-RPC: a message WITHOUT an id is a notification and never gets a
+  // response. `id: null` is treated the same way — it cannot correlate a
+  // response back to anything, and replying turns every notification into an
+  // orphan id:null message on strict clients (round16 P3 #96).
+  const id = msg.id;
+  const hasId = id !== undefined && id !== null;
   const method = typeof msg.method === 'string' ? msg.method : '';
-  // notifications (no id) never get a response — including initialized
   if (!method) {
-    if (msg.id !== undefined && msg.id !== null) {
-      sendError(id, INVALID_PARAMS, 'missing method');
-    }
+    if (hasId) sendError(id, INVALID_PARAMS, 'missing method');
     return;
   }
   if (method === 'initialize') {
-    const params = (msg.params ?? {}) as { protocolVersion?: string };
-    // echo the client's requested version when it sent one (the MCP
-    // handshake contract: the server picks a version the client offered)
-    const version = typeof params.protocolVersion === 'string' && params.protocolVersion
-      ? params.protocolVersion
-      : SUPPORTED_PROTOCOL_VERSION;
-    sendResult(id, {
-      protocolVersion: version,
-      capabilities: { tools: {} },
-      serverInfo: { name: 'mrvc-mcp', version: serverVersion },
-    });
+    // Answer with the version THIS server implements — never an arbitrary
+    // echo of the client's request (round16 P3 #97). MCP negotiation: the
+    // server picks a version it supports; a client asking for an unsupported
+    // revision must be answered with the supported one.
+    if (hasId) {
+      sendResult(id, {
+        protocolVersion: SUPPORTED_PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        serverInfo: { name: 'mrvc-mcp', version: serverVersion },
+      });
+    }
     return;
   }
-  // notifications/* carry no id and expect no reply
+  if (method === 'notifications/cancelled') {
+    // params: { requestId, reason? } — abort the matching tools/call
+    const params = (msg.params ?? {}) as { requestId?: unknown };
+    const requestId = params.requestId;
+    if (typeof requestId === 'string' || typeof requestId === 'number') {
+      inFlight.get(String(requestId))?.abort();
+    }
+    return;
+  }
+  // every other notifications/* carries no id and expects no reply
   if (method.startsWith('notifications/')) {
     return;
   }
   if (method === 'ping') {
-    sendResult(id, {});
+    if (hasId) sendResult(id, {});
     return;
   }
   if (method === 'tools/list') {
-    sendResult(id, { tools: listTools() });
+    if (hasId) sendResult(id, { tools: listTools() });
     return;
   }
   if (method === 'tools/call') {
+    // DECISION (round16 P3 #96): a tools/call WITHOUT an id is never
+    // executed. It would be a fire-and-forget side effect (build, write,
+    // flash) whose outcome cannot be reported, and answering it would emit
+    // an orphan id:null response. Dropped with a diagnostic on stderr.
+    if (!hasId) {
+      process.stderr.write('[mrvc-mcp] ignored a tools/call without an id (tool calls are requests, never notifications)\n');
+      return;
+    }
     const params = (msg.params ?? {}) as { name?: unknown; arguments?: unknown };
     if (typeof params.name !== 'string' || !params.name) {
       sendError(id, INVALID_PARAMS, 'tools/call requires a tool name');
       return;
     }
+    const controller = new AbortController();
+    const key = String(id);
+    inFlight.set(key, controller);
     try {
-      const result = await callTool(params.name, (params.arguments ?? {}) as Record<string, unknown>);
+      const result = await callTool(params.name, (params.arguments ?? {}) as Record<string, unknown>, { signal: controller.signal });
       sendResult(id, result);
     } catch (e) {
       // the only throw callTool itself makes is the unknown-tool case
       sendError(id, INVALID_PARAMS, e instanceof Error ? e.message : String(e));
+    } finally {
+      inFlight.delete(key);
     }
     return;
   }
-  if (msg.id !== undefined && msg.id !== null) {
+  if (hasId) {
     sendError(id, METHOD_NOT_FOUND, `method not found: ${method}`);
   }
 }

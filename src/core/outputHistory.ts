@@ -27,6 +27,12 @@ export type WrittenFile = { rel: string; sha256: string };
 export interface DirHistory {
   files: Map<string, string>;
   encoding?: AnsiArtifactEncoding;
+  /** this directory was proven to be a build output directory — set by a
+   *  clear whose generated-makefile anchor passed (round16 P3 #31) and by
+   *  every recorded write; it survives the removal of individual files, so a
+   *  later remove/clear still has ownership evidence after a keep-images
+   *  clear deleted the makefile family. */
+  owned: boolean;
 }
 
 export type PreBuildSnapshot = Map<string, { mtimeMs: number; size: number; sha256: string }>;
@@ -34,6 +40,7 @@ export type PreBuildSnapshot = Map<string, { mtimeMs: number; size: number; sha2
 interface HistoryEntryJson {
   files: Record<string, string>;
   encoding?: AnsiArtifactEncoding;
+  owned?: boolean;
 }
 
 interface HistoryFileJson {
@@ -73,18 +80,25 @@ export function sha256File(absPath: string): string | undefined {
 
 function resolveSafeChildDir(parentReal: string, childName: string, create: boolean): string | undefined {
   const target = path.join(parentReal, childName);
-  let st: fs.Stats;
-  try {
-    st = fs.lstatSync(target);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      if (!create) return undefined;
-      fs.mkdirSync(target);
+  let st: fs.Stats | undefined;
+  for (let attempt = 0; attempt < 5 && !st; attempt++) {
+    try {
       st = fs.lstatSync(target);
-    } else {
-      throw e;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') throw e;
+      if (!create) return undefined;
+      try {
+        fs.mkdirSync(target);
+      } catch (mkErr) {
+        const code = (mkErr as NodeJS.ErrnoException)?.code;
+        // (round16 P3 #33) another process created it between this lstat and
+        // this mkdir — inspect what it made instead of failing the whole
+        // record; the symlink/containment checks below still decide.
+        if (code !== 'EEXIST') throw mkErr;
+      }
     }
   }
+  if (!st) throw new Error(`metadata path keeps vanishing: ${target}`);
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error(`refusing to use linked or non-directory metadata path: ${target}`);
   }
@@ -160,6 +174,20 @@ function sleepSync(ms: number): void {
   Atomics.wait(LOCK_SLEEP_BUF, 0, 0, ms);
 }
 
+/** File-system codes that mean "the name is momentarily busy", never fatal:
+ *  Windows reports EPERM/EACCES while another process's lock file sits in its
+ *  delete-pending window (round16 P3 #32), EBUSY for a held file. */
+function lockContentionCode(code: string | undefined): boolean {
+  return code === 'EEXIST' || code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+}
+
+/** the owner-token text this module writes into its lock files
+ *  (`<pid>:<createdAt>:<hex nonce>`); a claimed file holding anything else
+ *  was not provably written by these lock writers. */
+function isOwnerTokenText(text: string): boolean {
+  return /^\d+:\d+:[0-9a-f]+$/.test(text.trim());
+}
+
 /** Cross-process owner-safe lock around output-history read-modify-write sequences
  *  (review round36 P3 / round37 P3): uses `wx` lockfile creation with a unique
  *  owner token, atomic rename claim for stale-lock recovery (never bare unlink),
@@ -178,7 +206,10 @@ export function withHistoryLock<T>(realMrvcDir: string, fn: () => T, timeoutMs =
       }
       break;
     } catch (e) {
-      if ((e as NodeJS.ErrnoException)?.code !== 'EEXIST') throw e;
+      // EPERM/EACCES are contention on Windows (another process's lock file
+      // in its delete-pending window) — wait/reclaim like EEXIST, never fail
+      // the whole history write (round16 P3 #32)
+      if (!lockContentionCode((e as NodeJS.ErrnoException)?.code)) throw e;
       try {
         const st = fs.lstatSync(lockPath);
         if (st.isSymbolicLink() || !st.isFile()) {
@@ -192,36 +223,73 @@ export function withHistoryLock<T>(realMrvcDir: string, fn: () => T, timeoutMs =
             claimed = true;
           } catch (renErr) {
             const code = (renErr as NodeJS.ErrnoException)?.code;
-            if (code === 'ENOENT') continue;
-            if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EBUSY') throw renErr;
+            // ENOENT: the lock vanished between the lstat and the rename —
+            // retry through the bounded wait rather than spinning here
+            if (code !== 'ENOENT' && code !== 'EACCES' && code !== 'EPERM' && code !== 'EBUSY') throw renErr;
           }
           if (claimed) {
+            let keepClaim = false;
             try {
               const claimSt = fs.lstatSync(claimPath);
               if (!claimSt.isSymbolicLink() && claimSt.isFile() && Date.now() - claimSt.mtimeMs > HISTORY_LOCK_STALE_MS) {
+                // still stale: nobody's live lock — dropping it is safe
                 fs.unlinkSync(claimPath);
                 continue;
               }
-              // Non-replace restore (review round38 P3): linkSync fails with
-              // EEXIST if another process acquired a fresh lock meanwhile, so
-              // an un-stale claim never overwrites an active lock.
-              try {
-                fs.linkSync(claimPath, lockPath);
-              } catch {
-                // lockPath appeared or link unsupported — safe to drop claim
+              if (!claimSt.isSymbolicLink() && claimSt.isFile()) {
+                // A LIVE lock was parked by our rename. Verify the claim
+                // content is one of this module's owner-token locks before
+                // restoring it — unreadable/unrecognized content is never
+                // discarded on the assumption that it was safe to drop.
+                let claimText: string | undefined;
+                try {
+                  claimText = fs.readFileSync(claimPath, 'utf-8');
+                } catch {
+                  claimText = undefined;
+                }
+                if (claimText === undefined || !isOwnerTokenText(claimText)) {
+                  keepClaim = true;
+                } else {
+                  try {
+                    // Non-replace restore WITHOUT hard links (round16 P3
+                    // #34): copyFileSync with COPYFILE_EXCL works on volumes
+                    // without link support and fails with EEXIST when another
+                    // process acquired the name meanwhile, so a live claim is
+                    // never overwritten and never silently dropped.
+                    fs.copyFileSync(claimPath, lockPath, fs.constants.COPYFILE_EXCL);
+                  } catch (copyErr) {
+                    const code = (copyErr as NodeJS.ErrnoException)?.code;
+                    // EEXIST: a fresh lock now owns the name — safe to drop
+                    // the claim. ENOENT: the claim vanished. Anything else:
+                    // we neither restored it nor proved it safe to drop —
+                    // keep it instead of losing a possibly-live lock.
+                    if (code !== 'EEXIST' && code !== 'ENOENT') keepClaim = true;
+                  }
+                }
               }
             } finally {
-              try {
-                fs.unlinkSync(claimPath);
-              } catch {
-                // ignore stale claim cleanup failure
+              if (!keepClaim) {
+                try {
+                  fs.unlinkSync(claimPath);
+                } catch {
+                  // ignore stale claim cleanup failure
+                }
               }
+            }
+            if (keepClaim) {
+              // the claim could neither be restored nor proven safe to drop:
+              // refuse to enter the critical section instead of running it
+              // while the parked (possibly live) holder still may
+              throw new Error(`output-history lock claim could not be restored without overwriting: ${claimPath}`);
             }
           }
         }
       } catch (statErr) {
-        if ((statErr as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
-        throw statErr;
+        const code = (statErr as NodeJS.ErrnoException)?.code;
+        // ENOENT: the lock vanished between the open and the lstat; EPERM /
+        // EACCES / EBUSY: momentary contention — both retry through the
+        // bounded wait below instead of failing here.
+        if (code !== 'ENOENT' && !lockContentionCode(code)) throw statErr;
       }
       if (Date.now() >= deadline) {
         throw new Error(`timed out waiting for output-history lock: ${lockPath}`);
@@ -266,6 +334,9 @@ function validateHistoryStore(raw: unknown, file: string): HistoryFileJson {
     if (entry.encoding !== undefined && typeof entry.encoding !== 'string') {
       throw new Error(`corrupted output history "${file}": invalid encoding for "${k}"`);
     }
+    if (entry.owned !== undefined && typeof entry.owned !== 'boolean') {
+      throw new Error(`corrupted output history "${file}": invalid ownership flag for "${k}"`);
+    }
     const cleanFiles: Record<string, string> = {};
     for (const [fk, fv] of Object.entries(entry.files as Record<string, unknown>)) {
       if (typeof fv !== 'string' || !fv) {
@@ -276,25 +347,59 @@ function validateHistoryStore(raw: unknown, file: string): HistoryFileJson {
     dirs[k] = {
       files: cleanFiles,
       ...(typeof entry.encoding === 'string' ? { encoding: entry.encoding as AnsiArtifactEncoding } : {}),
+      ...(entry.owned === true ? { owned: true } : {}),
     };
   }
   return { version: 1, dirs };
 }
 
-function readHistoryStore(projectRoot: string): HistoryFileJson {
+interface ReadHistoryMeta {
+  store: HistoryFileJson;
+  filePath?: string;
+  size?: number;
+  mtimeMs?: number;
+}
+
+function readHistoryStoreWithMeta(projectRoot: string): ReadHistoryMeta {
   const realMrvcDir = resolveSafeHistoryDir(projectRoot, false);
-  if (!realMrvcDir) return { version: 1, dirs: {} };
+  if (!realMrvcDir) return { store: { version: 1, dirs: {} } };
   const fileInfo = assertContainedMetaFile(realMrvcDir, 'output-history.json', true);
-  if (!fileInfo.exists) return { version: 1, dirs: {} };
+  if (!fileInfo.exists) return { store: { version: 1, dirs: {} } };
   let parsed: unknown;
+  let rawBuf: Buffer;
+  let st: fs.Stats;
   try {
-    parsed = JSON.parse(fs.readFileSync(fileInfo.path, 'utf-8'));
+    st = fs.lstatSync(fileInfo.path);
+    rawBuf = fs.readFileSync(fileInfo.path);
+    parsed = JSON.parse(rawBuf.toString('utf-8'));
   } catch (e) {
     throw new Error(
       `unreadable or corrupted output history "${fileInfo.path}" (${e instanceof Error ? e.message : String(e)}) — refusing unverified deletion; inspect or remove the file and rebuild`
     );
   }
-  return validateHistoryStore(parsed, fileInfo.path);
+  return {
+    store: validateHistoryStore(parsed, fileInfo.path),
+    filePath: fileInfo.path,
+    size: rawBuf.length,
+    mtimeMs: st.mtimeMs,
+  };
+}
+
+function readHistoryStore(projectRoot: string): HistoryFileJson {
+  return readHistoryStoreWithMeta(projectRoot).store;
+}
+
+/** Verify the store file read earlier is still present and untouched before
+ *  skipping a rewrite (final review P3-2: restores self-healing if an external
+ *  actor deleted or truncated output-history.json in the read-to-skip window). */
+function historyFileStillIntact(meta: ReadHistoryMeta): boolean {
+  if (!meta.filePath || meta.size === undefined || meta.mtimeMs === undefined) return false;
+  try {
+    const st = fs.lstatSync(meta.filePath, { throwIfNoEntry: false });
+    return Boolean(st && !st.isSymbolicLink() && st.isFile() && st.size === meta.size && st.mtimeMs === meta.mtimeMs);
+  } catch {
+    return false;
+  }
 }
 
 function appendGitignoreEntriesUnlocked(realMrvcDir: string, entries: readonly string[]): void {
@@ -350,7 +455,10 @@ function writeHistoryStore(projectRoot: string, store: HistoryFileJson): void {
   }
   const tmp = path.join(realMrvcDir, `output-history.json.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
   try {
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + '\n', { encoding: 'utf-8', flag: 'wx' });
+    // compact on disk: output-history.json routinely holds tens of thousands
+    // of entries (24k outputs ≈ 2.4 MB pretty-printed); the file is machine
+    // state, read by JSON.parse only (round16 perf P1)
+    fs.writeFileSync(tmp, JSON.stringify(store) + '\n', { encoding: 'utf-8', flag: 'wx' });
     assertContainedMetaFile(realMrvcDir, 'output-history.json', true);
     for (let attempt = 0; ; attempt++) {
       try {
@@ -404,10 +512,11 @@ function safeChildPath(realDir: string, rel: string): { normRel: string; abs: st
 export function loadDirHistory(projectRoot: string, realDir: string): DirHistory {
   const store = readHistoryStore(projectRoot);
   const entry = store.dirs[fold(realDir)];
-  if (!entry) return { files: new Map() };
+  if (!entry) return { files: new Map(), owned: false };
   return {
     files: new Map<string, string>(Object.entries(entry.files)),
     encoding: entry.encoding,
+    owned: entry.owned === true,
   };
 }
 
@@ -431,24 +540,123 @@ export function recordWrittenFiles(
       const sha256 = sha256File(target.abs);
       if (sha256) writes.push({ rel: target.normRel, sha256 });
     }
-    if (!writes.length && !encoding) return;
+    commitWrittenFiles(projectRoot, realD, writes, encoding);
+  } catch {
+    // history recording is best-effort; never fail a build/generate
+  }
+}
+
+/** Record files whose SHA-256 is already known — the generator hashes the
+ *  exact encoded buffer it just wrote, so the same bytes need not be read
+ *  back from disk (round16 perf P1). Containment/type checks are unchanged. */
+export function recordWrittenFilesWithHashes(
+  projectRoot: string,
+  buildDir: string,
+  hashes: ReadonlyMap<string, string>,
+  encoding?: AnsiArtifactEncoding
+): void {
+  try {
+    const realD = resolveContainedRealDir(projectRoot, buildDir);
+    if (!realD) return;
+    const writes: WrittenFile[] = [];
+    for (const [rel, sha256] of hashes) {
+      const target = safeChildPath(realD, rel);
+      if (!target || !sha256) continue;
+      // preserve regular-file / non-symlink parity with recordWrittenFiles
+      // without reading file contents back (round16 perf P1 review P3-2)
+      const st = fs.lstatSync(target.abs, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+      writes.push({ rel: target.normRel, sha256 });
+    }
+    commitWrittenFiles(projectRoot, realD, writes, encoding);
+  } catch {
+    // best-effort
+  }
+}
+
+function mapsEqual(a: ReadonlyMap<string, string>, b: ReadonlyMap<string, string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) if (b.get(k) !== v) return false;
+  return true;
+}
+
+function commitWrittenFiles(
+  projectRoot: string,
+  realD: string,
+  writes: readonly WrittenFile[],
+  encoding?: AnsiArtifactEncoding
+): void {
+  if (!writes.length && !encoding) return;
+  const realMrvcDir = resolveSafeHistoryDir(projectRoot, true)!;
+  withHistoryLock(realMrvcDir, () => {
+    const readMeta = readHistoryStoreWithMeta(projectRoot);
+    const store = readMeta.store;
+    const dirKey = fold(realD);
+    const prevEntry = store.dirs[dirKey];
+    const prevMap = new Map<string, string>(prevEntry ? Object.entries(prevEntry.files) : []);
+    const nextMap = updateHistory(prevMap, writes);
+    const nextEncoding = encoding ?? prevEntry?.encoding;
+    const filesObj: Record<string, string> = {};
+    for (const [k, v] of nextMap) filesObj[k] = v;
+    // Nothing changed and the ownership proof is already on disk (the common
+    // case: every build regenerates byte-identical makefiles): skip the
+    // whole-file JSON rewrite (round16 perf P1), PROVIDED the store file we
+    // read is still intact on disk (final review P3-2: external delete or
+    // truncation falls through to writeHistoryStore and self-heals). The
+    // IGNORE invariant is never skipped with it (fail closed).
+    if (
+      prevEntry?.owned === true &&
+      prevEntry.encoding === nextEncoding &&
+      mapsEqual(prevMap, nextMap) &&
+      historyFileStillIntact(readMeta)
+    ) {
+      if (!ensureHistoryIgnore(realMrvcDir)) {
+        throw new Error('refusing to leave output-history.json unignored');
+      }
+      return;
+    }
+    store.dirs[dirKey] = {
+      files: filesObj,
+      encoding: nextEncoding,
+      // a recorded write proves this directory is build output (round16 P3 #31)
+      owned: true,
+    };
+    writeHistoryStore(projectRoot, store);
+  });
+}
+
+/**
+ * Record that `buildDir` is (still) proven to be THIS build's output
+ * directory. A keep-images clear deletes the generated makefile family — the
+ * usual ownership anchor — while the directory keeps existing; this durable
+ * directory-level record lets a later remove/clear prove ownership without
+ * it (round16 P3 #31). Best effort, like the file records.
+ */
+export function recordDirOwned(projectRoot: string, buildDir: string): void {
+  try {
+    const realD = resolveContainedRealDir(projectRoot, buildDir);
+    if (!realD) return;
     const realMrvcDir = resolveSafeHistoryDir(projectRoot, true)!;
     withHistoryLock(realMrvcDir, () => {
-      const store = readHistoryStore(projectRoot);
+      const readMeta = readHistoryStoreWithMeta(projectRoot);
+      const store = readMeta.store;
       const dirKey = fold(realD);
       const prevEntry = store.dirs[dirKey];
-      const prevMap = new Map<string, string>(prevEntry ? Object.entries(prevEntry.files) : []);
-      const nextMap = updateHistory(prevMap, writes);
-      const filesObj: Record<string, string> = {};
-      for (const [k, v] of nextMap) filesObj[k] = v;
+      if (prevEntry?.owned && historyFileStillIntact(readMeta)) {
+        if (!ensureHistoryIgnore(realMrvcDir)) {
+          throw new Error('refusing to leave output-history.json unignored');
+        }
+        return;
+      }
       store.dirs[dirKey] = {
-        files: filesObj,
-        encoding: encoding ?? prevEntry?.encoding,
+        files: prevEntry?.files ?? {},
+        ...(prevEntry?.encoding ? { encoding: prevEntry.encoding } : {}),
+        owned: true,
       };
       writeHistoryStore(projectRoot, store);
     });
   } catch {
-    // history recording is best-effort; never fail a build/generate
+    // best-effort: the next anchored clear records it again
   }
 }
 
@@ -464,8 +672,11 @@ export function snapshotExistingOutputs(buildDir: string, relPaths: readonly str
       const target = safeChildPath(realD, rawRel);
       if (!target) continue;
       try {
-        const st = fs.lstatSync(target.abs);
-        if (st.isSymbolicLink() || !st.isFile()) continue;
+        // throwIfNoEntry avoids an exception per absent candidate (the .su
+        // entries of a non-analysis build are always absent); non-ENOENT
+        // errors still land in the per-file catch below
+        const st = fs.lstatSync(target.abs, { throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
         const sha256 = createHash('sha256').update(fs.readFileSync(target.abs)).digest('hex');
         snap.set(fold(target.normRel), { mtimeMs: st.mtimeMs, size: st.size, sha256 });
       } catch {
@@ -489,27 +700,29 @@ export function recordBuildOutputs(
   try {
     const realD = resolveContainedRealDir(projectRoot, buildDir);
     if (!realD) return;
-    const touched: string[] = [];
+    const writes: WrittenFile[] = [];
     for (const rawRel of relPaths) {
       const target = safeChildPath(realD, rawRel);
       if (!target) continue;
       try {
-        const st = fs.lstatSync(target.abs);
-        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const st = fs.lstatSync(target.abs, { throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
         const prev = before.get(fold(target.normRel));
-        if (!prev) {
-          touched.push(target.normRel);
+        if (!prev || st.mtimeMs !== prev.mtimeMs || st.size !== prev.size) {
+          // stat alone proves make created/rewrote it: hash once and commit directly
+          const sha = createHash('sha256').update(fs.readFileSync(target.abs)).digest('hex');
+          writes.push({ rel: target.normRel, sha256: sha });
           continue;
         }
+        // same mtime & size: hash once and reuse that digest if content changed
+        // (avoids a second read through recordWrittenFiles — round16 perf P1 review P3-2)
         const sha = createHash('sha256').update(fs.readFileSync(target.abs)).digest('hex');
-        if (st.mtimeMs !== prev.mtimeMs || st.size !== prev.size || sha !== prev.sha256) {
-          touched.push(target.normRel);
-        }
+        if (sha !== prev.sha256) writes.push({ rel: target.normRel, sha256: sha });
       } catch {
         // absent
       }
     }
-    if (touched.length) recordWrittenFiles(projectRoot, buildDir, touched);
+    if (writes.length) commitWrittenFiles(projectRoot, realD, writes);
   } catch {
     // best-effort
   }
@@ -535,7 +748,10 @@ export function pruneDeletedHistory(projectRoot: string, realDir: string, delete
         }
       }
       if (!changed) return;
-      if (Object.keys(entry.files).length === 0) {
+      // an emptied directory KEEPS its entry when it is a proven build output
+      // directory: the ownership flag is the only evidence left after a clear
+      // deleted every recorded file (round16 P3 #31)
+      if (Object.keys(entry.files).length === 0 && entry.owned !== true) {
         delete store.dirs[dirKey];
       }
       writeHistoryStore(projectRoot, store);

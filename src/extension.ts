@@ -427,13 +427,35 @@ function startExtension(context: vscode.ExtensionContext): void {
   // solution on activation — the persisted "explicitly opened this solution"
   // state; plain folder windows never have this setting
   const slnSetting = vscode.workspace.getConfiguration('mrvc').get<string>('solution');
-  if (slnSetting && fs.existsSync(slnSetting)) {
-    store.addSolution(slnSetting);
-  } else if (slnSetting) {
-    // stale path (renamed/moved solution, or a tree copied to another
-    // machine): repair from a sibling *.wvsln instead of silently opening
-    // the window as a plain folder
-    void recoverSolutionPath(store, slnSetting);
+  if (slnSetting) {
+    let isFile = false;
+    try {
+      isFile = fs.statSync(slnSetting).isFile();
+    } catch {
+      isFile = false;
+    }
+    if (isFile) {
+      try {
+        const loaded = store.addSolution(slnSetting);
+        if (!loaded) {
+          // addSolution returns null when its existsSync probe finds the file
+          // gone/unreadable (EACCES/EBUSY are swallowed) — the stat above can
+          // lose that race. Do not fall into folder mode silently: run the
+          // stale-path recovery, which either adopts a sibling solution or
+          // reports why nothing could be loaded (round16 P3 #58).
+          void recoverSolutionPath(store, slnSetting);
+        }
+      } catch (e) {
+        void vscode.window.showWarningMessage(t('solutionLoadFailed', slnSetting, e instanceof Error ? e.message : String(e)));
+      }
+    } else if (fs.existsSync(slnSetting)) {
+      void vscode.window.showWarningMessage(t('solutionLoadFailed', slnSetting, 'path is not a file'));
+    } else {
+      // stale path (renamed/moved solution, or a tree copied to another
+      // machine): repair from a sibling *.wvsln instead of silently opening
+      // the window as a plain folder
+      void recoverSolutionPath(store, slnSetting);
+    }
   }
 
   // ---- commands ----

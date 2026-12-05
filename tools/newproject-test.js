@@ -5,6 +5,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const testEnv = require('./test-env.js');
 
 let failures = 0;
 const check = (name, cond) => {
@@ -17,18 +18,16 @@ const { chipDbRoot } = require('../out/core/chipdb.js');
 const { Cproject } = require('../out/core/cproject.js');
 const { scanSources } = require('../out/core/scan.js');
 
-// prefer an env override, then the common install roots
-const MRS2_ROOT =
-  process.env.MRS2_HOME ||
-  ['C:/MounRiver/MounRiver_Studio2', 'D:/MounRiver/MounRiver_Studio2'].find((r) =>
-    fs.existsSync(path.join(r, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'manifest.json'))
-  );
-const RES = MRS2_ROOT ? `${MRS2_ROOT}/resources/app/resources/win32` : 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32';
+// prefer an env override, then the common install roots (MRS3 SDK is drop-in)
+const MRS_ROOT = testEnv.mrs('mrs2') ?? testEnv.mrs('mrs3');
+const RES = MRS_ROOT
+  ? testEnv.resourcesDir(MRS_ROOT)
+  : path.join('Z:', 'no-such-mrs', 'resources', 'app', 'resources', testEnv.PLATFORM_LAYER);
 check('sdkRoot joins resourcesWin32', sdkRoot(RES).endsWith(path.join('components', 'WCH', 'SDK', 'default')));
 check('chipDbRoot agrees on SDK location', path.basename(chipDbRoot(RES)) === 'default');
 
 if (!fs.existsSync(sdkRoot(RES))) {
-  console.log('SKIP  new-project (MRS2 SDK not present)');
+  console.log('SKIP  new-project (MRS2/MRS3 SDK not present)');
   process.exit(0);
 }
 

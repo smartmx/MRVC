@@ -853,6 +853,314 @@ if (!realSrc) {
   );
 }
 
+// --- round16 regressions (fixture-independent): include/exclude source
+// entries (P2-1, P3-18/P3-19), the scan-side exclusion state (P3-24/P3-25),
+// dotted enumerated ids (P3-77), the build-identity '=' refusal (P2-2) and
+// the configuration-write behaviours (P3-20/21/22/23).
+{
+  const { scanSources, isLogicExcluded, exclusionFsPaths } = require('../out/core/scan.js');
+  const { validateBuildIdentityField } = require('../out/core/cproject.js');
+  const { readProjectFile, staleLinkedFolders, repairLinkedResources } = require('../out/core/projectFile.js');
+
+  const entryXml = (name, excluding) =>
+    `<entry${excluding ? ` excluding="${excluding}"` : ''} flags="VALUE_WORKSPACE_PATH|RESOLVED" kind="sourcePath" name="${name}"/>`;
+  const scanProject = (dir, entries, extraOptions = '') => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.project'),
+      '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>ScanProbe</name></projectDescription>',
+      'utf-8'
+    );
+    const raw = cpXml(['obj'])
+      .replace('<option id="o0"', `${extraOptions}<option id="o0"`)
+      .replace('</toolChain>', `</toolChain><sourceEntries>${entries.map(([n, ex]) => entryXml(n, ex)).join('')}</sourceEntries>`);
+    fs.writeFileSync(path.join(dir, '.cproject'), raw, 'utf-8');
+    return dir;
+  };
+  const loadCp = (dir) => Cproject.load(dir, { repairProject: false });
+  const mkSrc = (dir, rel) => {
+    const p = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, 'int x;\n');
+  };
+  const scanned = (cp) => {
+    const all = [];
+    for (const arr of scanSources(cp).values()) for (const f of arr) all.push(f.logicName);
+    return all.sort();
+  };
+
+  // P2-1: including a root-level FILE only strips the token
+  {
+    const dir = scanProject(path.join(scratch, 'r16-file'), [['', '']]);
+    mkSrc(dir, 'main.c');
+    const cp = loadCp(dir);
+    cp.excludeResource('main.c');
+    cp.save();
+    check('r16 file include: exclude wrote the root token', loadCp(dir).sourceEntries[0].excluding.includes('main.c'));
+    cp.includeResource('main.c');
+    cp.save();
+    const after = loadCp(dir);
+    check('r16 file include: no sourceEntry is created for a file', !after.sourceEntries.some((e) => e.name === 'main.c'));
+    let scanErr = '';
+    try {
+      scanned(after);
+    } catch (e) {
+      scanErr = String((e && e.message) || e);
+    }
+    check('r16 file include: scanSources does not throw ENOTDIR', scanErr === '', scanErr.slice(0, 140));
+  }
+
+  // P3-18: folder-relative tokens only match the NAMED entry, never the root
+  {
+    const dir = scanProject(path.join(scratch, 'r16-variants'), [['', 'app.c|Foo'], ['Foo', 'app.c'], ['FooBar', '']]);
+    mkSrc(dir, 'app.c');
+    mkSrc(dir, 'Foo/app.c');
+    mkSrc(dir, 'FooBar/keep.c');
+    const cp = loadCp(dir);
+    cp.includeResource('Foo/app.c');
+    cp.save();
+    const after = loadCp(dir);
+    const root = after.sourceEntries.find((e) => e.name === '');
+    const foo = after.sourceEntries.find((e) => e.name === 'Foo');
+    check('r16 variants: the root token app.c survives', root.excluding.includes('app.c'), root.excluding.join('|'));
+    check('r16 variants: the root token Foo survives', root.excluding.includes('Foo'), root.excluding.join('|'));
+    check('r16 variants: the named entry token was removed', foo.excluding.length === 0, foo.excluding.join('|'));
+    check('r16 variants: root app.c stays excluded from the build', isLogicExcluded(after, 'app.c') === true);
+    check('r16 variants: Foo/app.c is included again', isLogicExcluded(after, 'Foo/app.c') === false);
+  }
+
+  // P3-19: Exclude -> Include of a top-level folder restores its excluding list
+  {
+    const dir = scanProject(path.join(scratch, 'r16-startup'), [['', ''], ['Startup', 'startup_ch32v30x_D8.S'], ['Core', '']]);
+    mkSrc(dir, 'Startup/startup_ch32v30x_D8.S');
+    mkSrc(dir, 'Startup/startup_ch32v30x_D0.S');
+    mkSrc(dir, 'Core/core.c');
+    const cp = loadCp(dir);
+    cp.excludeResource('Startup');
+    cp.save();
+    // the Include command loads the project independently (fresh model)
+    const cp2 = loadCp(dir);
+    check('r16 startup: exclude removed the named entry', !cp2.sourceEntries.some((e) => e.name === 'Startup'));
+    cp2.includeResource('Startup');
+    cp2.save();
+    const after = loadCp(dir);
+    const startup = after.sourceEntries.find((e) => e.name === 'Startup');
+    check('r16 startup: include recreated the entry', !!startup);
+    check(
+      'r16 startup: the excluding list came back',
+      !!startup && startup.excluding.join('|') === 'startup_ch32v30x_D8.S',
+      startup && startup.excluding.join('|')
+    );
+    const files = scanned(after);
+    check('r16 startup: the excluded startup stays out of the build', !files.includes('Startup/startup_ch32v30x_D8.S'), files.join(','));
+    check('r16 startup: the other startup is built', files.includes('Startup/startup_ch32v30x_D0.S'), files.join(','));
+    const sidecar = path.join(dir, '.vscode', 'mrvc', 'excluded-entries.json');
+    const sideDoc = JSON.parse(fs.readFileSync(sidecar, 'utf-8'));
+    check('r16 startup: the sidecar entry is dropped on restore', !Object.keys(sideDoc.entries).some((k) => k.toLowerCase() === 'startup'));
+    // a corrupt sidecar never blocks the edit
+    const dir2 = scanProject(path.join(scratch, 'r16-startup-corrupt'), [['', ''], ['Lib', 'skip.c'], ['App', '']]);
+    mkSrc(dir2, 'Lib/skip.c');
+    mkSrc(dir2, 'Lib/keep.c');
+    mkSrc(dir2, 'App/a.c');
+    fs.mkdirSync(path.join(dir2, '.vscode', 'mrvc'), { recursive: true });
+    fs.writeFileSync(path.join(dir2, '.vscode', 'mrvc', 'excluded-entries.json'), '{not json', 'utf-8');
+    const c3 = loadCp(dir2);
+    c3.excludeResource('Lib');
+    c3.save();
+    let corruptErr = '';
+    try {
+      const c4 = loadCp(dir2);
+      c4.includeResource('Lib');
+      c4.save();
+    } catch (e) {
+      corruptErr = String((e && e.message) || e);
+    }
+    check('r16 startup: corrupt sidecar tolerated', corruptErr === '' && !!loadCp(dir2).sourceEntries.find((e) => e.name === 'Lib'), corruptErr);
+    // round16 follow-up: the sidecar is git-ignored …
+    {
+      const gi = path.join(dir, '.vscode', 'mrvc', '.gitignore');
+      const lines = fs.existsSync(gi) ? fs.readFileSync(gi, 'utf-8').split(/\r?\n/).map((l) => l.trim()) : [];
+      check('r16 startup: excluded-entries.json is git-ignored', lines.includes('excluded-entries.json'), lines.join('|'));
+    }
+    // … and a linked sidecar FILE is never written through (containment).
+    // Use an NTFS temp root: SMB shares may report nlink=1 for hardlinks,
+    // which would make the hardlink branch untestable there.
+    {
+      const os = require('os');
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-sidecar-'));
+      const dir3 = scanProject(path.join(tmpRoot, 'proj'), [['', ''], ['Startup', 'startup_ch32v30x_D8.S']]);
+      try {
+        mkSrc(dir3, 'Startup/startup_ch32v30x_D8.S');
+        mkSrc(dir3, 'Startup/startup_ch32v30x_D0.S');
+        fs.mkdirSync(path.join(dir3, '.vscode', 'mrvc'), { recursive: true });
+        const victim = path.join(tmpRoot, 'victim.txt');
+        fs.writeFileSync(victim, 'VICTIM');
+        const side = path.join(dir3, '.vscode', 'mrvc', 'excluded-entries.json');
+        let made = 'none';
+        try {
+          fs.symlinkSync(victim, side, 'file');
+          made = 'symlink';
+        } catch {
+          try {
+            fs.linkSync(victim, side);
+            made = 'hardlink';
+          } catch {
+            made = 'none';
+          }
+        }
+        if (made === 'hardlink' && fs.lstatSync(side).nlink <= 1) made = 'hardlink-unreported';
+        if (made === 'symlink' || made === 'hardlink') {
+          const c5 = loadCp(dir3);
+          c5.excludeResource('Startup');
+          c5.save();
+          check(
+            'r16 startup: a linked sidecar file is never written through',
+            fs.readFileSync(victim, 'utf-8') === 'VICTIM',
+            fs.readFileSync(victim, 'utf-8')
+          );
+        } else {
+          console.log('SKIP  r16 startup: sidecar link guard (host cannot expose a detectable link)');
+        }
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    }
+  }
+
+  // P3-24/P3-25: nested named entries and root-token markers agree with the scan
+  {
+    const dir = scanProject(path.join(scratch, 'r16-nested'), [['', ''], ['APP', 'skip.c'], ['APP/sub', 'x.c'], ['src/foo', 'bar.c']]);
+    for (const f of ['APP/keep.c', 'APP/skip.c', 'APP/sub/x.c', 'APP/sub/y.c', 'src/foo/bar.c', 'src/foo/ok.c', 'root.c']) mkSrc(dir, f);
+    const cp = loadCp(dir);
+    const files = scanned(cp);
+    check('r16 nested: scan excludes src/foo/bar.c', !files.includes('src/foo/bar.c'), files.join(','));
+    check('r16 nested: isLogicExcluded agrees for src/foo/bar.c', isLogicExcluded(cp, 'src/foo/bar.c') === true);
+    check('r16 nested: isLogicExcluded agrees for src/foo/ok.c', isLogicExcluded(cp, 'src/foo/ok.c') === false);
+    check('r16 nested: an outer entry re-includes APP/sub/x.c (scan)', files.includes('APP/sub/x.c'), files.join(','));
+    check('r16 nested: isLogicExcluded agrees for APP/sub/x.c', isLogicExcluded(cp, 'APP/sub/x.c') === false);
+    check('r16 nested: APP/skip.c is excluded in both views', isLogicExcluded(cp, 'APP/skip.c') === true && !files.includes('APP/skip.c'));
+
+    const dir25 = scanProject(path.join(scratch, 'r16-marker'), [['', 'foo/bar.c'], ['foo', '']]);
+    mkSrc(dir25, 'foo/bar.c');
+    const cp25 = loadCp(dir25);
+    check('r16 marker: scan compiles foo/bar.c', scanned(cp25).includes('foo/bar.c'));
+    check('r16 marker: isLogicExcluded is false for foo/bar.c', isLogicExcluded(cp25, 'foo/bar.c') === false);
+    check('r16 marker: the tree does not decorate foo/bar.c as excluded', exclusionFsPaths(cp25, dir25).length === 0);
+    const dir25b = scanProject(path.join(scratch, 'r16-marker-real'), [['', 'foo/bar.c'], ['other', '']]);
+    mkSrc(dir25b, 'foo/bar.c');
+    mkSrc(dir25b, 'other/x.c');
+    check('r16 marker: a real root exclusion is still decorated', exclusionFsPaths(loadCp(dir25b), dir25b).length === 1);
+  }
+
+  // P3-77: dotted enumerated choice ids keep their full tail
+  {
+    const stdId = 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.c.compiler.std.iso9899.1994090';
+    const extra =
+      `<option id="stdopt" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.c.compiler.std" value="${stdId}" valueType="enumerated"/>`;
+    const dir = scanProject(path.join(scratch, 'r16-std'), [['', '']], extra);
+    const cp = loadCp(dir);
+    check('r16 std: optionEnum keeps iso9899.1994090 whole', cp.optionEnum('c.compiler.std') === 'iso9899.1994090', cp.optionEnum('c.compiler.std'));
+    check('r16 std: languageStandard is the dotted choice', cp.languageStandard === 'iso9899.1994090', cp.languageStandard);
+    const extra2 =
+      '<option id="opt2" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.optimization.level" value="ilg.gnumcueclipse.managedbuild.cross.riscv.option.optimization.level.size" valueType="enumerated"/>';
+    const dir2 = scanProject(path.join(scratch, 'r16-std-plain'), [['', '']], extra2);
+    check('r16 std: plain choices unchanged', loadCp(dir2).optimizationLevel === 'size', loadCp(dir2).optimizationLevel);
+  }
+
+  // P2-2: '=' is a make/shell metacharacter for build identity fields
+  {
+    check('r16 identity: a=b is refused', !!validateBuildIdentityField('artifactName', 'a=b'));
+    check('r16 identity: prefix containing = is refused', !!validateBuildIdentityField('outputPrefix', 'pre='));
+    check('r16 identity: ${ProjName} stays allowed', validateBuildIdentityField('artifactName', '${ProjName}', { allowProjNameMacro: true }) === undefined);
+  }
+
+  // P3-21: an unknown copyFrom must throw, not clone the active config
+  {
+    const p = makeProject(path.join(scratch, 'r16-add'), ['obj', 'dbg']);
+    const before = fs.readFileSync(path.join(p, '.cproject'), 'utf-8');
+    let err = '';
+    try {
+      addConfiguration(p, 'dbg2', 'NOPE');
+    } catch (e) {
+      err = String((e && e.message) || e);
+    }
+    check('r16 add: unknown copyFrom throws unknown configuration', /unknown configuration/.test(err), err);
+    check('r16 add: the refusal wrote nothing', fs.readFileSync(path.join(p, '.cproject'), 'utf-8') === before);
+    const added = addConfiguration(p, 'dbg2', 'dbg');
+    check('r16 add: copiedFrom reports the actual source', added.copiedFrom === 'dbg', added.copiedFrom);
+    const activeCopy = addConfiguration(p, 'dbg3');
+    check('r16 add: undefined copyFrom copies the active configuration', activeCopy.copiedFrom === 'obj', activeCopy.copiedFrom);
+    check(
+      'r16 add: the named copy carries the source settings',
+      blocksOf(fs.readFileSync(path.join(p, '.cproject'), 'utf-8'))
+        .filter((b) => b.text.includes('name="dbg2"'))
+        .some((b) => /level\.size/.test(b.text))
+    );
+    // copyFrom by INDEX still works for same-named rows (existing contract)
+    check('r16 add: index-addressed copy still returns copiedFrom', addConfiguration(p, 'dbg4', 'dbg', 1).copiedFrom === 'dbg');
+  }
+
+  // P3-22: a case-only rename must not trip over the configuration's own dir
+  {
+    const p = makeProject(path.join(scratch, 'r16-case'), ['obj', 'dbg']);
+    fs.mkdirSync(path.join(p, 'obj'), { recursive: true });
+    fs.writeFileSync(path.join(p, 'obj', 'main.o'), 'obj');
+    let err = '';
+    try {
+      renameConfiguration(p, 'obj', 'OBJ');
+    } catch (e) {
+      err = String((e && e.message) || e);
+    }
+    check('r16 case rename: obj -> OBJ succeeds after a build', err === '', err.slice(0, 180));
+    check('r16 case rename: the new spelling is active', Cproject.load(p).configurationNames[0] === 'OBJ', Cproject.load(p).configurationNames.join(','));
+    // renaming onto an unrelated existing directory still refuses
+    const p2 = makeProject(path.join(scratch, 'r16-case-occupied'), ['obj', 'dbg']);
+    fs.mkdirSync(path.join(p2, 'src'), { recursive: true });
+    let err2 = '';
+    try {
+      renameConfiguration(p2, 'obj', 'src');
+    } catch (e) {
+      err2 = String((e && e.message) || e);
+    }
+    check('r16 case rename: a real directory collision still refuses', /already exists/.test(err2), err2.slice(0, 160));
+  }
+
+  // P3-23: an empty Target Path uses the NEW active configuration's artifactName
+  {
+    const p = makeProject(path.join(scratch, 'r16-target'), ['obj1', 'obj']);
+    let n = 0;
+    const raw = cpXml(['obj1', 'obj']).replace(/artifactName="\$\{ProjName\}"/g, () =>
+      n++ === 0 ? 'artifactName="OldArt"' : 'artifactName="NewArt"'
+    );
+    fs.writeFileSync(path.join(p, '.cproject'), raw, 'utf-8');
+    fs.writeFileSync(path.join(p, '.template'), template(''), 'utf-8');
+    const res = switchConfiguration(p, 'obj');
+    check('r16 target: empty Target Path uses the new artifact name', res.targetPath === 'obj/NewArt.hex', String(res.targetPath));
+    check('r16 target: .template carries the new path', fs.readFileSync(path.join(p, '.template'), 'utf-8').includes('Target Path=obj/NewArt.hex'));
+  }
+
+  // P3-20: configuration writes must not ride the .project stale-link repair
+  {
+    const p = makeProject(path.join(scratch, 'r16-repair'), ['obj1', 'obj']);
+    fs.mkdirSync(path.join(p, 'Shared'), { recursive: true });
+    fs.writeFileSync(path.join(p, 'Shared', 'x.c'), 'int x;\n');
+    const projXml =
+      '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>Demo</name><linkedResources><link><name>Shared</name><type>2</type><location>Z:/gone/machine/Shared</location></link></linkedResources></projectDescription>';
+    fs.writeFileSync(path.join(p, '.project'), projXml, 'utf-8');
+    addConfiguration(p, 'extra');
+    check('r16 repair: addConfiguration leaves .project untouched', fs.readFileSync(path.join(p, '.project'), 'utf-8') === projXml);
+    switchConfiguration(p, 'obj');
+    check('r16 repair: switchConfiguration leaves .project untouched', fs.readFileSync(path.join(p, '.project'), 'utf-8') === projXml);
+    renameConfiguration(p, 'obj', 'OBJ2');
+    check('r16 repair: renameConfiguration leaves .project untouched', fs.readFileSync(path.join(p, '.project'), 'utf-8') === projXml);
+    // the explicit repair path (audit/repair, projects.ts first open) still works
+    const stale = staleLinkedFolders(p);
+    check('r16 repair: the explicit stale-link planner still reports it', stale.length === 1 && !!stale[0].suggestedFix, JSON.stringify(stale));
+    const fixed = repairLinkedResources(p, readProjectFile(p, { repair: false }));
+    check('r16 repair: the explicit repair still rewrites .project', fixed === 1 && fs.readFileSync(path.join(p, '.project'), 'utf-8') !== projXml, String(fixed));
+  }
+}
+
 if (failures > 0) {
   console.log(`\n${failures} FAILED`);
   process.exit(1);

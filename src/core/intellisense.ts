@@ -42,8 +42,11 @@ function picolibcIncludeDir(tc: ToolchainInfo): string | undefined {
   return undefined;
 }
 
-function makeEntry(cp: Cproject, tc: ToolchainInfo, kind: 'c' | 'cpp' | 'asm', file: string): CompileCommandEntry {
-  const compiler = kind === 'cpp' ? tc.compilerCpp : tc.compilerC;
+/** the file-INDEPENDENT compile arguments of one language kind — computed
+ *  once per buildCompileEntries call instead of once per source file
+ *  (round16 perf P1: every file re-read every option and stat'ed every
+ *  include path) */
+function baseArgsFor(cp: Cproject, tc: ToolchainInfo, kind: 'c' | 'cpp' | 'asm'): string[] {
   const args = intellisenseArgs(cp, kind);
   if (kind !== 'asm') {
     const picl = cp.optionEnum(`${kind === 'cpp' ? 'cpp' : 'c'}.linker.picolibc`);
@@ -52,10 +55,21 @@ function makeEntry(cp: Cproject, tc: ToolchainInfo, kind: 'c' | 'cpp' | 'asm', f
       if (inc) args.push('-isystem', inc);
     }
   }
+  return args;
+}
+
+function makeEntry(
+  cp: Cproject,
+  tc: ToolchainInfo,
+  kind: 'c' | 'cpp' | 'asm',
+  file: string,
+  baseArgs: readonly string[]
+): CompileCommandEntry {
+  const compiler = kind === 'cpp' ? tc.compilerCpp : tc.compilerC;
   return {
     directory: cp.projectRoot,
     file: path.resolve(file),
-    arguments: [path.resolve(compiler), ...args, path.resolve(file)],
+    arguments: [path.resolve(compiler), ...baseArgs, path.resolve(file)],
   };
 }
 
@@ -86,10 +100,24 @@ export function buildCompileEntries(cp: Cproject, tc: ToolchainInfo): CompileCom
   // a compile database missing a linked tree must not look complete
   assertScannableLinkedFolders(cp);
   const map = scanSources(cp, { includeExcluded: true });
+  // one argument build per language kind that actually occurs (round16 perf
+  // P1). Lazy on purpose: computing a kind's args validates its defines, and
+  // the old per-file loop only ever validated kinds with at least one file —
+  // a broken assembler option must not fail a C-only database.
+  const argsByKind = new Map<'c' | 'cpp' | 'asm', string[]>();
+  const argsFor = (kind: 'c' | 'cpp' | 'asm'): string[] => {
+    let args = argsByKind.get(kind);
+    if (!args) {
+      args = baseArgsFor(cp, tc, kind);
+      argsByKind.set(kind, args);
+    }
+    return args;
+  };
   const out: CompileCommandEntry[] = [];
   for (const [, files] of map.entries()) {
     for (const f of files) {
-      out.push(makeEntry(cp, tc, kindOf(f.logicName), f.fullpath));
+      const kind = kindOf(f.logicName);
+      out.push(makeEntry(cp, tc, kind, f.fullpath, argsFor(kind)));
     }
   }
   out.sort((a, b) => a.file.localeCompare(b.file));

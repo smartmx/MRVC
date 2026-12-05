@@ -17,9 +17,12 @@
  * directory must carry a GENERATED makefile (CDT's "Automatically-generated
  * file. Do not edit!" header — every CDT generation emits it) that
  * references one of the configuration's target names as a whole word.
- * Without that anchor nothing is deleted even when claimed-looking files
- * exist (a never-built imported dir holding a factory image, a hand-written
- * Makefile beside stored data).
+ * Output-history records for the directory count as ownership evidence as
+ * well (a keep-images clear legally removes the makefile family first; the
+ * records prove this build wrote here — round16 P3 #31). Without ANY such
+ * evidence nothing is deleted even when claimed-looking files exist (a
+ * never-built imported dir holding a factory image, a hand-written Makefile
+ * beside stored data).
  *
  * The batch validates EVERY directory first (plans never execute when one
  * fails), executes per-file removals (never a recursive rm of the tree) and
@@ -30,7 +33,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { AnsiArtifactEncoding, ansiArtifactEncoding, decodeArtifact } from './platformEncoding';
-import { loadDirHistory, mayReclaim, pruneDeletedHistory, sha256File } from './outputHistory';
+import { loadDirHistory, mayReclaim, pruneDeletedHistory, recordDirOwned, sha256File } from './outputHistory';
 
 const CASE_FOLD = process.platform === 'win32';
 const fold = (s: string): string => (CASE_FOLD ? s.toLowerCase() : s);
@@ -162,6 +165,26 @@ function mentionsWord(text: string, word: string): boolean {
 
 const NOT_PROVEN = "not proven to be THIS build's output directory";
 
+/**
+ * Files MRVC itself writes into an output directory outside the build model's
+ * enumerated claimed set (round16 P2 #6): GCC analysis dumps end every
+ * `-fdump-rtl-expand` file name with `.expand`, and older builds wrote the
+ * power-pass session logs straight into the build root
+ * (`mrvc_power_off.log` / `mrvc_rail_on.log`, plus the per-attempt unique
+ * `<base>.<pid>-<attempt>-<stamp>.log` fallback). They are MRVC's own debris:
+ * both the clear and the remove mode delete them like claimed files, so a
+ * directory MRVC wrote into is never refused because of them.
+ */
+function isMrvcAuxiliaryOutput(rel: string): boolean {
+  if (rel.includes('/')) return false; // MRVC writes these in the output root
+  // GCC names an -fdump-rtl-expand dump `<source>.<pass>r.expand` (e.g.
+  // main.c.192r.expand). Only that shape is MRVC's own debris: a plain
+  // "*.expand" file could be user data and must stay unclaimed
+  // (round16 follow-up).
+  if (/\.\d+r\.expand$/i.test(rel)) return true;
+  return /^mrvc_(?:power|rail)_(?:off|on)(?:\..+)?\.log$/i.test(rel);
+}
+
 function makefileOwnershipProblem(d: string, targets: readonly string[], encoding?: AnsiArtifactEncoding): string | undefined {
   let bytes: Buffer;
   try {
@@ -229,6 +252,11 @@ interface DirPlan {
   dirs: string[];
   /** remove the output directory itself (remove mode, validated empty) */
   removeRoot: boolean;
+  /** the generated-makefile anchor proved THIS build created the directory
+   *  this time — the successful execution records that durably so a later
+   *  remove/clear still has evidence after the makefile family is deleted
+   *  (round16 P3 #31) */
+  anchorProven: boolean;
 }
 
 /**
@@ -247,7 +275,7 @@ function planGroup(root: string, g: OutputGroup): DirPlan {
   } catch {
     st = undefined; // vanished between existsSync and stat — never built
   }
-  if (!st) return { d, realD, deleteFiles: [], keptFiles: [], dirs: [], removeRoot: false };
+  if (!st) return { d, realD, deleteFiles: [], keptFiles: [], dirs: [], removeRoot: false, anchorProven: false };
   if (!st.isDirectory()) throw new Error(`refusing to delete "${d}": it is not a directory`);
   const tree = inspectTree(d);
   const hist = loadDirHistory(root, realD);
@@ -272,6 +300,15 @@ function planGroup(root: string, g: OutputGroup): DirPlan {
       fileSha = sha256File(path.join(d, rel));
       if (fileSha === undefined) {
         throw new Error(`refusing to ${g.clear ? 'clear' : 'delete'} "${d}": cannot read planned output file "${rel}"`);
+      }
+      owned = true;
+    } else if (isMrvcAuxiliaryOutput(rel)) {
+      // MRVC's own auxiliary debris (analysis .expand dumps, legacy power
+      // logs) — this build wrote it, so it is deleted with the rest instead
+      // of blocking a remove/clear as a foreign file (round16 P2 #6)
+      fileSha = sha256File(path.join(d, rel));
+      if (fileSha === undefined) {
+        throw new Error(`refusing to ${g.clear ? 'clear' : 'delete'} "${d}": cannot read planned auxiliary file "${rel}"`);
       }
       owned = true;
     } else {
@@ -314,13 +351,35 @@ function planGroup(root: string, g: OutputGroup): DirPlan {
         .join(', ')}) — remove them manually, or use the keep-images clear which leaves them alone`
     );
   }
+  let anchorProven = false;
   if (deleteFiles.length || (!g.clear && tree.dirs.length > 0)) {
     // the ownership anchor gates ANY deletion (including removing non-empty
     // directory trees that only hold empty subdirectories): files at claimed
     // paths or subtrees in a directory without a generated makefile naming
     // this build could belong to another tree; truly empty dirs pass through.
+    //
+    // A keep-images clear deletes the generated makefile family while the
+    // kept images and the directory's output-history records remain — those
+    // records (file hashes OR the durable directory-ownership flag a previous
+    // anchored clear stored) are ownership evidence too, so a later
+    // remove/clear of the same directory is not refused just because the
+    // anchor file is gone (round16 P3 #31). Only a directory with NO evidence
+    // at all keeps the refusal.
     const own = makefileOwnershipProblem(d, g.targets, g.encoding ?? hist.encoding);
-    if (own) throw new Error(`refusing to ${g.clear ? 'clear' : 'delete'} "${d}": ${own}`);
+    if (own) {
+      // Only a truly ABSENT makefile may be replaced by history evidence: a
+      // hand-written / foreign / target-mismatched / undecodable makefile is
+      // still refused exactly as before (the round5/6/7/9 anchor gates stay).
+      let makefileMissing = false;
+      try {
+        fs.lstatSync(path.join(d, 'makefile'));
+      } catch (e) {
+        makefileMissing = (e as NodeJS.ErrnoException)?.code === 'ENOENT';
+      }
+      const covered = makefileMissing && (hist.files.size > 0 || hist.owned);
+      if (!covered) throw new Error(`refusing to ${g.clear ? 'clear' : 'delete'} "${d}": ${own}`);
+    }
+    anchorProven = own === undefined;
   }
   return {
     d,
@@ -329,6 +388,7 @@ function planGroup(root: string, g: OutputGroup): DirPlan {
     keptFiles,
     dirs: tree.dirs,
     removeRoot: !g.clear,
+    anchorProven,
   };
 }
 
@@ -470,6 +530,10 @@ function executePlan(root: string, plan: DirPlan): { files: number; dirs: number
   if (plan.removeRoot) {
     dirs += removePlannedRoot(assertInsideDir(plan.d, '.'));
   }
+  // the anchor proved this time that the directory is THIS build's output —
+  // keep that proof durably, so a later remove/clear still has evidence after
+  // this clear deleted the generated makefile family (round16 P3 #31)
+  if (plan.anchorProven && !plan.removeRoot) recordDirOwned(root, plan.realD);
   return { files: deletedRels.length, dirs };
 }
 
@@ -482,7 +546,7 @@ export function clearOutputDir(
   projectRoot: string,
   dir: string,
   keepNames: string[],
-  target: string,
+  target: string | readonly string[],
   claimed: string[],
   encoding?: AnsiArtifactEncoding
 ): { removed: number; kept: string[] } {
@@ -490,7 +554,10 @@ export function clearOutputDir(
   // exist — the batch path skips missing dirs silently, the direct entry
   // must still refuse an outside-root spelling (round7 follow-up)
   contained(projectRoot, dir);
-  const r = deleteConfigOutputs(projectRoot, [{ dir, keep: keepNames, target, claimed, encoding }]);
+  const targetList = Array.isArray(target) ? target : [target];
+  const r = deleteConfigOutputs(projectRoot, [
+    { dir, keep: keepNames, target: targetList[0] ?? '', extraTargets: targetList.slice(1), claimed, encoding },
+  ]);
   return { removed: r.files, kept: r.kept };
 }
 
@@ -502,13 +569,16 @@ export function clearOutputDir(
 export function removeOutputDir(
   projectRoot: string,
   dir: string,
-  target: string,
+  target: string | readonly string[],
   claimed: string[],
   encoding?: AnsiArtifactEncoding
 ): { removed: boolean; files: number } {
   // same containment contract as clearOutputDir (see above)
   contained(projectRoot, dir);
-  const r = deleteConfigOutputs(projectRoot, [{ dir, target, claimed, encoding }]);
+  const targetList = Array.isArray(target) ? target : [target];
+  const r = deleteConfigOutputs(projectRoot, [
+    { dir, target: targetList[0] ?? '', extraTargets: targetList.slice(1), claimed, encoding },
+  ]);
   return { removed: r.dirs > 0, files: r.files };
 }
 
@@ -522,6 +592,8 @@ export interface OutputSpec {
   /** the configuration's `outputPrefix + targetName` — the generated
    *  makefile must reference one of the group's targets */
   target: string;
+  /** additional valid target names when multiple configurations share this dir */
+  extraTargets?: readonly string[];
   /** relative posix paths THIS configuration's build writes into `dir`
    *  (makefile.buildOutputFiles) — the ONLY paths that may be deleted */
   claimed: string[];
@@ -570,7 +642,10 @@ export function deleteConfigOutputs(projectRoot: string, specs: OutputSpec[]): {
     } else if (!g.encoding && spec.encoding) {
       g.encoding = spec.encoding;
     }
-    if (!g.targets.includes(spec.target)) g.targets.push(spec.target);
+    if (spec.target && !g.targets.includes(spec.target)) g.targets.push(spec.target);
+    for (const extra of spec.extraTargets ?? []) {
+      if (extra && !g.targets.includes(extra)) g.targets.push(extra);
+    }
     if (spec.keep !== undefined) {
       g.clear = true;
       for (const k of spec.keep) g.keep.add(fold(k));

@@ -32,16 +32,42 @@ function solutionArg(item?: unknown): MrsSolution | undefined {
  * none reports. Runs at activation, hence non-blocking for the caller.
  */
 export async function recoverSolutionPath(store: ProjectStore, stale: string): Promise<void> {
-  const adopt = (file: string): void => {
+  const adopt = async (file: string): Promise<void> => {
     if (!file) return;
-    store.addSolution(file);
-    void updateMrsSetting('solution', file);
+    // loading and persisting are DIFFERENT failures (round16 P3 #47): once
+    // addSolution succeeded the solution is in the store and the tree renders
+    // it — a rejected setting write must not be reported as "load failed /
+    // falling back to folder mode" (the old single catch did exactly that).
+    let loaded: MrsSolution | null;
+    try {
+      loaded = store.addSolution(file);
+    } catch (e) {
+      void vscode.window.showErrorMessage(t('solutionLoadFailed', path.basename(file), msg(e)));
+      return;
+    }
+    if (!loaded) {
+      void vscode.window.showErrorMessage(t('solutionLoadFailed', path.basename(file), 'invalid or missing solution file'));
+      return;
+    }
+    try {
+      await updateMrsSetting('solution', file);
+    } catch (e) {
+      // SETTINGS failure, not a load failure: the solution IS in the store
+      // and the tree already renders it — only persisting mrvc.solution
+      // failed. Say exactly that and never claim a folder-mode fallback
+      // (round16 P3 #47). Error severity, like the old catch, because the
+      // user's explicit "use this solution" choice was not persisted.
+      void vscode.window.showErrorMessage(
+        `MRVC: the solution "${path.basename(file)}" was loaded, but mrvc.solution could not be saved (${msg(e)}) — the window will not reopen it automatically. Fix the setting in Settings if needed.`
+      );
+      return;
+    }
     void vscode.window.showInformationMessage(t('solutionRecovered', path.basename(file)));
   };
   const roots = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
   const candidates = solutionCandidates(roots);
   if (candidates.length === 1) {
-    adopt(candidates[0]);
+    await adopt(candidates[0]);
     return;
   }
   if (candidates.length > 1) {
@@ -49,7 +75,7 @@ export async function recoverSolutionPath(store: ProjectStore, stale: string): P
       candidates.map((c) => ({ label: path.basename(c), description: c })),
       { placeHolder: t('solutionPickOne') }
     );
-    if (pick) adopt(pick.description ?? '');
+    if (pick) await adopt(pick.description ?? '');
     return;
   }
   void vscode.window.showWarningMessage(t('solutionPathStale', stale));

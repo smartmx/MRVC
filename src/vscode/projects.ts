@@ -556,12 +556,20 @@ export class ProjectStore implements vscode.Disposable {
    *  a full re-render here blinked the whole tree at build start) */
   reloadActiveQuiet(): void {
     const p = this._active;
-    if (!p) return;
+    if (p) this.reloadProjectQuiet(p);
+  }
+
+  /** re-parse ONE project WITHOUT firing a tree refresh — used by the build
+   *  paths, which know the project they are about to build. The ACTIVE
+   *  project can change while a multi-await build is in flight (the tree
+   *  selection listener), so reloadActiveQuiet is not a safe stand-in for a
+   *  specific project. */
+  reloadProjectQuiet(proj: MrsProject): void {
     try {
-      p.reload();
-      brokenConfigWarned.delete(ProjectStore.key(p.root));
+      proj.reload();
+      brokenConfigWarned.delete(ProjectStore.key(proj.root));
     } catch (e) {
-      warnBrokenConfig(p.root, e);
+      warnBrokenConfig(proj.root, e);
     }
   }
 
@@ -997,12 +1005,37 @@ export function installGate(context: vscode.ExtensionContext, onReady: () => voi
           'mrvc.mrs2InstallPath mrvc.mrs3InstallPath mrvc.toolchainOnlyPath'
         );
       } else if (useLabel && pick === useLabel && sel.detected) {
-        // adopt the detected install into the field of its own generation
-        void updateMrsSetting(detectedFieldKey(sel.detected), sel.detected.root);
+        // adopt the detected install into the field of its own generation;
+        // a rejected write (read-only settings, policy) must be visible —
+        // the button otherwise looked dead (round16 P3 #48)
+        const field = detectedFieldKey(sel.detected);
+        const value = sel.detected.root;
+        updateMrsSetting(field, value).then(undefined, (e) => reportSettingWriteFailure('mrvc.' + field, e));
       } else if (swapLabel && pick === swapLabel) {
-        // the two values sit in each other's field — exchange them
-        void updateMrsSetting('mrs2InstallPath', sel.mrs3PathValue);
-        void updateMrsSetting('mrs3InstallPath', sel.mrs2PathValue);
+        // the two values sit in each other's field — exchange them as one
+        // transaction. Independent fire-and-forget writes could land one side
+        // and fail the other, leaving mrs2InstallPath holding the MRS3 path
+        // while mrs3 kept the old MRS2 path — the stored MRS2 path then
+        // exists nowhere (round16 P3 #48). Settle BOTH first, put a landed
+        // value back on a partial failure, and name the failed side.
+        const swap = [
+          { key: 'mrs2InstallPath', from: sel.mrs2PathValue, to: sel.mrs3PathValue },
+          { key: 'mrs3InstallPath', from: sel.mrs3PathValue, to: sel.mrs2PathValue },
+        ];
+        void Promise.allSettled(swap.map((s) => updateMrsSetting(s.key, s.to))).then(async (results) => {
+          const rejected = results
+            .map((r, i) => (r.status === 'rejected' ? `${swap[i].key} (${msg(r.reason)})` : ''))
+            .filter((s) => s.length > 0);
+          if (!rejected.length) return;
+          if (rejected.length < swap.length) {
+            // a half swap already changed a field — restore both originals so
+            // no field keeps the other generation's path
+            await Promise.allSettled(swap.map((s) => updateMrsSetting(s.key, s.from)));
+          }
+          void vscode.window.showErrorMessage(
+            `MRVC: swapping the install paths failed for ${rejected.length === swap.length ? 'both fields' : 'one field'} — ${rejected.join('; ')}. Set the values in Settings manually.`
+          );
+        });
       }
     });
   }
@@ -1063,8 +1096,9 @@ function announceInstallNotes(sel: InstallSelection): void {
     void vscode.window
       .showInformationMessage(t('installBothValid', install.label), pin3, pin2)
       .then((pick) => {
-        if (pick === pin3) void updateMrsSetting('mrsVersion', 'mrs3');
-        else if (pick === pin2) void updateMrsSetting('mrsVersion', 'mrs2');
+        // a rejected pin write must not vanish silently (round16 P3 #48)
+        if (pick === pin3) updateMrsSetting('mrsVersion', 'mrs3').then(undefined, (e) => reportSettingWriteFailure('mrvc.mrsVersion', e));
+        else if (pick === pin2) updateMrsSetting('mrsVersion', 'mrs2').then(undefined, (e) => reportSettingWriteFailure('mrvc.mrsVersion', e));
       });
   }
 }
@@ -1087,4 +1121,13 @@ export function updateMrsSetting(key: string, value: string): Thenable<void> {
         ? vscode.ConfigurationTarget.Workspace
         : vscode.ConfigurationTarget.Global;
   return cfg.update(key, value, target);
+}
+
+/** surface a rejected settings write (read-only file, enterprise policy):
+ *  the install-gate buttons used to drop the rejection and look dead
+ *  (round16 P3 #48) */
+function reportSettingWriteFailure(key: string, e: unknown): void {
+  void vscode.window.showErrorMessage(
+    `MRVC: writing ${key} failed — ${msg(e)}. Change the value in Settings manually.`
+  );
 }

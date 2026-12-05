@@ -39,14 +39,16 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawn } from 'child_process';
+import { AsyncLocalStorage } from 'async_hooks';
 import {
   findProjectRoots,
   isLegalProjectRoot,
   DEFAULT_DISCOVERY_DEPTH,
 } from '../core/discover';
-import { Cproject } from '../core/cproject';
-import { buildOutputFiles, generateMakefiles, imageCandidates, imageKeepNames, legacyPrintSizeCleanOverride, objectTargetFor, productsFor as coreProductsFor, singleFileMakeArg } from '../core/makefile';
-import { recordBuildOutputs, snapshotExistingOutputs } from '../core/outputHistory';
+import { Cproject, validateBuildIdentityField } from '../core/cproject';
+import { activeDirSharedOutput, buildOutputFiles, generateMakefiles, imageCandidates, imageKeepNames, legacyPrintSizeCleanOverride, makeFunctionCallProblem, objectTargetFor, productsFor as coreProductsFor, singleFileSpawnArg } from '../core/makefile';
+import { tryAcquireLinkLock, probeLinkLock, LINK_UTILITY_OWNER } from '../core/linkLock';
+import { assertContainedMetaFile, recordBuildOutputs, resolveContainedMetaDir, snapshotExistingOutputs } from '../core/outputHistory';
 import { flashExtensions } from '../core/flags';
 import {
   locateInstall,
@@ -87,7 +89,7 @@ import { buildCompileEntries, type CompileCommandEntry } from '../core/intellise
 import { buildRecordFile } from '../core/buildLog';
 import { ppDivergences } from '../core/ppConsistency';
 import { readExportRecord, installFromRecord } from '../core/mcpExport';
-import { parseStackUsage, parseDumpCalls, isExpandDump } from '../core/analysis';
+import { parseStackUsage, mergeDumpCalls, isExpandDump } from '../core/analysis';
 import {
   listConfigurations,
   addConfiguration,
@@ -112,8 +114,10 @@ import { setProjectCpp } from '../core/projectType';
 import { clearOutputDir, removeOutputDir, deleteConfigOutputs } from '../core/output';
 import { XElement, parseXml } from '../core/xml';
 
-/** the protocol version the server announces (echoed from the client's
- *  initialize request when present) */
+/** The ONE protocol revision this server implements. initialize answers with
+ *  this version — never with an arbitrary echo of the client's request
+ *  (round16 P3 #97): a client that asked for another revision must negotiate
+ *  down to what the server really speaks, per the MCP lifecycle. */
 export const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
 
 export interface ToolDescriptor {
@@ -193,7 +197,7 @@ export function listTools(): ToolDescriptor[] {
     {
       name: 'mrvc_audit_project',
       description:
-        'Check a project\u2019s configuration for the known breakages (enum options missing their value, malformed .template Address, rvGcc value shape, XML structure, .project/.cproject name mismatch). Reports findings; does not repair.',
+        'Check a project\u2019s configuration for the known breakages (enum options missing their value, malformed .template Address, rvGcc value shape, XML structure, .cproject load failures, .project/.cproject name mismatch). Reports findings; does not repair. ok is true unless a FIXABLE finding needs repair \u2014 report-only findings (e.g. a display name differing from the folder name) are listed separately and never make the project look failed.',
       inputSchema: {
         type: 'object',
         properties: { root: { type: 'string', description: PROJECT_ROOT_DESC } },
@@ -254,7 +258,7 @@ export function listTools(): ToolDescriptor[] {
               'debugInfoLevel: default (-g) / none / minimal (-g1) / max (-g3) — "default" is a real stored choice here. ' +
               'cDialect / cppDialect: a REAL standard id (gnu99/c11/gnu17/…, ansi, gnucpp11/cpp17/… — "default" is refused). ' +
               'Booleans (warningsAll/warningsExtra/gcSections/functionSections/dataSections/lto): true|false — false is written explicitly, so model-default-on options (c.linker.gcsections) really turn off. ' +
-              'artifactName / outputPrefix: a plain name segment, no path separators or shell metacharacters.',
+              'artifactName / outputPrefix: a plain name segment, no path separators or shell metacharacters. artifactName additionally accepts the canonical EVT default ${ProjName} (the literal macro, exactly as the properties page does).',
           },
           configIndex: { type: 'number', description: 'Configuration row to write (0 = the ACTIVE configuration, the .cproject array position). Default 0.' },
           language: { type: 'string', enum: ['both', 'c', 'cpp', 'asm'], description: 'Which language twin(s) to write (default both; "asm" applies to includePaths only).' },
@@ -306,12 +310,12 @@ export function listTools(): ToolDescriptor[] {
       name: 'mrvc_rename_project',
       description:
         'Rename a MRS project the way the extension\u2019s Rename command does: the .project display name, the debug-launch configuration (rewritten AND renamed to <newName>.launch), the <newName>.wvproj marker (old marker deleted) and the .template Target Path filename segment. .cproject is untouched. ' +
-        'Refuses names with \\ / : * ? " < > | or whitespace. Guarded write — everything is backed up first and rolled back if any step fails.',
+        'Refuses names with \\ / : * ? " < > |, whitespace, or the make/shell metacharacters $ = ` \' & ; (a project name feeds ${ProjName} — the generated makefile would otherwise be refused at build time). Guarded write — everything is backed up first and rolled back if any step fails.',
       inputSchema: {
         type: 'object',
         properties: {
           root: { type: 'string', description: PROJECT_ROOT_DESC },
-          newName: { type: 'string', description: 'The new project name (a single safe path segment).' },
+          newName: { type: 'string', description: 'The new project name: a single safe path segment without make/shell metacharacters.' },
         },
         required: ['root', 'newName'],
       },
@@ -343,7 +347,7 @@ export function listTools(): ToolDescriptor[] {
       name: 'mrvc_add_linked_folder',
       description:
         'Add a linked folder and wire it into the build exactly like the extension\u2019s Add command: "name" is the project-tree display name, "location" an ABSOLUTE path to an EXISTING directory (inside or outside the project; outside targets are stored in the PARENT-N-PROJECT_LOC macro form, so the project stays portable). ' +
-        'The .cproject gets the include-path entries (C + assembler), the link is excluded from the root source scan and a named sourceEntry is created. Refuses duplicate link names, relative paths and names with \\ / : * ? " < > |. Guarded write (.project + .cproject backed up, re-parsed after).',
+        'The .cproject gets the include-path entries (C, assembler and — for a C++ project — the cpp compiler list, so C++ -I and IntelliSense see the link too), the link is excluded from the root source scan and a named sourceEntry is created. Refuses duplicate link names, relative paths and names with \\ / : * ? " < > |. Guarded write (.project + .cproject backed up, re-parsed after).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -378,7 +382,7 @@ export function listTools(): ToolDescriptor[] {
     {
       name: 'mrvc_remove_linked_folder',
       description:
-        'Remove a linked folder by its link name and clean the .cproject references the same way the extension\u2019s Remove command does (include-path entries, the named sourceEntry, the root-scan excluding token) — removing one that compiled sources still reference changes what gets built, so check mrvc_get_project_config / mrvc_audit_project afterwards. Unknown names are refused. Guarded write (whole transaction rolls back on failure).',
+        'Remove a linked folder by its link name and clean the .cproject references the same way the extension\u2019s Remove command does (include-path entries — C, assembler and, for a C++ project, the cpp compiler list — the named sourceEntry, the root-scan excluding token) — removing one that compiled sources still reference changes what gets built, so check mrvc_get_project_config / mrvc_audit_project afterwards. Unknown names are refused. Guarded write (whole transaction rolls back on failure).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -410,7 +414,7 @@ export function listTools(): ToolDescriptor[] {
       name: 'mrvc_compile_file',
       description:
         'Compile ONE source file headlessly: regenerates the makefiles from .cproject (byte-identical to the extension) and runs the MRS-bundled make on that single object target — the headless shape of the extension\u2019s Compile Single File. ' +
-        '"file" is the LOGIC path: project-relative, or under a linked folder (LinkName/sub/file.c). Refused for excluded files, unknown source extensions, a C++ file on a plain-C project, and stale-linked projects (same gate as mrvc_build). ' +
+        '"file" is the LOGIC path: project-relative, or under a linked folder (LinkName/sub/file.c). On Windows the path is matched case-insensitively and compiled under the ON-DISK spelling (the make rule names the disk casing, not the caller\'s). Refused for excluded files, unknown source extensions, a C++ file on a plain-C project, and stale-linked projects (same gate as mrvc_build). ' +
         'The result is returned here only — the extension\u2019s build record is not written.',
       inputSchema: {
         type: 'object',
@@ -534,7 +538,7 @@ export function listTools(): ToolDescriptor[] {
         type: 'object',
         properties: {
           root: { type: 'string', description: PROJECT_ROOT_DESC },
-          voltage: { type: 'string', enum: ['3v3', '5v'], description: 'Rail to switch (default 3v3). Must match the verified power receipt.' },
+          voltage: { type: 'string', enum: ['3v3', '5v'], description: 'Rail to switch (default 3v3). Validated strictly: only the exact strings "3v3" and "5v" are accepted. Must match the verified power receipt.' },
           delayMs: { type: 'number', description: 'De-energised duration in ms, 0–10000 (default 100). Must match the verified power receipt.' },
           openocdPath: { type: 'string', description: 'OpenOCD binary override. Must match the verified power receipt.' },
           openocdCfg: { type: 'string', description: 'Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install). Must match the verified power receipt.' },
@@ -588,8 +592,10 @@ function toolRoot(args: Record<string, unknown>): string {
   return path.resolve(raw);
 }
 
-/** validate + load; every project-taking tool starts here */
-function requireCproject(root: string): Cproject {
+/** the three-file contract alone — NO .cproject load. The audit tool must
+ *  survive a damaged .cproject to report it as a structured finding
+ *  (round16 P3 #79), so it runs this instead of requireCproject. */
+function requireProjectContract(root: string): string {
   if (typeof root !== 'string' || !root.trim()) {
     throw new ToolError('root is required (the MRS project directory)');
   }
@@ -599,6 +605,12 @@ function requireCproject(root: string): Cproject {
       `${abs} is not a legal MRS project — the directory must contain a *.wvproj marker, .project and .cproject (the three-file contract)`
     );
   }
+  return abs;
+}
+
+/** validate + load; every project-taking tool starts here */
+function requireCproject(root: string): Cproject {
+  const abs = requireProjectContract(root);
   // repairProject:false — this load runs on EVERY tool (read-only ones
   // included) and must never auto-repair stale links as a side effect
   // (round14 P3.1: the default repair path rewrote .project on first open)
@@ -647,6 +659,32 @@ function requireLinkedTargets(root: string): void {
   );
 }
 
+/** Whether `requested` names the install root `installRoot` (round16 P2 #4).
+ *  BOTH sides go through path.resolve first, so a forward-slash spelling, a
+ *  trailing separator and a trailing "\." are the same directory as the
+ *  canonical one. A requested path UNDER the root is accepted when it is the
+ *  recognized resources layer locateLayout climbs from
+ *  (<root>/resources/app/resources/<layer>; macOS: <app>/Contents/...), i.e.
+ *  exactly the shape locateLayout itself resolves to this root. */
+function sameInstallPath(requested: string, installRoot: string): boolean {
+  const req = path.resolve(requested);
+  const root = path.resolve(installRoot);
+  const reqF = foldPathOnPlatform(req);
+  const rootF = foldPathOnPlatform(root);
+  if (reqF === rootF) return true;
+  const sep = rootF.endsWith(path.sep) ? '' : path.sep;
+  if (!reqF.startsWith(rootF + sep)) return false;
+  // the resources layer: locateLayout recognizes it by its OWN manifest and
+  // climbs four dirnames (macOS: to Contents, whose parent is the .app)
+  try {
+    if (!fs.existsSync(path.join(req, 'components', 'WCH', 'manifest.json'))) return false;
+  } catch {
+    return false;
+  }
+  const up = path.dirname(path.dirname(path.dirname(path.dirname(req))));
+  return foldPathOnPlatform(up) === rootF || foldPathOnPlatform(path.dirname(up)) === rootF;
+}
+
 /** explicit argument > MRVC_MRS_INSTALL_PATH > conventional locations > the
  *  locations recorded in an EXPORTED copy's marker (the headless copy cannot
  *  read VS Code settings, so Export AI MCP Server stamps them into the marker —
@@ -667,9 +705,10 @@ function resolveInstall(explicit?: string): MrsInstall | null {
     }
     return null;
   }
-  if (requested && foldPathOnPlatform(path.resolve(requested)) !== foldPathOnPlatform(install.root)) {
+  if (requested && !sameInstallPath(requested, install.root)) {
     throw new ToolError(
-      `the requested MRS install path is not a valid install: ${requested} (locateInstall fell back to ${install.root})`
+      `the requested MRS install path is not a valid install: ${requested} — it has no MRS resources layer; ` +
+        `locateInstall resolved ${install.root} instead`
     );
   }
   return install;
@@ -836,32 +875,86 @@ function summarizeProject(abs: string, cp: Cproject): Record<string, unknown> {
  *  a promise that resolves on its REAL close event (error included), so the
  *  exit path can terminate the tree AND wait for the actual close instead
  *  of guessing. POSIX children spawn detached (own process group) so the
- *  group signal reaches make's gcc/objcopy children; Windows children are
- *  direct-kill only (taskkill /T rejected by the workspace security hook —
- *  known limitation). */
+ *  group signal reaches make's gcc/objcopy children. On Windows the timeout,
+ *  cancellation and exit paths kill the WHOLE tree through taskkill /T
+ *  (round16 P3 #100) — proc.kill() alone left gcc/objcopy writing obj/ after
+ *  the make process died — with the direct kill as the fallback. */
 const activeChildren = new Map<ReturnType<typeof spawn>, Promise<void>>();
+
+/** the abort signal of the tools/call being handled on this async chain.
+ *  callTool runs every handler inside it; runProcess reads it so a
+ *  notifications/cancelled request terminates the child tree and the tool's
+ *  promise settles (round16 P3 #98). Undefined outside a tools/call. */
+const currentCall = new AsyncLocalStorage<AbortSignal | undefined>();
+
+/** the message every aborted path rejects with */
+const CANCELLED_MESSAGE = 'the operation was cancelled by the client';
+
+/** Kill `proc` AND its children. Windows: taskkill /PID <pid> /T /F — the
+ *  pid is the one spawn returned (the make process), and /T walks make's
+ *  gcc / objcopy / ld children (round16 P3 #100); a missing or refusing
+ *  taskkill falls back to proc.kill(). POSIX: SIGKILL to the child's own
+ *  process group (children are spawned detached). Never throws. */
+function killProcessTree(proc: ReturnType<typeof spawn>): void {
+  const pid = proc.pid;
+  if (process.platform === 'win32') {
+    if (pid) {
+      let killer: ReturnType<typeof spawn> | undefined;
+      try {
+        killer = spawn(
+          path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
+          ['/PID', String(pid), '/T', '/F'],
+          { windowsHide: true, stdio: 'ignore' }
+        );
+      } catch {
+        killer = undefined;
+      }
+      if (killer) {
+        // taskkill failing (unavailable, already gone, access denied) leaves
+        // the direct kill as the last resort
+        const direct = (): void => {
+          try {
+            proc.kill();
+          } catch {
+            // already gone
+          }
+        };
+        killer.on('error', direct);
+        killer.on('close', (code) => {
+          if (code !== 0) direct();
+        });
+        return;
+      }
+    }
+    try {
+      proc.kill();
+    } catch {
+      // already gone
+    }
+    return;
+  }
+  try {
+    if (pid) {
+      process.kill(-pid, 'SIGKILL'); // whole process group
+      return;
+    }
+  } catch {
+    // group gone or not signalable — direct kill below
+  }
+  try {
+    proc.kill();
+  } catch {
+    // already gone
+  }
+}
 
 /** terminate every running child and WAIT for the close events — the exit
  *  paths call this so a client disconnect never orphans a make/OpenOCD
- *  session (round6 P2) */
+ *  session or the compiler children under it (round6 P2) */
 export async function terminateChildren(): Promise<void> {
   const running = [...activeChildren.entries()];
   if (!running.length) return;
-  for (const [proc] of running) {
-    try {
-      if (process.platform !== 'win32' && proc.pid) {
-        try {
-          process.kill(-proc.pid, 'SIGTERM'); // whole process group
-        } catch {
-          proc.kill();
-        }
-      } else {
-        proc.kill();
-      }
-    } catch {
-      // already dead — its close promise is already resolved
-    }
-  }
+  for (const [proc] of running) killProcessTree(proc);
   await Promise.race([
     Promise.allSettled(running.map(([, closed]) => closed)),
     new Promise((r) => setTimeout(r, 2000)),
@@ -879,10 +972,19 @@ function runProcess(
 ): Promise<{ exitCode: number | null; tail: string; output: string; truncated: boolean; timedOut: boolean }> {
   const MAX_CHARS = maxChars; // keep the response bounded for long builds
   return new Promise((resolve, reject) => {
+    // cancellation: the signal the server attached to this tools/call (via
+    // callTool); absent when runProcess runs outside one (tests, probes) —
+    // behavior is identical then (round16 P3 #98)
+    const signal = currentCall.getStore();
+    if (signal?.aborted) {
+      reject(new Error(CANCELLED_MESSAGE));
+      return;
+    }
     const proc = spawn(cmd, args, {
       cwd,
       // POSIX: own process group so terminateChildren can signal the whole
-      // tree; Windows children stay in the server's group (proc.kill only)
+      // tree; Windows children stay in the server's group and the tree is
+      // killed through taskkill /T
       detached: process.platform !== 'win32',
       env: {
         ...process.env,
@@ -906,6 +1008,29 @@ function runProcess(
     let out = '';
     let truncated = false;
     let timedOut = false;
+    let cancelled = false;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | undefined;
+    const tail = (): string => out.split(/\r?\n/).filter((l) => l.trim().length > 0).slice(-60).join('\n');
+    const finish = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
+      fn();
+    };
+    // After a kill the close event may never arrive (a surviving grandchild
+    // keeping a pipe open) — FORCE the settled result after a short grace so
+    // a stuck process cannot wedge the serialized queue forever.
+    const settleAfterGrace = (): void => {
+      setTimeout(() => {
+        finish(() => {
+          if (cancelled) reject(new Error(CANCELLED_MESSAGE));
+          else resolve({ exitCode: null, tail: tail(), output: out, truncated, timedOut });
+        });
+      }, 1000);
+    };
     const push = (chunk: Buffer | string) => {
       out += chunk.toString();
       if (out.length > MAX_CHARS) {
@@ -916,43 +1041,36 @@ function runProcess(
     };
     proc.stdout?.on('data', push);
     proc.stderr?.on('data', push);
-    const timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            // round7 P3.3: terminate the WHOLE tree (POSIX group signal — the
-            // child was spawned detached; Windows direct kill) and FORCE the
-            // result after a short grace instead of waiting for close
-            // forever — a make that ignores SIGTERM must not wedge the
-            // hardware mutex queue. The (possibly surviving) tree stays
-            // tracked in activeChildren for terminateChildren to reap.
-            try {
-              if (process.platform !== 'win32' && proc.pid) {
-                try {
-                  process.kill(-proc.pid, 'SIGKILL');
-                } catch {
-                  proc.kill();
-                }
-              } else {
-                proc.kill();
-              }
-            } catch {
-              // already dead
-            }
-            setTimeout(() => {
-              const lines = out.split(/\r?\n/).filter((l) => l.trim().length > 0);
-              resolve({ exitCode: null, tail: lines.slice(-60).join('\n'), output: out, truncated, timedOut });
-            }, 1000);
-          }, timeoutMs)
-        : null;
+    onAbort = (): void => {
+      if (settled || cancelled) return;
+      cancelled = true;
+      killProcessTree(proc);
+      settleAfterGrace();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        // round7 P3.3 + round16 P3 #100: terminate the WHOLE tree (POSIX
+        // group signal — the child was spawned detached; Windows taskkill
+        // /T reaches gcc/objcopy) and FORCE the result after a short grace
+        // instead of waiting for close forever — a make that ignores
+        // SIGTERM must not wedge the hardware mutex queue. The (possibly
+        // surviving) tree stays tracked in activeChildren for
+        // terminateChildren to reap.
+        killProcessTree(proc);
+        settleAfterGrace();
+      }, timeoutMs);
+    }
     proc.on('error', (e) => {
-      if (timer) clearTimeout(timer);
-      reject(e);
+      finish(() => reject(e));
     });
     proc.on('close', (code) => {
-      if (timer) clearTimeout(timer);
-      const lines = out.split(/\r?\n/).filter((l) => l.trim().length > 0);
-      resolve({ exitCode: code, tail: lines.slice(-60).join('\n'), output: out, truncated, timedOut });
+      finish(() => {
+        if (cancelled) reject(new Error(CANCELLED_MESSAGE));
+        else resolve({ exitCode: code, tail: tail(), output: out, truncated, timedOut });
+      });
     });
   });
 }
@@ -970,27 +1088,82 @@ function serializeHardware<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-const HARDWARE_TOOLS = new Set([
-  'mrvc_build',
-  'mrvc_compile_file',
-  'mrvc_delete_output',
+const LINK_LOCK_TOOLS = new Set([
   'mrvc_flash',
   'mrvc_power_off_reset',
   'mrvc_set_power_output',
   'mrvc_check_wchlink_firmware',
-  // project-structure writes join the mutex too: a rename or type switch
+]);
+
+const SERIALIZED_TOOLS = new Set([
+  ...LINK_LOCK_TOOLS,
+  'mrvc_build',
+  'mrvc_compile_file',
+  'mrvc_delete_output',
+  // project-structure writes join the in-process mutex too: a rename or type switch
   // racing a concurrent build's makefile generation would read half-moved
   // files (v0.3.8 review Low-3)
   'mrvc_rename_project',
   'mrvc_switch_project_type',
 ]);
 
+/** Tools that READ the build output or rewrite the project while another
+ *  process may be flashing it. They take no link lock themselves (they do not
+ *  open the probe), but they PROBE it: a cross-process flash in flight must
+ *  not lose the firmware image to a concurrent delete/rebuild (round16 P3
+ *  #43). The WCH-LinkUtility owner is exempt — its GUI holds the lock while a
+ *  human watches it, but it does not write the project's output tree, and
+ *  exempting it keeps builds usable while the utility sits open (round16 P3
+ *  #17). The hardware tools that ACQUIRE the lock are not in this set. */
+const LINK_LOCK_PROBE_TOOLS = new Set([
+  'mrvc_build',
+  'mrvc_compile_file',
+  'mrvc_delete_output',
+  'mrvc_rename_project',
+  'mrvc_switch_project_type',
+]);
+
+/** Resolve `segs` under `base` into the exact spelling the DISK uses: every
+ *  step is a readdir + fold match. Windows accepts a case-variant spelling in
+ *  existsSync, but the generated make rules are spelled from the disk entries
+ *  — a target built from the caller's casing is a DIFFERENT goal ("No rule",
+ *  or worse: an existing obj from a canonical build makes make answer
+ *  "Nothing to be done" while the edited source is never compiled).
+ *  Throws when a segment does not resolve: a wrong spelling must fail cleanly,
+ *  never reach make (round16 P2 #3). */
+function diskSpelling(base: string, segsIn: string[], raw: string): string[] {
+  const segs = segsIn.filter((s) => s !== '' && s !== '.');
+  const out: string[] = [];
+  let dir = base;
+  for (const seg of segs) {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      throw new ToolError(`cannot read ${dir} to resolve the on-disk spelling of "${raw}"`);
+    }
+    const want = foldPathOnPlatform(seg);
+    const hit = entries.find((e) => foldPathOnPlatform(e.name) === want);
+    if (!hit) {
+      throw new ToolError(
+        `no such file or directory in the project: ${raw} (the disk spells no "${seg}" under ${dir}; linked-folder content starts with the link name — see mrvc_list_linked_folders)`
+      );
+    }
+    out.push(hit.name);
+    dir = path.join(dir, hit.name);
+  }
+  return out;
+}
+
 /** the exclusion / single-file tools take LOGIC paths: project-relative
  *  posix, or a linked-folder path whose first segment is the link name.
  *  Resolve and validate: refuse absolutes, ".." escapes and paths that exist
  *  nowhere — a write tool must not invent exclusions for what the caller
  *  misspelled. Returns the normalized posix logic path AND its absolute
- *  location (compile_file needs the file itself). */
+ *  location (compile_file needs the file itself). The returned logic path is
+ *  canonicalized to the DISK spelling (link names keep the linkedFolders key
+ *  spelling — the same name the make rules use), so every consumer
+ *  (objectTargetFor included) names the real build target (round16 P2 #3). */
 function resolveLogicPath(root: string, cp: Cproject, raw: string): { logic: string; abs: string } {
   const norm = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
   const firstSeg = norm.split('/')[0] ?? '';
@@ -1001,11 +1174,11 @@ function resolveLogicPath(root: string, cp: Cproject, raw: string): { logic: str
   for (const [name, target] of cp.linkedFolders) {
     if (foldPathOnPlatform(segs[0]) !== foldPathOnPlatform(name)) continue;
     const base = path.resolve(target);
-    const full = segs.length > 1 ? path.join(base, ...segs.slice(1)) : base;
-    if (!fs.existsSync(full)) {
-      throw new ToolError(`"${segs.slice(1).join('/') || '(the link root)'}" does not exist under linked folder "${name}" (${base})`);
-    }
-    return { logic: norm, abs: full };
+    const rest = diskSpelling(base, segs.slice(1), raw.trim());
+    return {
+      logic: [name, ...rest].join('/'),
+      abs: rest.length ? path.join(base, ...rest) : base,
+    };
   }
   const full = path.resolve(root, ...segs);
   const rootF = foldPathOnPlatform(root);
@@ -1015,12 +1188,10 @@ function resolveLogicPath(root: string, cp: Cproject, raw: string): { logic: str
   // root "C:\" would otherwise compose "C:\\") — same shape as output.ts
   const sep = rootF.endsWith(path.sep) ? '' : path.sep;
   if (!fullF.startsWith(rootF + sep)) throw new ToolError(`path resolves outside the project root: ${norm}`);
-  if (!fs.existsSync(full)) {
-    throw new ToolError(
-      `no such file or directory in the project: ${norm} (linked-folder content starts with the link name — see mrvc_list_linked_folders)`
-    );
-  }
-  return { logic: norm, abs: full };
+  // canonicalize against the disk BEFORE the existence gate: the segment walk
+  // is the existence gate and the spelling source in one pass
+  const canon = diskSpelling(root, segs, raw.trim());
+  return { logic: canon.join('/'), abs: path.resolve(root, ...canon) };
 }
 
 /** a logic path hidden by filteredResources (the project tree's Remove
@@ -1055,7 +1226,10 @@ function buildTimeoutSec(v: unknown): number {
 function containedJoin(root: string, ...segments: string[]): string {
   const target = path.resolve(root, ...segments);
   const r = path.resolve(root);
-  if (target !== r && !target.startsWith(r + path.sep)) {
+  // a DRIVE ROOT ("X:\") already ends with the separator — appending another
+  // one made every in-project join look like an escape (round16 P3 #78)
+  const sep = r.endsWith(path.sep) ? '' : path.sep;
+  if (target !== r && !target.startsWith(r + sep)) {
     throw new ToolError(`configuration path escapes the project root: ${segments.join('/')}`);
   }
   return target;
@@ -1168,17 +1342,20 @@ async function buildAllConfigs(opts: {
     let cpConfig: Cproject;
     let tc: ToolchainInfo;
     let generatedFiles = 0;
+    let generated: ReturnType<typeof generateMakefiles> | undefined;
     try {
       cpConfig = Cproject.loadConfigAt(root, i, { repairProject: false });
       const selected = selectProjectToolchain(install, cpConfig);
       if (!selected) throw new Error(`no usable RISC-V toolchain for rvGcc ${cpConfig.rvGccVersion || '(default)'}`);
       tc = selected;
-      generatedFiles = generateMakefiles(cpConfig, tc, { analysis }).files.length;
+      generated = generateMakefiles(cpConfig, tc, { analysis });
+      generatedFiles = generated.files.length;
     } catch (e) {
       throw new ToolError(`configuration [${name}]: ${e instanceof Error ? e.message : String(e)}`);
     }
     const buildDir = containedJoin(root, cpConfig.configName);
-    const candidateOutputs = buildOutputFiles(cpConfig);
+    // reuse the generation scan (round16 perf P1) instead of a second scan
+    const candidateOutputs = generated?.outputs ?? buildOutputFiles(cpConfig);
     const preBuildSnap = snapshotExistingOutputs(buildDir, candidateOutputs);
     const run = await runProcess(makeExe, [`-j${jobs}`, 'all'], buildDir, [path.join(tc.dir, 'bin'), install.makeBin], timeoutSec * 1000, 192 * 1024);
     recordBuildOutputs(root, buildDir, candidateOutputs, preBuildSnap);
@@ -1296,8 +1473,13 @@ function normalizeStoredPath(root: string, value: string): string {
   const rootF = foldPathOnPlatform(root);
   const absF = foldPathOnPlatform(abs);
   if (absF === rootF) return '${workspace_loc:/${ProjName}}';
-  if (absF.startsWith(rootF + path.sep)) {
-    return '${workspace_loc:/${ProjName}/' + abs.slice(root.length + 1).replace(/\\/g, '/') + '}';
+  // a DRIVE ROOT ("X:\") already ends with the separator — appending another
+  // one would never match and the path stayed absolute (round16 P3 #78);
+  // same separator-elision shape as containedJoin/output.ts
+  const sep = rootF.endsWith(path.sep) ? '' : path.sep;
+  if (absF.startsWith(rootF + sep)) {
+    const rel = path.relative(path.resolve(root), abs).replace(/\\/g, '/');
+    return '${workspace_loc:/${ProjName}/' + rel + '}';
   }
   return v;
 }
@@ -1353,6 +1535,33 @@ function reparseWritten(root: string, basename: string, backupFile: string): voi
   }
 }
 
+/** an in-process counter for backup directory names — two writes inside the
+ *  same millisecond must still get distinct directories */
+let backupSeq = 0;
+
+/** Create a UNIQUE backup directory (round16 P3 #76). The old name carried
+ *  one-second resolution plus pid%10000, so two writes in the same second
+ *  shared a directory and the second pre-write snapshot silently replaced the
+ *  first. Now: millisecond timestamp + pid + an in-process counter, created
+ *  with an exclusive mkdir and a collision loop for two processes that still
+ *  land on the same name. */
+function newBackupDir(root: string): string {
+  const parent = containedJoin(root, '.vscode', 'mrvc', 'mcp-backup');
+  fs.mkdirSync(parent, { recursive: true });
+  const base = new Date().toISOString().replace(/\D/g, '').slice(0, 17); // yyyymmddhhmmssSSS
+  for (;;) {
+    const stamp = `${base}-${String(process.pid % 10000).padStart(4, '0')}-${String(backupSeq++ % 100000).padStart(5, '0')}`;
+    const dir = path.join(parent, stamp);
+    try {
+      fs.mkdirSync(dir);
+      return dir;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      throw e;
+    }
+  }
+}
+
 /**
  * The guarded-write shell every config / linked-folder tool runs through:
  *  1. copy every file about to be touched into .vscode/mrvc/mcp-backup/<stamp>/
@@ -1362,10 +1571,8 @@ function reparseWritten(root: string, basename: string, backupFile: string): voi
  *     re-raises, so the project is never left half-written
  */
 function withBackup(root: string, mutate: () => Record<string, unknown>): Record<string, unknown> {
-  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14) + '-' + String(process.pid % 10000).padStart(4, '0');
-  const backupDir = path.join(root, '.vscode', 'mrvc', 'mcp-backup', stamp);
+  const backupDir = newBackupDir(root);
   const targets = projectWriteTargets(root);
-  fs.mkdirSync(backupDir, { recursive: true });
   for (const b of targets) fs.copyFileSync(path.join(root, b), path.join(backupDir, b));
   try {
     const result = mutate();
@@ -1390,6 +1597,34 @@ function configIndexOrThrow(root: string, raw: unknown): { index: number; names:
     throw new ToolError(`configIndex ${raw} out of range — the project has ${names.length} configuration(s): ${names.join(', ')}`);
   }
   return { index: raw, names };
+}
+
+/**
+ * Best-effort ON pass after an attempted OFF pass did not succeed (round16
+ * P3 #40): the rail command may already have run even though its evidence
+ * failed, so the target must not be left unpowered. Mirrors the extension's
+ * restore; capped at the same three attempts. Returns whether an ON pass
+ * completed with a marker.
+ */
+async function bestEffortPowerOn(opts: {
+  openocd: string;
+  boardCfg: string;
+  voltage: PowerVoltage;
+  root: string;
+  buildDir: string;
+  logBase: string;
+}): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const logPath = freshLogPath(opts.root, opts.buildDir, opts.logBase, attempt);
+    const passArgs = preparePowerPass({ boardCfg: opts.boardCfg, voltage: opts.voltage, state: 'on', logPath });
+    const run = await runProcess(opts.openocd, passArgs, opts.root, [], 60000, 64 * 1024);
+    const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
+    const verdict = powerPassVerdict('on', run.exitCode ?? undefined, logText, attempt);
+    if (verdict.action === 'done') return true;
+    if (verdict.action === 'fail') return false;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
 }
 
 const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record<string, unknown>>> = {
@@ -1476,15 +1711,30 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
 
   async mrvc_audit_project(args) {
     const root = toolRoot(args);
-    requireCproject(root); // the three-file contract first
+    // ONLY the three-file contract up front (round16 P3 #79): requireCproject
+    // loads the .cproject and used to turn a damaged one into a bare isError —
+    // exactly the project that most needs the structured report. The audit
+    // core turns a load failure into a project-xml finding.
+    requireProjectContract(root);
     const result = auditProjectConfig(root);
     const findings = result.findings.map((f) => ({ code: f.code, file: f.file, detail: f.detail, fixable: f.fixable }));
+    const fixableCount = findings.filter((f) => f.fixable).length;
+    // report-only findings (project-name, dangling entries, project-xml …)
+    // need no automatic repair and must not make ok:false (round16 P3 #80)
+    const reportOnly = findings.filter((f) => !f.fixable);
     return {
-      ok: findings.length === 0,
+      ok: fixableCount === 0,
       findingCount: findings.length,
-      fixableCount: findings.filter((f) => f.fixable).length,
+      fixableCount,
+      reportOnlyCount: reportOnly.length,
       findings,
-      note: findings.length ? 'run mrvc_repair_project to execute the fixable ones' : '',
+      reportOnly,
+      note:
+        fixableCount > 0
+          ? 'run mrvc_repair_project to execute the fixable ones'
+          : findings.length
+            ? 'no fixable findings — the report-only findings above need no automatic repair'
+            : '',
     };
   },
 
@@ -1617,7 +1867,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     const tc = requireToolchain(install, cp);
     const makeExe = requireMake(install);
     const gen = generateMakefiles(cp, tc, { analysis });
-    const candidateOutputs = buildOutputFiles(cp);
+    // reuse the generation scan (round16 perf P1)
+    const candidateOutputs = gen.outputs ?? buildOutputFiles(cp);
     const preBuildSnap = snapshotExistingOutputs(cwd, candidateOutputs);
     const buildRun = await runProcess(makeExe, [`-j${jobs}`, 'all'], cwd, [path.join(tc.dir, 'bin'), install.makeBin], timeoutMs, 192 * 1024);
     recordBuildOutputs(root, cwd, candidateOutputs, preBuildSnap);
@@ -1681,8 +1932,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     const buildDir = containedJoin(root, cp.configName);
     const gen = generateMakefiles(cp, tc, {});
     const objTarget = objectTargetFor(logic);
-    const arg = singleFileMakeArg(objTarget);
-    if (arg.error || !arg.arg) throw new ToolError(`cannot hand the target to make safely: ${arg.error ?? 'unknown quoting problem'}`);
+    const arg = singleFileSpawnArg(objTarget);
+    if (arg.error || !arg.arg) throw new ToolError(`cannot hand the target to make safely: ${arg.error ?? 'invalid target'}`);
     const candidateOutputs = [objTarget, objTarget.slice(0, -2) + '.d', objTarget.slice(0, -2) + '.su'];
     const preBuildSnap = snapshotExistingOutputs(buildDir, candidateOutputs);
     const run = await runProcess(makeExe, [arg.arg], buildDir, [path.join(tc.dir, 'bin'), install.makeBin], buildTimeoutSec(args['timeoutSec']) * 1000, 192 * 1024);
@@ -1716,14 +1967,15 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       // (review round7 P1) file-level claimed set: only what the build writes
       // is deleted; linker inputs and stored data in the output dir survive
       // and come back as `survivors`
+      const shared = activeDirSharedOutput(root, cp);
       const claimed = buildOutputFiles(cp);
       if (keepImages) {
-        // keep lists share the generator's image naming (outputPrefix!)
-        const keep = imageKeepNames(cp.targetName, cp.outputPrefix);
-        const { removed, kept: survivors } = clearOutputDir(root, dir, keep, cp.outputPrefix + cp.targetName, claimed);
-        return { ok: true, scope, config: cp.configName, keepImages: true, kept: keep, filesCleared: removed, survivors };
+        // keep lists and ownership targets share the generator's naming across
+        // all configurations folding to the active output directory (round13 P2 #1, round14 P3 #1/#2)
+        const { removed, kept: survivors } = clearOutputDir(root, dir, shared.keep, shared.targets, claimed);
+        return { ok: true, scope, config: cp.configName, keepImages: true, kept: shared.keep, filesCleared: removed, survivors };
       }
-      const r = removeOutputDir(root, dir, cp.outputPrefix + cp.targetName, claimed);
+      const r = removeOutputDir(root, dir, shared.targets, claimed);
       if (!r.removed) {
         return { ok: true, scope, config: cp.configName, keepImages: false, skipped: true, filesCleared: r.files, note: 'output directory was already absent' };
       }
@@ -1858,6 +2110,15 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
         throw new ToolError(`value must be an array of strings for "${field}" (an empty array clears the list)`);
       }
       const cleaned = (raw as string[]).map((v) => v.replace(/^"(.*)"$/, '$1').trim()).filter((v) => v);
+      // the same write guard the field-suffix branch applies: project data
+      // may carry MRVC macros but never a make function or a make-escaped
+      // shell substitution (round16 P3-1 follow-up — this list branch was
+      // missing the check, so libSearchPaths/userObjects/linkedLibs could
+      // smuggle one into the .cproject)
+      for (const v of cleaned) {
+        const fn = makeFunctionCallProblem(v);
+        if (fn) throw new ToolError(`value "${v}" contains a ${fn} — make functions are not allowed in project options`);
+      }
       const values = extra.paths ? cleaned.map((v) => normalizeStoredPath(root, v)) : cleaned;
       const load = () => Cproject.loadConfigAt(root, index, { repairProject: false });
       const before: Record<string, string[]> = {};
@@ -1874,12 +2135,13 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       if (language !== 'both') throw new ToolError(`"${field}" is build identity — it has no language twins, drop "language"`);
       const v = typeof args['value'] === 'string' ? args['value'].trim() : '';
       if (!v) throw new ToolError(`value must be a non-empty string for "${field}"`);
-      // plain name segments only: the makefile never mkdirs a prefix
-      // subdirectory, and shell metacharacters would reach the link/objcopy
-      // command lines verbatim (v0.3.8 review M5)
-      if (/[\\/\r\n`$;&|'"<>\s]/.test(v)) {
-        throw new ToolError(`${extra.id} must be a plain name segment — no path separators, whitespace or shell metacharacters (got "${v}")`);
-      }
+      const identityErr = validateBuildIdentityField(extra.id === 'artifactName' ? 'artifactName' : 'outputPrefix', v, {
+        // the EVT canonical default: ${ProjName} is what every stock CH…EVT
+        // .cproject stores, and the properties page accepts it verbatim
+        // (round16 P3 #65) — only artifactName has the macro form
+        allowProjNameMacro: extra.id === 'artifactName',
+      });
+      if (identityErr) throw new ToolError(identityErr);
       const load = () => Cproject.loadConfigAt(root, index, { repairProject: false });
       const beforeModel = load();
       const before =
@@ -1933,6 +2195,13 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     // pair, setters trim and drop empties — mirror that so what
     // mrvc_get_project_config shows is exactly what a write-back stores
     const cleaned = (raw as string[]).map((v) => v.replace(/^"(.*)"$/, '$1').trim()).filter((v) => v);
+    // project data may carry MRVC macros (${workspace_loc:...}, ${ProjName})
+    // but never a make function — that would execute while make reads the
+    // generated file on the next build (round16 P2 #15, write side)
+    for (const v of cleaned) {
+      const fn = makeFunctionCallProblem(v);
+      if (fn) throw new ToolError(`value "${v}" contains a ${fn} — make functions are not allowed in project options`);
+    }
     const values = def.paths ? cleaned.map((v) => normalizeStoredPath(root, v)) : cleaned;
     const beforeModel = Cproject.loadConfigAt(root, index, { repairProject: false });
     const before: Record<string, string[]> = {};
@@ -2058,6 +2327,15 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
         `newName must be a single safe path segment (no separators, whitespace, control characters, "."/"..", trailing dot/space, or Windows reserved device names): "${newName}"`
       );
     }
+    // build identity charset: a project name feeds ${ProjName} — the EVT
+    // default artifactName — so the metacharacters the makefile generator
+    // refuses for the target/recipe text must be refused HERE, before the
+    // rename leaves a project that cannot build (round16 P2 #8)
+    if (/[=$`'&;]/.test(newName)) {
+      throw new ToolError(
+        `newName contains a make/shell metacharacter ($ = \` ' & ;) that the generated makefiles cannot express: "${newName}"`
+      );
+    }
     const oldName = readProjectFile(root, { repair: false }).name ?? path.basename(root);
     if (newName === oldName) {
       return { ok: true, oldName, newName, changed: false, note: 'same name — nothing written' };
@@ -2067,10 +2345,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     // re-parsing the backed-up old paths would ENOENT and roll a SUCCESSFUL
     // rename back. Same backup set, restore-on-failure, but the post-checks
     // run under the POST-rename spellings instead.
-    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14) + '-' + String(process.pid % 10000).padStart(4, '0');
-    const backupDir = containedJoin(root, '.vscode', 'mrvc', 'mcp-backup', stamp);
+    const backupDir = newBackupDir(root);
     const targets = projectWriteTargets(root);
-    fs.mkdirSync(backupDir, { recursive: true });
     for (const b of targets) fs.copyFileSync(containedJoin(root, b), path.join(backupDir, b));
     try {
       renameProject(root, newName);
@@ -2204,31 +2480,50 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     const added = withBackup(root, () => {
       // addLinkedFolder composes the PARENT-N-PROJECT_LOC form itself (.project);
       // the .cproject integration below is the SAME set of updates the
-      // extension's Add command makes (linkedFolders.ts): include paths for C
-      // and the assembler, the link excluded from the root scan, and a named
-      // sourceEntry — otherwise the linked headers would not resolve and the
-      // build semantics would differ from the extension (round13 P2.2)
+      // extension's Add command makes (linkedFolders.ts): include paths for C,
+      // the assembler and — on a C++ project — the cpp compiler list (C++ -I
+      // and IntelliSense read only cpp.compiler.include.paths), the link
+      // excluded from the root scan, and a named sourceEntry — otherwise the
+      // linked headers would not resolve and the build semantics would differ
+      // from the extension (round13 P2.2, round16 P2 #9)
       const r = addLinkedFolder(root, name, abs);
-      const cp = Cproject.load(root, { repairProject: false });
       const logic = '${workspace_loc:/${ProjName}/' + name + '}';
-      cp.addToListOption('c.compiler.include.paths', logic);
-      cp.addToListOption('assembler.include.paths', logic);
-      const entries = cp.sourceEntries;
-      const rootEntry = entries.find((e) => e.name === '');
-      if (rootEntry) {
-        const excluding = new Set(rootEntry.excluding);
-        excluding.add(name);
-        rootEntry.element.setAttr('excluding', [...excluding].join('|'));
+      // include lists go into EVERY configuration (round16 P2 #10): Rebuild
+      // All Configurations generates and builds each <cconfiguration> from its
+      // own option set, so a link wired only into the active one fails every
+      // other configuration with missing headers
+      const names = listConfigurations(root);
+      // a .cproject with a bare <configuration> and no <cconfiguration>
+      // wrappers has no NAMES but still one configuration (Cproject falls
+      // back to it) — loop over index 0 instead of integrating nothing
+      // (round16 follow-up)
+      const configCount = Math.max(names.length, 1);
+      for (let i = 0; i < configCount; i++) {
+        const cp = Cproject.loadConfigAt(root, i, { repairProject: false });
+        cp.addToListOption('c.compiler.include.paths', logic);
+        cp.addToListOption('assembler.include.paths', logic);
+        if (cp.isCpp) cp.addToListOption('cpp.compiler.include.paths', logic);
+        // sourceEntry/excluding stay on configuration 0 only — MRS reads the
+        // exclusion table from the ACTIVE configuration (entriesConfig)
+        if (i === 0) {
+          const entries = cp.sourceEntries;
+          const rootEntry = entries.find((e) => e.name === '');
+          if (rootEntry) {
+            const excluding = new Set(rootEntry.excluding);
+            excluding.add(name);
+            rootEntry.element.setAttr('excluding', [...excluding].join('|'));
+          }
+          const sourceEntriesEl = cp.config.find((x) => x.name === 'sourceEntries');
+          if (sourceEntriesEl && !entries.some((e) => e.name === name)) {
+            const entry = new XElement('entry');
+            entry.setAttr('flags', 'VALUE_WORKSPACE_PATH|RESOLVED');
+            entry.setAttr('kind', 'sourcePath');
+            entry.setAttr('name', name);
+            sourceEntriesEl.append(entry);
+          }
+        }
+        cp.save();
       }
-      const sourceEntriesEl = cp.config.find((x) => x.name === 'sourceEntries');
-      if (sourceEntriesEl && !entries.some((e) => e.name === name)) {
-        const entry = new XElement('entry');
-        entry.setAttr('flags', 'VALUE_WORKSPACE_PATH|RESOLVED');
-        entry.setAttr('kind', 'sourcePath');
-        entry.setAttr('name', name);
-        sourceEntriesEl.append(entry);
-      }
-      cp.save();
       return { name: r.name, locationUri: r.locationUri, location: r.location, integratedIntoBuild: true };
     });
     return { ok: true, ...added };
@@ -2283,25 +2578,37 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     }
     const removed = withBackup(root, () => {
       // .project first, then clean the .cproject references the same way the
-      // extension's Remove command does: the include-path entries, the named
-      // sourceEntry and the root-scan excluding token (round13 P2.2). No
-      // inner catch: an unreferenced folder makes every step a silent no-op,
-      // so anything that throws here is a REAL failure and must roll the
-      // whole transaction back through the guard.
+      // extension's Remove command does: the include-path entries (C,
+      // assembler and — on a C++ project — the cpp compiler list), the named
+      // sourceEntry and the root-scan excluding token (round13 P2.2,
+      // round16 P2 #9/#10). No inner catch: an unreferenced folder makes
+      // every step a silent no-op, so anything that throws here is a REAL
+      // failure and must roll the whole transaction back through the guard.
       removeLinkedFolder(root, name);
-      const cp = Cproject.load(root, { repairProject: false });
       const logic = '${workspace_loc:/${ProjName}/' + name + '}';
-      cp.removeFromListOption('c.compiler.include.paths', logic);
-      cp.removeFromListOption('assembler.include.paths', logic);
-      for (const se of cp.sourceEntries) {
-        if (se.name === name) {
-          se.element.parent?.removeChild(se.element);
-        } else if (se.name === '') {
-          const excluding = se.excluding.filter((x) => x !== name);
-          se.element.setAttr('excluding', excluding.join('|'));
+      // include lists live in EVERY configuration (round16 P2 #10); the
+      // sourceEntry/excluding table stays on configuration 0 (MRS reads it
+      // from the ACTIVE configuration)
+      const names = listConfigurations(root);
+      // bare <configuration> fallback exactly like the add path (round16 follow-up)
+      const configCount = Math.max(names.length, 1);
+      for (let i = 0; i < configCount; i++) {
+        const cp = Cproject.loadConfigAt(root, i, { repairProject: false });
+        cp.removeFromListOption('c.compiler.include.paths', logic);
+        cp.removeFromListOption('assembler.include.paths', logic);
+        if (cp.isCpp) cp.removeFromListOption('cpp.compiler.include.paths', logic);
+        if (i === 0) {
+          for (const se of cp.sourceEntries) {
+            if (se.name === name) {
+              se.element.parent?.removeChild(se.element);
+            } else if (se.name === '') {
+              const excluding = se.excluding.filter((x) => x !== name);
+              se.element.setAttr('excluding', excluding.join('|'));
+            }
+          }
         }
+        cp.save();
       }
-      cp.save();
       return { integratedIntoBuild: true };
     });
     return {
@@ -2349,7 +2656,9 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
         `no -fdump-rtl-expand dumps under ${buildDir} — call analysis needs a build with analysis enabled (mrvc_build analysis:true, or the extension's mrvc.build.analysis setting)`
       );
     }
-    const calls = dumps.flatMap((d) => parseDumpCalls(d));
+    // mergeDumpCalls dedupes caller+callee across TUs (round16 P3 #69): a
+    // static inline function expanded in several dumps yields ONE edge.
+    const calls = mergeDumpCalls(dumps);
     if (!calls.length) {
       throw new ToolError('the expand dumps contain no parseable call edges');
     }
@@ -2406,11 +2715,34 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     if (!install) throw new ToolError('no valid MRS install found (see mrvc_get_install_info)');
     const tc = requireToolchain(install, cp);
     const entries: CompileCommandEntry[] = buildCompileEntries(cp, tc);
-    const dir = path.join(root, '.vscode');
-    fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, 'compile_commands.json');
-    fs.writeFileSync(file, JSON.stringify(entries, null, 1), 'utf-8');
-    return { ok: true, file, entryCount: entries.length };
+    const realVsDir = resolveContainedMetaDir(root, ['.vscode'], true)!;
+    const fileInfo = assertContainedMetaFile(realVsDir, 'compile_commands.json', true);
+    const tmp = path.join(realVsDir, `compile_commands.json.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(entries, null, 1), { encoding: 'utf-8', flag: 'wx' });
+      assertContainedMetaFile(realVsDir, 'compile_commands.json', true);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          fs.renameSync(tmp, fileInfo.path);
+          break;
+        } catch (e) {
+          const code = (e as NodeJS.ErrnoException)?.code;
+          if (attempt < 4 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+            continue;
+          }
+          throw e;
+        }
+      }
+    } catch (e) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup failure
+      }
+      throw e;
+    }
+    return { ok: true, file: fileInfo.path, entryCount: entries.length };
   },
 
   async mrvc_flash(args) {
@@ -2532,7 +2864,15 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     if (!fs.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
     const boardCfg = selectBoardCfgHeadless(install, root, cp, typeof args['openocdCfg'] === 'string' ? args['openocdCfg'] : undefined);
     if (!fs.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
-    const voltage: PowerVoltage = args['voltage'] === '5v' ? '5v' : '3v3';
+    // Strict BEFORE fingerprinting (round16 P3 #81): only the exact schema
+    // values are rails. "5V", "5v ", 5, "12v" must be a structured error —
+    // silently falling back to 3v3 could power a 5V board off at the wrong
+    // rail (and could fingerprint-match an existing 3v3 receipt).
+    const voltageRaw = args['voltage'];
+    let voltage: PowerVoltage;
+    if (voltageRaw === undefined || voltageRaw === null) voltage = '3v3';
+    else if (voltageRaw === '3v3' || voltageRaw === '5v') voltage = voltageRaw;
+    else throw new ToolError(`voltage must be exactly "3v3" or "5v" (got ${JSON.stringify(voltageRaw)})`);
     const delayMs = clampPowerOffDelay(typeof args['delayMs'] === 'number' ? args['delayMs'] : 100);
     const reqFp = fingerprintPowerPlan({ voltage, delayMs, boardCfg, openocdExe: openocd });
     if (!samePowerFingerprint(reqFp, pAck.plan)) {
@@ -2554,24 +2894,65 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       throw new ToolError(`${fw.linkName ?? 'WCH-Link'} cannot switch the target power rail — only WCH-LinkE / DAPLink / LinkW can`);
     }
     const buildDir = path.join(root, cp.configName);
-    for (const state of ['off', 'on'] as const) {
-      let done = false;
-      for (let attempt = 0; attempt < 3 && !done; attempt++) {
-        const logPath = freshLogPath(root, buildDir, state === 'off' ? 'mrvc_power_off' : 'mrvc_power_on', attempt);
-        const passArgs = preparePowerPass({ boardCfg, voltage, state, logPath });
-        const run = await runProcess(openocd, passArgs, root, [], 60000, 64 * 1024);
-        const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
-        const verdict = powerPassVerdict(state, run.exitCode ?? undefined, logText, attempt);
-        if (verdict.action === 'done') {
-          done = true;
-        } else if (verdict.action === 'fail') {
-          throw new ToolError(`power ${state} pass failed (exit ${run.exitCode}) — tail: ${run.tail.slice(-400)}`);
+    let offAttempted = false;
+    let offRestored = false;
+    /** best-effort ON restore, at most once per call (round16 P3 #40) */
+    const restoreOff = async (): Promise<boolean> => {
+      if (offRestored) return false;
+      offRestored = true;
+      return bestEffortPowerOn({ openocd, boardCfg, voltage, root, buildDir, logBase: 'mrvc_power_on' });
+    };
+    try {
+      for (const state of ['off', 'on'] as const) {
+        if (state === 'off') offAttempted = true;
+        let done = false;
+        for (let attempt = 0; attempt < 3 && !done; attempt++) {
+          const logPath = freshLogPath(root, buildDir, state === 'off' ? 'mrvc_power_off' : 'mrvc_power_on', attempt);
+          const passArgs = preparePowerPass({ boardCfg, voltage, state, logPath });
+          const run = await runProcess(openocd, passArgs, root, [], 60000, 64 * 1024);
+          const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
+          const verdict = powerPassVerdict(state, run.exitCode ?? undefined, logText, attempt);
+          if (verdict.action === 'done') {
+            done = true;
+          } else if (verdict.action === 'fail') {
+            const restored = state === 'off' ? await restoreOff() : false;
+            throw new ToolError(
+              `power ${state} pass failed (exit ${run.exitCode}) — tail: ${run.tail.slice(-400)}` +
+                (state === 'off'
+                  ? restored
+                    ? ' — an ON restore was executed; verify the target is powered'
+                    : ' — the ON restore also failed; the target may remain unpowered'
+                  : '')
+            );
+          }
+          // retry → 500 ms backoff, next attempt (powerPassVerdict caps retries at 2)
+          if (!done) await new Promise((r) => setTimeout(r, 500));
         }
-        // retry → 500 ms backoff, next attempt (powerPassVerdict caps retries at 2)
-        if (!done) await new Promise((r) => setTimeout(r, 500));
+        if (!done) {
+          const restored = state === 'off' ? await restoreOff() : false;
+          throw new ToolError(
+            `power ${state} pass failed after retries` +
+              (state === 'off'
+                ? restored
+                  ? ' — an ON restore was executed; verify the target is powered'
+                  : ' — the ON restore also failed; the target may remain unpowered'
+                : '')
+          );
+        }
+        if (state === 'off') await new Promise((r) => setTimeout(r, delayMs));
       }
-      if (!done) throw new ToolError(`power ${state} pass failed after retries`);
-      if (state === 'off') await new Promise((r) => setTimeout(r, delayMs));
+    } catch (e) {
+      // a cancellation (or any other throw) between the OFF pass and the ON
+      // pass must not leave the target unpowered (round16 P3 #40 × #98)
+      if (offAttempted && !offRestored) {
+        try {
+          await restoreOff();
+        } catch {
+          /* the ON pass itself failed — the thrown error already says the
+             target may remain unpowered */
+        }
+      }
+      throw e;
     }
     return {
       ok: true,
@@ -2642,24 +3023,61 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       throw new ToolError(`${fw.linkName ?? 'WCH-Link'} cannot switch the target power rail — only WCH-LinkE / DAPLink / LinkW can`);
     }
     const buildDir = path.join(root, cp.configName);
-    for (const state of ['off', 'on'] as const) {
-      let done = false;
-      for (let attempt = 0; attempt < 3 && !done; attempt++) {
-        const logPath = freshLogPath(root, buildDir, state === 'off' ? 'mrvc_rail_off' : 'mrvc_rail_on', attempt);
-        const passArgs = preparePowerPass({ boardCfg, voltage: rail, state, logPath });
-        const run = await runProcess(openocd, passArgs, root, [], 60000, 64 * 1024);
-        const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
-        const verdict = powerPassVerdict(state, run.exitCode ?? undefined, logText, attempt);
-        if (verdict.action === 'done') {
-          done = true;
-        } else if (verdict.action === 'fail') {
-          throw new ToolError(`power ${state} pass failed (exit ${run.exitCode}) — tail: ${run.tail.slice(-400)}`);
+    let offAttempted = false;
+    let offRestored = false;
+    const restoreOff = async (): Promise<boolean> => {
+      if (offRestored) return false;
+      offRestored = true;
+      return bestEffortPowerOn({ openocd, boardCfg, voltage: rail, root, buildDir, logBase: 'mrvc_rail_on' });
+    };
+    try {
+      for (const state of ['off', 'on'] as const) {
+        if (state === 'off') offAttempted = true;
+        let done = false;
+        for (let attempt = 0; attempt < 3 && !done; attempt++) {
+          const logPath = freshLogPath(root, buildDir, state === 'off' ? 'mrvc_rail_off' : 'mrvc_rail_on', attempt);
+          const passArgs = preparePowerPass({ boardCfg, voltage: rail, state, logPath });
+          const run = await runProcess(openocd, passArgs, root, [], 60000, 64 * 1024);
+          const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
+          const verdict = powerPassVerdict(state, run.exitCode ?? undefined, logText, attempt);
+          if (verdict.action === 'done') {
+            done = true;
+          } else if (verdict.action === 'fail') {
+            const restored = state === 'off' ? await restoreOff() : false;
+            throw new ToolError(
+              `power ${state} pass failed (exit ${run.exitCode}) — tail: ${run.tail.slice(-400)}` +
+                (state === 'off'
+                  ? restored
+                    ? ' — an ON restore was executed; verify the target is powered'
+                    : ' — the ON restore also failed; the target may remain unpowered'
+                  : '')
+            );
+          }
+          // retry → 500 ms backoff, next attempt (powerPassVerdict caps retries at 2)
+          if (!done) await new Promise((r) => setTimeout(r, 500));
         }
-        // retry → 500 ms backoff, next attempt (powerPassVerdict caps retries at 2)
-        if (!done) await new Promise((r) => setTimeout(r, 500));
+        if (!done) {
+          const restored = state === 'off' ? await restoreOff() : false;
+          throw new ToolError(
+            `power ${state} pass failed after retries` +
+              (state === 'off'
+                ? restored
+                  ? ' — an ON restore was executed; verify the target is powered'
+                  : ' — the ON restore also failed; the target may remain unpowered'
+                : '')
+          );
+        }
+        if (state === 'off') await new Promise((r) => setTimeout(r, delayMs));
       }
-      if (!done) throw new ToolError(`power ${state} pass failed after retries`);
-      if (state === 'off') await new Promise((r) => setTimeout(r, delayMs));
+    } catch (e) {
+      if (offAttempted && !offRestored) {
+        try {
+          await restoreOff();
+        } catch {
+          /* reported by the thrown error */
+        }
+      }
+      throw e;
     }
     return {
       ok: true,
@@ -2693,27 +3111,90 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
   },
 };
 
+/** a tool-execution error in the MCP result shape */
+function toolErrorResult(extra: Record<string, unknown>): { content: Array<{ type: string; text: string }>; isError: true } {
+  return { content: [{ type: 'text', text: JSON.stringify(extra, null, 2) }], isError: true };
+}
+
 /** dispatch one tools/call. Unknown tool names are a protocol-level error
  *  (returned as a thrown ToolError); handler failures become tool results
  *  with isError: true carrying the message — the MCP convention for tool
  *  execution errors. Build and both hardware operations funnel through the
- *  in-server mutex (round4 P2). */
-export async function callTool(name: string, args: Record<string, unknown>): Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }> {
+ *  in-server mutex (round4 P2); the build-side tools additionally PROBE the
+ *  cross-process link lock (round16 P3 #43), and every handler runs inside
+ *  the cancellation context of its tools/call (round16 P3 #98). */
+export async function callTool(
+  name: string,
+  args: Record<string, unknown>,
+  options?: { signal?: AbortSignal }
+): Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }> {
   const handler = handlers[name];
   if (!handler) {
     throw new ToolError(`unknown tool: ${name} (tools/list has the full set)`);
   }
   const invoke = (): Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }> =>
-    handler(args ?? {}).then(
-      (result) => ({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] }),
-      (e) => {
-        const message = e instanceof Error ? e.message : String(e);
-        return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }, null, 2) }], isError: true };
-      }
+    currentCall.run(options?.signal, () =>
+      handler(args ?? {}).then(
+        (result) => ({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] }),
+        (e) => {
+          const message = e instanceof Error ? e.message : String(e);
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }, null, 2) }], isError: true };
+        }
+      )
     );
+  /** a cancellation that arrived while the call waited in the queue must not
+   *  start destructive work (a flash, a build) at all */
+  const cancelledIfAsked = (): { content: Array<{ type: string; text: string }>; isError: true } | undefined =>
+    options?.signal?.aborted ? toolErrorResult({ ok: false, error: CANCELLED_MESSAGE }) : undefined;
   try {
-    if (HARDWARE_TOOLS.has(name)) {
-      return await serializeHardware(invoke);
+    const cancelledEarly = cancelledIfAsked();
+    if (cancelledEarly) return cancelledEarly;
+    if (LINK_LOCK_TOOLS.has(name)) {
+      return await serializeHardware(() => {
+        const cancelled = cancelledIfAsked();
+        if (cancelled) return Promise.resolve(cancelled);
+        const lock = tryAcquireLinkLock({ owner: `mcp:${name}` });
+        if (!lock.acquired) {
+          const holder = lock.owner ? ` (${lock.owner}${lock.pid ? `, pid ${lock.pid}` : ''})` : '';
+          const error =
+            lock.reason === 'held'
+              ? `another WCH-Link operation is already in progress${holder}; retry after it finishes (lock: ${lock.lockPath})`
+              : `cannot acquire WCH-Link lock (${lock.lockPath}): ${lock.error ?? lock.reason}`;
+          return Promise.resolve(toolErrorResult({ ok: false, error }));
+        }
+        return invoke().finally(() => lock.handle.release());
+      });
+    }
+    if (SERIALIZED_TOOLS.has(name)) {
+      return await serializeHardware(() => {
+        const cancelled = cancelledIfAsked();
+        if (cancelled) return Promise.resolve(cancelled);
+        if (LINK_LOCK_PROBE_TOOLS.has(name)) {
+          // Read-only probe (round16 P3 #43): deleting/rebuilding the image
+          // while ANOTHER process is flashing it can pull the firmware file
+          // out from under OpenOCD. Never probes the hardware tools (they
+          // acquire the lock themselves) and never refuses on the
+          // WCH-LinkUtility owner (round16 P3 #17).
+          const probe = probeLinkLock();
+          if (probe.held && probe.owner !== LINK_UTILITY_OWNER) {
+            const holder = `${probe.owner ?? 'unknown owner'}${probe.pid ? `, pid ${probe.pid}` : ''}`;
+            const error = `another WCH-Link operation is already in progress (${holder}); retry after it finishes (lock: ${probe.lockPath})`;
+            return Promise.resolve(
+              toolErrorResult({
+                ok: false,
+                error,
+                linkOpBusyBy: {
+                  owner: probe.owner ?? null,
+                  pid: probe.pid ?? null,
+                  lockPath: probe.lockPath,
+                  reason: probe.reason ?? 'held',
+                },
+              })
+            );
+          }
+        }
+        return invoke();
+      });
     }
     return await invoke();
   } catch (e) {

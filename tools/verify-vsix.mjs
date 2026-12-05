@@ -212,6 +212,8 @@ const WHITELIST = [
   /^extension\/vendor-ffi\/node_modules\/koffi\//,
   // the serialport runtime (SDI PRINT monitor): whole vendored tree ships
   /^extension\/vendor-serial\//,
+  // bundled Agent Skills package (mrvc-skills)
+  /^extension\/mrvc-skills\/(?!.*(?:__pycache__\/|\.pyc$))/,
 ];
 const leaks = [...zip.keys()].filter((n) => !WHITELIST.some((re) => re.test(n)));
 check(leaks.length === 0, 'every vsix entry matches the content whitelist (no stray files/dirs)', leaks.length ? leaks.join(', ') : `${zip.size} entries all allowed`);
@@ -225,6 +227,9 @@ const spPrebuilds = [...zip.keys()].filter((n) =>
   /^extension\/vendor-serial\/node_modules\/@serialport\/bindings-cpp\/prebuilds\/(win32-x64|linux-x64|darwin-x64\+arm64)\/node\.napi(\.glibc|\.musl)?\.node$/.test(n)
 );
 check(spPrebuilds.length === 4, 'serialport N-API prebuilds are packaged (win32-x64, linux-x64 glibc+musl, darwin)', [...new Set(spPrebuilds.map((n) => n.split('/prebuilds/')[1]))].join(', ') || 'none');
+check([...zip.keys()].some((n) => n === 'extension/mrvc-skills/SKILL.md'), 'mrvc-skills SKILL.md is packaged');
+check([...zip.keys()].some((n) => n === 'extension/mrvc-skills/references/mrvc-mcp.md'), 'mrvc-skills references/mrvc-mcp.md is packaged');
+check([...zip.keys()].some((n) => n === 'extension/mrvc-skills/scripts/mrs2.py'), 'mrvc-skills scripts/mrs2.py is packaged');
 // the extension icon must be present AND a real 128x128 PNG (IHDR: bytes
 // 16..20 = width, 20..24 = height, byte 25 = color type 6 = RGBA); the
 // length guard covers the WHOLE IHDR read so a truncated 9..25-byte file

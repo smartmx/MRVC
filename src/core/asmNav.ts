@@ -42,6 +42,11 @@ const SKIP_WORDS = new Set([
   'nop', 'ret', 'mret', 'sret', 'wfi', 'ecall', 'ebreak', 'fence',
 ]);
 
+/** C-preprocessor directives that keep a leading `#` from opening a line
+ * comment (shared by the line and the document scanners) */
+const CPP_DIRECTIVE_RE =
+  /^[ \t]*#[ \t]*(?:include|include_next|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|line|error|warning)\b/;
+
 /** Return true if `col` lies inside a `#` or `//` comment on `line`. A `#`
  * that OPENS a C-preprocessor directive (#include/#define/...) is NOT a
  * comment — .S files run through cpp and those lines carry navigable
@@ -64,10 +69,7 @@ export function isInLineComment(line: string, col: number): boolean {
       inStr = c;
       continue;
     }
-    if (
-      c === '#' &&
-      !/^[ \t]*#[ \t]*(?:include|include_next|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|line|error|warning)\b/.test(line)
-    ) {
+    if (c === '#' && !CPP_DIRECTIVE_RE.test(line)) {
       return true;
     }
     if (c === '/' && line[i + 1] === '/') return true;
@@ -80,25 +82,75 @@ export function isInLineComment(line: string, col: number): boolean {
  * "main" inside them must not fire a workspace-symbol query). A line-based
  * check cannot see banners opened by EARLIER lines, so this walks the
  * document text up to the offset — O(n) over a small source file, once per
- * F12. */
+ * F12.
+ *
+ * Context-aware scanner (round16 #52): quoted strings and `#`/`//` line
+ * comments are skipped and block comments do NOT nest. A stray `/*` inside
+ * `.string "src/*.c"` or `// glob src/*.c` used to open a "comment" that
+ * never closed, silencing F12 for the rest of the file. */
 export function isInBlockComment(docText: string, offset: number): boolean {
-  let depth = 0;
-  let i = 0;
   const end = Math.min(offset, docText.length);
+  let state: 'normal' | 'block' | 'line' | 'string' = 'normal';
+  let quote = '"';
+  let lineStart = 0;
+  let i = 0;
   while (i < end) {
-    if (docText.startsWith('/*', i)) {
-      depth++;
+    const c = docText[i];
+    if (state === 'block') {
+      // not nestable: the FIRST `*/` closes a block comment
+      if (c === '*' && docText[i + 1] === '/') {
+        state = 'normal';
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (state === 'line') {
+      if (c === '\n' || c === '\r') {
+        state = 'normal';
+        lineStart = i + 1;
+      }
+      i++;
+      continue;
+    }
+    if (state === 'string') {
+      if (c === '\\') {
+        i += 2;
+        continue;
+      }
+      if (c === quote || c === '\n' || c === '\r') state = 'normal';
+      i++;
+      continue;
+    }
+    // normal code
+    if (c === '/' && docText[i + 1] === '*') {
+      state = 'block';
       i += 2;
       continue;
     }
-    if (depth > 0 && docText.startsWith('*/', i)) {
-      depth--;
+    if (c === '/' && docText[i + 1] === '/') {
+      state = 'line';
       i += 2;
       continue;
     }
+    if (c === '"' || c === "'") {
+      state = 'string';
+      quote = c;
+      i++;
+      continue;
+    }
+    if (c === '#' && !CPP_DIRECTIVE_RE.test(docText.slice(lineStart))) {
+      // a `#` that does not open a cpp directive starts a line comment; the
+      // directive test needs the whole line (its regex is line-anchored)
+      state = 'line';
+      i++;
+      continue;
+    }
+    if (c === '\n') lineStart = i + 1;
     i++;
   }
-  return depth > 0;
+  return state === 'block';
 }
 
 /** Extract the navigation target under `(line, col)`, or null if the cursor
@@ -228,6 +280,54 @@ export function resolveIncludeFile(spec: string, currentFile: string, includeDir
     }
   }
   return null;
+}
+
+/** Resolve one `-I`/`-isystem` directory from intellisenseArgs against the
+ * project's build directory (the makefile generator runs with
+ * `cd <buildDir>`, so that is the only correct base).
+ *
+ * Windows spellings must NOT fall through to path.resolve's process.cwd()
+ * fallback (round16 #53):
+ *   `C:inc`  drive-relative — cmd anchors it on drive C's own current
+ *            directory; for the build that is the build dir when the drives
+ *            match, otherwise that drive's root (never the extension host cwd)
+ *   `\inc`   root-relative — anchored on the BUILD dir's drive; a plain
+ *            path.isAbsolute() leaves it drive-less and the OS then applies
+ *            the extension host's current drive
+ * Plain relative dirs and fully qualified ones keep normal semantics. The
+ * Windows branch uses path.win32 explicitly so the behavior is the same on
+ * every host (and testable with path.win32 assertions). */
+export function resolveIncludeDir(dir: string, buildDir: string): string {
+  // a backslash in buildDir only means Windows on Windows: on POSIX it is a
+  // legal filename character and must not switch path semantics
+  const windowsStyle = process.platform === 'win32' || /^[A-Za-z]:/.test(buildDir);
+  if (!windowsStyle) {
+    return path.posix.isAbsolute(dir) ? path.posix.normalize(dir) : path.posix.resolve(buildDir, dir);
+  }
+  const w = path.win32;
+  // UNC (`\\server\share\…` or `//server/share/…`) is already fully
+  // qualified — never treat its leading separators as drive-root-relative
+  // (round16 follow-up: the #53 branch mangled shared-drive include trees)
+  if (/^[\\/]{2}/.test(dir)) return w.normalize(dir);
+  const driveRel = /^([A-Za-z]):(.*)$/.exec(dir);
+  if (driveRel) {
+    const drive = driveRel[1].toUpperCase();
+    const rest = driveRel[2];
+    if (rest.startsWith('\\') || rest.startsWith('/')) {
+      return w.normalize(drive + ':' + rest);
+    }
+    const buildDrive = /^([A-Za-z]):/.exec(buildDir);
+    if (buildDrive && buildDrive[1].toUpperCase() === drive) {
+      return w.resolve(w.normalize(buildDir), rest);
+    }
+    return w.resolve(drive + ':\\', rest);
+  }
+  if (/^[\\/]/.test(dir)) {
+    const buildDrive = /^([A-Za-z]):/.exec(buildDir);
+    const root = buildDrive ? buildDrive[1] + ':\\' : '\\';
+    return w.resolve(root, dir.replace(/^[\\/]+/, ''));
+  }
+  return w.isAbsolute(dir) ? w.normalize(dir) : w.resolve(buildDir, dir);
 }
 
 export interface WorkspaceSymbolCandidate {

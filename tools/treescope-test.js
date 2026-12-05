@@ -918,6 +918,113 @@ ${cfgBlock('c1', 'obj1')}${cfgBlock('c2', 'obj')}\t</storageModule>
   );
 }
 
+// --- round16 follow-up (P1): rename validation must never let a case-only
+// rename silently overwrite a DIFFERENT file on a case-sensitive volume ---
+asyncChecks.push(
+  (async () => {
+    const { renameNode } = require('../out/vscode/fileOps.js');
+    const dir = path.join(WS, 'rename-case');
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'foo.c'), 'LOWER');
+    const savedInput = vscodeStub.window.showInputBox;
+    let validate;
+    const capture = async (src = path.join(dir, 'foo.c')) => {
+      vscodeStub.window.showInputBox = (opts) => {
+        validate = opts.validateInput;
+        return Promise.resolve(undefined); // cancelled: no rename happens
+      };
+      try {
+        await renameNode({ fsPath: src });
+      } finally {
+        vscodeStub.window.showInputBox = savedInput;
+      }
+    };
+    try {
+      await capture();
+      check(
+        'rename: case-only spelling of the SAME file passes validation',
+        typeof validate === 'function' && validate('Foo.c') === undefined
+      );
+      fs.writeFileSync(path.join(dir, 'other.c'), 'OTHER');
+      await capture();
+      check('rename: an existing different name is refused', typeof validate === 'function' && validate('other.c') !== undefined);
+      // foo.c + Foo.c as TWO files: the target's realpath differs, so the
+      // rename onto it must be refused (the P1 data-loss shape). On a
+      // case-insensitive volume the two writes fold into one file, where
+      // the case-only rename is legitimately allowed — decide from the disk
+      // (macOS is case-insensitive by default too), not the platform.
+      fs.writeFileSync(path.join(dir, 'Foo.c'), 'UPPER');
+      await capture();
+      const verdict = validate('Foo.c');
+      let distinct = false;
+      try {
+        distinct = fs.realpathSync.native(path.join(dir, 'foo.c')) !== fs.realpathSync.native(path.join(dir, 'Foo.c'));
+      } catch {
+        distinct = false;
+      }
+      if (distinct) {
+        check('rename: case-only rename onto a DIFFERENT file is refused (P1)', verdict !== undefined, String(verdict));
+      } else {
+        check('rename: case-insensitive volume still allows the case-only rename', verdict === undefined, String(verdict));
+      }
+      // round16 follow-up: a DANGLING link is an existing name (existsSync
+      // follows the link and says false); the duplicate check must refuse it.
+      // Link probes live on an NTFS temp root: an SMB share may refuse them.
+      {
+        const os = require('os');
+        const linkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-rename-link-'));
+        try {
+          fs.writeFileSync(path.join(linkDir, 'f.c'), 'F');
+          let linkProbe = false;
+          try {
+            fs.symlinkSync(path.join(linkDir, 'missing-target'), path.join(linkDir, 'dang'), process.platform === 'win32' ? 'junction' : 'file');
+            linkProbe = true;
+          } catch {
+            linkProbe = false;
+          }
+          if (linkProbe) {
+            await capture(path.join(linkDir, 'f.c'));
+            check(
+              'rename: a dangling link target counts as an existing name',
+              typeof validate === 'function' && validate('dang') !== undefined,
+              String(validate('dang'))
+            );
+          } else {
+            console.log('SKIP  rename: dangling-link probe (host refuses links)');
+          }
+          // two different links to the SAME physical target: realpath
+          // equality must not authorize replacing the other link entry
+          let twoLinks = false;
+          try {
+            const R = path.join(linkDir, 'R');
+            fs.mkdirSync(R, { recursive: true });
+            fs.symlinkSync(R, path.join(linkDir, 'LA'), process.platform === 'win32' ? 'junction' : 'dir');
+            fs.symlinkSync(R, path.join(linkDir, 'LB'), process.platform === 'win32' ? 'junction' : 'dir');
+            twoLinks = true;
+          } catch {
+            twoLinks = false;
+          }
+          if (twoLinks) {
+            await capture(path.join(linkDir, 'LA'));
+            check(
+              'rename: a second link to the same target is refused',
+              typeof validate === 'function' && validate('LB') !== undefined,
+              String(validate('LB'))
+            );
+          } else {
+            console.log('SKIP  rename: same-target link probe (host refuses links)');
+          }
+        } finally {
+          fs.rmSync(linkDir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  })()
+);
+
 // --- menu when-clauses must cover every context value the tree can produce
 // (user report: .c files lost Include/Exclude From Build — 0.3.4 introduced
 // `file.src` for the compile menu but the exclude/include gating still listed

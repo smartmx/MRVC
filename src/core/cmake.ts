@@ -15,6 +15,10 @@
  * command copies every link target into a same-named subfolder, so the
  * generated tree builds unchanged on any machine; the in-place generation
  * follows the same convention (MRS2's resolveLinkFoldersFiles layout).
+ * Linker inputs (-T scripts and -L search paths) and Other Objects
+ * (USER_OBJS) follow the same mapping in export mode — the export copies
+ * those directories/objects, so the original-machine absolute path would
+ * point at a tree that may no longer exist.
  */
 import * as fs from 'fs';
 import * as path from 'path';
@@ -23,6 +27,7 @@ import { isSafeLinkName } from './projectFile';
 import { ToolchainInfo } from './toolchain';
 import { scanSources, assertScannableLinkedFolders } from './scan';
 import { isOutsideRelPath } from './macros';
+import { makeFunctionProblem } from './makefile';
 import {
   commonOptions,
   assemblerOptions,
@@ -31,6 +36,8 @@ import {
   cLinkerOptions,
   cppLinkerOptions,
   userLibs,
+  userObjects,
+  wchLibsOptions,
   listingOptions,
   objCopyOptions,
   flashExtensions,
@@ -51,6 +58,84 @@ function linkOf(cp: Cproject, p: string): [string, string] | undefined {
     if (key.startsWith(root + path.sep)) return [name, path.relative(path.resolve(target), path.resolve(p))];
   }
   return undefined;
+}
+
+/**
+ * Marker for `-T`/`-L`/forced-include values anchored to the source tree.
+ * CMake runs the compiler and the linker with the BUILD directory as cwd,
+ * so a relative path must be resolved against ${CMAKE_CURRENT_SOURCE_DIR}.
+ * The reference cannot be written into the escaped flag strings directly
+ * (esc() escapes `$`, turning it into a literal), so mapped values carry
+ * this marker and the caller splits around it BEFORE escaping. A control
+ * character cannot occur in a real project path.
+ */
+const SOURCE_ANCHOR = '\u0001';
+
+/**
+ * Project or link relative POSIX spelling of a LINKER input (-T script /
+ * -L search path / USER_OBJS entry). Exports copy the project tree and
+ * every linked target into the export folder, so these inputs must point
+ * at the copy on disk: an absolute original-machine path would still be
+ * written into the exported CMakeLists and break the "builds on any
+ * machine" promise (round16 P2 item 11). Plain relative entries are
+ * already portable and stay untouched.
+ */
+function linkInputRelPath(cp: Cproject, p: string): string {
+  if (!path.isAbsolute(p)) return p;
+  const rel = path.relative(cp.projectRoot, p);
+  if (!isOutsideRelPath(rel)) return toPosix(rel);
+  const link = linkOf(cp, p);
+  if (link) return toPosix(link[1] ? path.join(link[0], link[1]) : link[0]);
+  return toPosix(p);
+}
+
+/** rewrite every quoted -T / -L argument of the linker option string
+ * through linkInputRelPath (export mode only; in-place generation keeps
+ * the resolved paths the makefile recipe uses). A value that became
+ * relative is prefixed with `anchor` — the link step runs in the build
+ * dir, so the caller resolves it against ${CMAKE_CURRENT_SOURCE_DIR}. */
+function mapLinkerInputPaths(cp: Cproject, opts: string, anchor: string): string {
+  const mapOne = (p: string): string => {
+    if (!path.isAbsolute(p)) return p; // already portable — resolves like the makefile
+    const mapped = linkInputRelPath(cp, p);
+    return path.isAbsolute(mapped) ? mapped : anchor + mapped;
+  };
+  return opts
+    .replace(/(-T\s*)"([^"]*)"/g, (_m: string, head: string, p: string) => `${head}"${mapOne(p)}"`)
+    .replace(/(-L)"([^"]*)"/g, (_m: string, head: string, p: string) => `${head}"${mapOne(p)}"`)
+    // an absolute -Wl,-Map path is the same original-machine leak (the map
+    // is normally relative; only rewrite when it is absolute)
+    .replace(/(-Wl,-Map,)(?:"([^"]*)"|([^,\s]+))/g, (_m: string, head: string, quoted: string | undefined, bare: string | undefined) => {
+      const p = quoted ?? bare ?? '';
+      const mapped = mapOne(p);
+      return head + (quoted !== undefined ? `"${mapped}"` : mapped);
+    });
+}
+
+/** escape a linker option string that may carry SOURCE_ANCHOR markers,
+ * turning each marker into the unescaped ${CMAKE_CURRENT_SOURCE_DIR}/ */
+function escapeLinkerOptions(esc: (s: string) => string, opts: string): string {
+  if (!opts.includes(SOURCE_ANCHOR)) return esc(opts);
+  return opts
+    .split(SOURCE_ANCHOR)
+    .map((part, i) => (i === 0 ? esc(part) : '${CMAKE_CURRENT_SOURCE_DIR}/' + esc(part)))
+    .join('');
+}
+
+/**
+ * print-size argument list — the same builder the makefile generator uses
+ * (makefile.ts szFlags): configured format (default berkeley), -x for hex,
+ * --totals, plus the free-text other flags. Keep the two in sync
+ * (round16 P3 item 94).
+ */
+function sizeFlags(cp: Cproject): string {
+  const fmt = cp.optionEnum('printsize.format') ?? 'berkeley';
+  let szFlags = `--format=${fmt}`;
+  if (cp.optionBool('printsize.hex')) szFlags += ' -x';
+  if (cp.optionBool('printsize.totals')) szFlags += ' --totals';
+  const szOther = cp.optionValue('printsize.other')?.trim();
+  if (szOther) szFlags += ` ${szOther}`;
+  return szFlags;
 }
 
 /** manual header — verbatim MRS2 wording (both language blocks) */
@@ -98,6 +183,17 @@ export interface CmakeBuild {
   sourceCount: number;
   includeCount: number;
   isExecutable: boolean;
+  /**
+   * export mode only: files/directories the generated CMakeLists references
+   * through ${CMAKE_CURRENT_SOURCE_DIR} that the ordinary tree copy may have
+   * SKIPPED — USER_OBJS / -T scripts / -L dirs that live inside a
+   * configuration output directory (round16 follow-up: the export filter
+   * omits `<config>/` while the mapped link input keeps pointing there).
+   * `rel` is a POSIX path relative to the export root; the export command
+   * copies each entry unless it already exists there. `dir` marks a whole
+   * search directory (-L).
+   */
+  exportInputs?: Array<{ src: string; rel: string; dir?: boolean }>;
 }
 
 /**
@@ -187,13 +283,41 @@ export function buildCMakeContent(cp: Cproject, tc: ToolchainInfo, file: string,
   // phantom entries — round18 P2-3). Only VALUES are escaped; the
   // template's own ${TARGET_ARTIFACT}/${SRC_FILES} references never pass
   // through here.
-  const esc = (s: string): string =>
-    s
+  //
+  // A backtick is refused outright (round16 P2 item 16), matching the
+  // makefile generator's final gate: the generated tree is built through
+  // sh (Unix Makefiles), and sh command-substitutes backticks even inside
+  // double quotes — a source name, product name, include/linker path or
+  // option value carrying one would execute project data at build time.
+  const esc = (s: string): string => {
+    const tick = s.indexOf('`');
+    if (tick >= 0) {
+      const shown = s.length > 120 ? s.slice(0, 117) + '...' : s;
+      throw new Error(
+        `CMakeLists values contain a backtick (${shown}) — the generated tree is built through sh, ` +
+          `which command-substitutes backticks inside quotes. Rename the file, folder or option to remove it.`
+      );
+    }
+    // make/sh command execution must not enter the exported tree either
+    // (round16 follow-up): cmake writes the flag text into flags.make almost
+    // verbatim and its Makefiles expand it, so `$(shell …)` or a make-escaped
+    // `$$(cmd)` would run project data at build time — the same rule the
+    // makefile generator applies to option text.
+    const makeProblem = makeFunctionProblem(s);
+    if (makeProblem) {
+      const shown = s.length > 120 ? s.slice(0, 117) + '...' : s;
+      throw new Error(
+        `CMakeLists values contain a ${makeProblem} (${shown}) — the exported tree is built through make/sh, ` +
+          `where project data would execute at build time. Rename the file, folder or option.`
+      );
+    }
+    return s
       .replace(/\\/g, () => '\\\\')
       .replace(/"/g, '\\"')
       .replace(/\r?\n/g, ' ')
       .replace(/\$/g, () => '\\$')
       .replace(/;/g, () => '\\;');
+  };
 
   // --- sources: every scanned file, relative to the project root; linked
   // folder files per the in-place/export convention above. Entries go
@@ -233,6 +357,21 @@ export function buildCMakeContent(cp: Cproject, tc: ToolchainInfo, file: string,
   };
   const includes: string[] = [];
   const forced: Record<'c' | 'cpp' | 'asm', string[]> = { c: [], cpp: [], asm: [] };
+  // A relative -include file is resolved by the COMPILER, whose cwd is the
+  // CMake build dir (`<proj>/build`), not the source tree — `-include
+  // "inc/conf.h"` looked for `<proj>/build/inc/conf.h` and failed
+  // (round16 P3 item 92). Relative values are therefore anchored to
+  // ${CMAKE_CURRENT_SOURCE_DIR}. The anchor must NOT pass through esc()
+  // (that would escape the `$` and produce a literal variable-free string),
+  // and the surrounding argument quotes are added here in their
+  // already-escaped form — this entry is appended to the flags line AFTER
+  // the base string was escaped, so it must be fully CMake-quoted itself.
+  // Absolute values stay absolute.
+  const forcedInclude = (incPath: string): string => {
+    const mapped = toCmakeInc(incPath);
+    const value = path.isAbsolute(mapped) ? esc(mapped) : '${CMAKE_CURRENT_SOURCE_DIR}/' + esc(mapped);
+    return `-include\\"${value}\\"`;
+  };
   const collectIncludes = (opts: string, lang?: 'c' | 'cpp' | 'asm'): void => {
     const re = /-I ?"([^"]+)"|-isystem ?"([^"]+)"|-include ?"([^"]+)"|-I ?(\S+)/g;
     let m: RegExpExecArray | null;
@@ -240,12 +379,8 @@ export function buildCMakeContent(cp: Cproject, tc: ToolchainInfo, file: string,
       const incPath = m[1] ?? m[2] ?? m[3] ?? m[4];
       if (incPath === undefined) continue;
       if (m[3] !== undefined) {
-        // forced include file — stays in the flags of its own language.
-        // NO esc() here: the flags block below escapes the whole assembled
-        // string, and escaping twice turns a$b.h into a\\$b.h (CMake then
-        // resolves a literal backslash and the compiler cannot find the
-        // header — round22 follow-up)
-        if (lang) forced[lang].push(`-include"${toCmakeInc(incPath)}"`);
+        // forced include file — stays in the flags of its own language
+        if (lang) forced[lang].push(forcedInclude(incPath));
         continue;
       }
       includes.push('"' + esc(toCmakeInc(incPath)) + '"');
@@ -287,7 +422,16 @@ export function buildCMakeContent(cp: Cproject, tc: ToolchainInfo, file: string,
   // esc() like every flag block below: a quote in a .project display name
   // would otherwise close the string and inject commands (code-review H3)
   body += setLine('PROJECT_NAME', `"${esc(cp.projectName)}"`);
-  body += setLine('TARGET_ARTIFACT', `"${esc(cp.targetName)}"`);
+  // Product identity: outputPrefix + artifact name (+ the executable's
+  // configured extension) — the same name the makefile generator links. A
+  // project with outputPrefix `boot_` and artifactName `app` builds
+  // `boot_app.elf` and emits `boot_app.hex/.bin/.lst` (round16 P3 item 95).
+  // A static library keeps the bare stem: CMAKE_STATIC_LIBRARY_SUFFIX
+  // supplies ".a" and the makefile archives `<prefix><name>.a` regardless
+  // of artifactExtension.
+  const artifactStem = `${cp.outputPrefix}${cp.targetName}`;
+  const targetArtifact = isExecutable ? `${artifactStem}.${cp.artifactExtension || 'elf'}` : artifactStem;
+  body += setLine('TARGET_ARTIFACT', `"${esc(targetArtifact)}"`);
   body += '\r\n';
   body += setLine('CMAKE_C_OUTPUT_EXTENSION', '.o');
   body += setLine('CMAKE_CXX_OUTPUT_EXTENSION', '.o');
@@ -301,39 +445,110 @@ export function buildCMakeContent(cp: Cproject, tc: ToolchainInfo, file: string,
   }
   body += `set(SRC_FILES \r\n${sources.join('\r\n')}\r\n)\r\n\r\n`;
 
+  // Other Objects (USER_OBJS): the makefile links them after $(OBJS). They
+  // become link-line items (MRS2's own CMake export does the same) with
+  // full, source-anchored paths — a plain relative link item would be
+  // ambiguous, and an absolute original-machine path would not survive the
+  // export. The export copies the .o/.a files with the project tree /
+  // linked targets, so the mapped path resolves there (round16 P2 item 13).
+  // A USER_OBJECT inside a configuration OUTPUT directory is not part of
+  // that tree copy (the export filter omits `<config>/`): the path is
+  // reported in exportInputs so the export command copies that input
+  // explicitly (round16 follow-up).
+  const exportInputs: Array<{ src: string; rel: string; dir?: boolean }> = [];
+  const userObjs = userObjects(cp).map((o) => {
+    const abs = path.resolve(o);
+    const rel = path.relative(cp.projectRoot, abs);
+    if (!isOutsideRelPath(rel)) {
+      if (forExport) exportInputs.push({ src: abs, rel: toPosix(rel) });
+      return SOURCE_ANCHOR + toPosix(rel);
+    }
+    const link = linkOf(cp, abs);
+    if (forExport && link) {
+      const mapped = toPosix(link[1] ? path.join(link[0], link[1]) : link[0]);
+      exportInputs.push({ src: abs, rel: mapped });
+      return SOURCE_ANCHOR + mapped;
+    }
+    return toPosix(o);
+  });
+  const userObjItems = userObjs.map((o) => `"${escapeLinkerOptions(esc, o)}"`);
+  if (userObjItems.length) {
+    body += `set(USER_OBJS \r\n${userObjItems.join('\r\n')}\r\n)\r\n\r\n`;
+  }
+
   // flags: common (march/abi/opt/warn/debug) + per-language (skips includes,
   // which went to include_directories) — backslashes/quotes escaped. The
-  // harvested forced-include files return here per language.
+  // harvested forced-include entries carry their own escaping: their
+  // ${CMAKE_CURRENT_SOURCE_DIR} anchor must survive verbatim, so they are
+  // appended AFTER the base string is escaped (round16 P3 item 92).
   const forcedFlags = (arr: string[]): string => (arr.length ? ' ' + arr.join(' ') : '');
+  const flagsLine = (base: string, forcedList: string[]): string => `"${esc(base)}${forcedFlags(forcedList)}"`;
   const common = commonOptions(cp, tc.name);
-  body += setLine('CMAKE_C_FLAGS', `"${esc(common + ' ' + cCompilerOptions(cp, true) + forcedFlags(forced.c))}"`);
-  body += setLine('CMAKE_CXX_FLAGS', `"${esc(common + ' ' + cppCompilerOptions(cp, true) + forcedFlags(forced.cpp))}"`);
-  body += setLine('CMAKE_ASM_FLAGS', `"${esc(common + ' ' + assemblerOptions(cp, true) + forcedFlags(forced.asm))}"`);
+  body += setLine('CMAKE_C_FLAGS', flagsLine(common + ' ' + cCompilerOptions(cp, true), forced.c));
+  body += setLine('CMAKE_CXX_FLAGS', flagsLine(common + ' ' + cppCompilerOptions(cp, true), forced.cpp));
+  body += setLine('CMAKE_ASM_FLAGS', flagsLine(common + ' ' + assemblerOptions(cp, true), forced.asm));
   body += '\r\n';
 
+  const srcList = '${SRC_FILES}';
   if (isExecutable) {
-    body += 'add_executable("${TARGET_ARTIFACT}" ${SRC_FILES})\r\n\r\n';
-    const link = cLinkerOptions(cp);
-    body += `set_target_properties("\${TARGET_ARTIFACT}" PROPERTIES LINK_FLAGS "${esc(link)}")\r\n\r\n`;
+    body += `add_executable("\${TARGET_ARTIFACT}" ${srcList})\r\n\r\n`;
+    // C++ projects link with the C++ option model (cppLinkerOptions), C
+    // projects with the C one — the makefile generator picks the same way
+    // (round16 P2 item 12). Exports map -T scripts and -L search paths
+    // into the copied tree (round16 P2 item 11) and anchor the resulting
+    // relative values to the source tree (the link step runs in the build
+    // dir; see SOURCE_ANCHOR).
+    const linkRaw = cp.isCpp ? cppLinkerOptions(cp) : cLinkerOptions(cp);
+    if (forExport) {
+      // a -T linker script or -L search directory stored under a
+      // configuration output directory is skipped by the tree copy while
+      // the mapped flag keeps pointing there — report them so the export
+      // command copies the input explicitly (round16 follow-up)
+      for (const m of linkRaw.matchAll(/-T\s+"([^"]+)"/g)) {
+        const p = m[1];
+        if (!path.isAbsolute(p)) continue; // already portable
+        const rel = linkInputRelPath(cp, p);
+        if (!path.isAbsolute(rel)) exportInputs.push({ src: path.resolve(p), rel });
+      }
+      for (const m of linkRaw.matchAll(/-L"([^"]+)"/g)) {
+        const p = m[1];
+        if (!path.isAbsolute(p)) continue;
+        const rel = linkInputRelPath(cp, p);
+        if (!path.isAbsolute(rel)) exportInputs.push({ src: path.resolve(p), rel, dir: true });
+      }
+    }
+    const link = forExport ? mapLinkerInputPaths(cp, linkRaw, SOURCE_ANCHOR) : linkRaw;
+    body += `set_target_properties("\${TARGET_ARTIFACT}" PROPERTIES LINK_FLAGS "${escapeLinkerOptions(esc, link)}")\r\n\r\n`;
 
-    const libs = userLibs(cp).map((l) => `"${esc(l)}"`);
-    body += libs.length
-      ? `target_link_libraries(\r\n"\${TARGET_ARTIFACT}" \r\n${libs.join('\r\n')}\r\n)\r\n\r\n`
+    // user libraries + WCH helper libraries (-lIQmath_RV32 / -lprintf /
+    // -lprintfloat). The makefile recipe puts $(OBJS) $(USER_OBJS)
+    // $(LIBS) then the helpers, so that order is kept (round16 P2 item 13).
+    const libNames = [...userLibs(cp), ...[...wchLibsOptions(cp, tc.name).matchAll(/-l(\S+)/g)].map((m) => m[1])];
+    const linkItems = [...(userObjItems.length ? ['${USER_OBJS}'] : []), ...libNames.map((l) => `"${esc(l)}"`)];
+    body += linkItems.length
+      ? `target_link_libraries(\r\n"\${TARGET_ARTIFACT}" \r\n${linkItems.join('\r\n')}\r\n)\r\n\r\n`
       : 'target_link_libraries("${TARGET_ARTIFACT}" )\r\n\r\n';
 
-    // post-build: hex/bin (per createflash.choice) + lst (createList) + size
+    // post-build: hex/bin (per createflash.choice, gated by createflash as
+    // the makefile's SECONDARY_FLASH is — round16 P3 item 93) + lst
+    // (createList) + size with the configured size arguments (round16 P3
+    // item 94). Images are named after the makefile's product stem
+    // `<prefix><name>.<ext>`, NOT after TARGET_ARTIFACT (which carries the
+    // configured .elf-style extension).
     const post: string[] = [];
-    const exts = flashExtensions(cp);
-    const objcopyFlags = objCopyOptions(cp);
-    for (const ext of exts) {
-      const kind = ext === 'bin' ? 'binary' : 'ihex';
-      post.push(`COMMAND-PLACEHOLDER-OBJCOPY ARGS -O ${kind}${esc(objcopyFlags)} "$<TARGET_FILE:\${TARGET_ARTIFACT}>" "\${TARGET_ARTIFACT}.${ext}"`);
+    if (cp.createFlash) {
+      const exts = flashExtensions(cp);
+      const objcopyFlags = objCopyOptions(cp);
+      for (const ext of exts) {
+        const kind = ext === 'bin' ? 'binary' : 'ihex';
+        post.push(`COMMAND-PLACEHOLDER-OBJCOPY ARGS -O ${kind}${esc(objcopyFlags)} "$<TARGET_FILE:\${TARGET_ARTIFACT}>" "${esc(artifactStem)}.${ext}"`);
+      }
     }
     if (cp.createListing) {
-      post.push(`COMMAND-PLACEHOLDER-OBJDUMP ARGS ${esc(listingOptions(cp))} "$<TARGET_FILE:\${TARGET_ARTIFACT}>" > "\${TARGET_ARTIFACT}.lst"`);
+      post.push(`COMMAND-PLACEHOLDER-OBJDUMP ARGS ${esc(listingOptions(cp))} "$<TARGET_FILE:\${TARGET_ARTIFACT}>" > "${esc(artifactStem)}.lst"`);
     }
     if (cp.printSize) {
-      post.push(`COMMAND-PLACEHOLDER-SIZE ARGS "$<TARGET_FILE:\${TARGET_ARTIFACT}>"`);
+      post.push(`COMMAND-PLACEHOLDER-SIZE ARGS ${esc(sizeFlags(cp))} "$<TARGET_FILE:\${TARGET_ARTIFACT}>"`);
     }
     if (post.length) {
       // tool expansions must be quoted: ${CMAKE_OBJCOPY} contains spaces
@@ -349,7 +564,7 @@ export function buildCMakeContent(cp: Cproject, tc: ToolchainInfo, file: string,
     // stage, no hex/bin/lst/size post-build (mirrors the makefile
     // generator's ar recipe; without this the lib's sources hit the
     // executable link path and fail on undefined `main`)
-    body += 'add_library("${TARGET_ARTIFACT}" ${SRC_FILES})\r\n\r\n';
+    body += `add_library("\${TARGET_ARTIFACT}" ${srcList}${userObjItems.length ? ' ${USER_OBJS}' : ''})\r\n\r\n`;
     for (const lang of ['C', 'CXX', 'ASM']) {
       body += setLine(`CMAKE_${lang}_ARCHIVE_CREATE`, '"<CMAKE_AR> crs <TARGET> <LINK_FLAGS> <OBJECTS>"');
       body += setLine(`CMAKE_${lang}_ARCHIVE_FINISH`, '""');
@@ -358,6 +573,21 @@ export function buildCMakeContent(cp: Cproject, tc: ToolchainInfo, file: string,
     body += setLine('CMAKE_STATIC_LIBRARY_SUFFIX', '".a"');
   }
 
+  // belt-and-braces backtick gate over the WHOLE file: every interpolated
+  // value already goes through esc(), this catches anything that might be
+  // added later without it (round16 P2 item 16)
+  if (body.includes('`')) {
+    throw new Error(
+      'generated CMakeLists.txt would contain a backtick — the generated tree is built through sh, ' +
+        'which command-substitutes backticks inside quotes. Rename the offending file, folder or option.'
+    );
+  }
   fs.writeFileSync(file, body, 'utf-8');
-  return { file, sourceCount: sources.length, includeCount: uniqIncludes.length, isExecutable };
+  return {
+    file,
+    sourceCount: sources.length,
+    includeCount: uniqIncludes.length,
+    isExecutable,
+    ...(exportInputs.length ? { exportInputs } : {}),
+  };
 }

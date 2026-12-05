@@ -11,7 +11,7 @@ import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import { ProjectStore, MrsProject, msg } from './projects';
 import { Cproject } from '../core/cproject';
-import { FIELDS, PAGES, FieldDef, jsonForScript, readEnumInfo } from './configView';
+import { FIELDS, PAGES, FieldDef, jsonForScript, readBool, readEnumInfo } from './configView';
 
 /** one control state as read from the DOM by the page script */
 export interface SyncControlState {
@@ -79,7 +79,7 @@ interface SyncFieldRow {
  *  custom get/set (RVV: enumerated storage rendered as a checkbox) ARE
  *  included — seeding reads through the getter and Apply calls the setter,
  *  so the generic setOptionBool path (wrong for that storage) is bypassed. */
-function syncableRows(base: MrsProject | undefined): SyncFieldRow[] {
+export function syncableRows(base: MrsProject | undefined): SyncFieldRow[] {
   const pageInfo = new Map(PAGES.map((p) => [p.key, p]));
   const rows: SyncFieldRow[] = [];
   for (const f of FIELDS) {
@@ -103,7 +103,7 @@ function syncableRows(base: MrsProject | undefined): SyncFieldRow[] {
         value = 'default';
       }
     } else {
-      value = f.get && base?.cproject ? (f.get(base.cproject) === 'true' ? '1' : '0') : base?.cproject.optionBool(f.suffix) ? '1' : '0';
+      value = base?.cproject ? (readBool(base.cproject, f) ? '1' : '0') : '0';
     }
     rows.push({ field: f, page: f.page, crumb, value, verbatim, cppOnly: f.suffix.startsWith('cpp.') });
   }

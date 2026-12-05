@@ -34,7 +34,10 @@ for (const f of [
   'src/vscode/logicPath.ts',
   'src/core/output.ts',
   'src/core/outputHistory.ts',
+  'src/core/linkLock.ts',
   'tools/output-test.js',
+  'mrvc-skills/SKILL.md',
+  'mrvc-skills/references/mrvc-mcp.md',
 ]) {
   check(`FILES carries ${f}`, src.includes(`'${f}'`));
 }
@@ -102,7 +105,7 @@ check('.vscodeignore excludes **/tsconfig.json', fs.readFileSync(path.join(here,
 // the sibling MRVC checkout (what a clone actually receives).
 {
   const named = new Set(entries);
-  for (const m of src.matchAll(/'((?:src|tools|mcp)\/[^']+)'/g)) named.add(m[1]);
+  for (const m of src.matchAll(/'((?:src|tools|mcp|mrvc-skills)\/[^']+)'/g)) named.add(m[1]);
   const releaseTreeFiles = (root) => {
     const out = [];
     const walk = (rel) => {
@@ -117,6 +120,7 @@ check('.vscodeignore excludes **/tsconfig.json', fs.readFileSync(path.join(here,
         return;
       }
       for (const d of dirents) {
+        if (d.name === '__pycache__') continue;
         if (d.isDirectory()) walk(`${rel}/${d.name}`);
         else if (d.isFile()) out.push(`${rel}/${d.name}`);
       }
@@ -124,6 +128,7 @@ check('.vscodeignore excludes **/tsconfig.json', fs.readFileSync(path.join(here,
     walk('src');
     walk('tools');
     walk('mcp');
+    walk('mrvc-skills');
     return out.sort();
   };
   const checkouts = [

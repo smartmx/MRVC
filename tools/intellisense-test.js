@@ -7,20 +7,19 @@
 const Module = require('module');
 const path = require('path');
 const fs = require('fs');
+const testEnv = require('./test-env.js');
 
 const WS = path.join(__dirname, '..', '.scratch', 'intellisense-ws');
 fs.rmSync(WS, { recursive: true, force: true });
 fs.mkdirSync(WS, { recursive: true });
-// real LED tree: the dev-machine TEST copy, the F:/ layout, or the local
-// E:/WORK EVT tree — first existing wins
-const PROJ = ['F:/CH585/EVT/V1_2/EXAM/LED', 'E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM/LED', 'E:/WORK/CH585/V1_7/EXAM/LED'].find((p) => fs.existsSync(path.join(p, '.cproject')));
+// real LED tree resolved through the shared environment contract (optional:
+// pure core / cppCache / switchContext sections still run without it)
+const PROJ = testEnv.evtProject('CH585', 'LED');
 
 // the extension requires a CONFIGURED, valid installation before it does any
 // work, so the stub models mrvc.mrs2InstallPath the way a real settings.json
 // would (a global value `inspect` reports) — the first existing install wins
-const MRS2_HOME = [process.env.MRS2_HOME, 'C:\\MounRiver\\MounRiver_Studio2', 'D:\\MounRiver\\MounRiver_Studio2'].find(
-  (c) => c && fs.existsSync(path.join(c, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'manifest.json'))
-);
+const MRS2_HOME = testEnv.mrs('mrs2');
 const vscodeStub = {
   workspace: {
     workspaceFolders: [{ uri: { fsPath: WS }, name: 'ws', index: 0 }],
@@ -524,8 +523,12 @@ if (HAS_LED) {
   };
   ensureIntellisenseConfig(store3);
   const dbC = JSON.parse(fs.readFileSync(path.join(dbDir(WS), dbFileName(proj3, 'proj3')), 'utf-8'));
+  const canonicalEntries = proj2.toLowerCase().localeCompare(PROJ.toLowerCase()) < 0 ? entriesB : entriesA;
   check('fallback: non-referencing project covers the whole context class', dbC.length === entriesA.length && dbC.every((e, i) => e.file === entriesA[i].file));
-  check('fallback: entries from the canonical owner (no PROJ2 define)', dbC.every((e) => !e.arguments.includes('-DPROJ2=1')));
+  check(
+    'fallback: entries from the canonical owner (lowest sorted root)',
+    dbC.length === canonicalEntries.length && dbC.every((e, i) => JSON.stringify(e) === JSON.stringify(canonicalEntries[i]))
+  );
   const allFiles = new Set(store3.all.flatMap((p) => buildCompileEntries(p.cproject, tc).map((e) => e.file)));
   const coveredFiles = new Set([...JSON.parse(fs.readFileSync(sharedDbFile(WS), 'utf-8')).map((e) => e.file), ...dbC.map((e) => e.file)]);
   check('coverage: _shared + one database cover every source file', allFiles.size > 0 && [...allFiles].every((f) => coveredFiles.has(f)));

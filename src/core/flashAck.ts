@@ -85,11 +85,26 @@ function templatePath(root: string): string {
   return path.join(root, '.template');
 }
 
+/** the .template hash state: `hash: null` means "the project has none"; an
+ *  unreadable template (EACCES/EBUSY — a scanner or an editor holding it) is
+ *  reported instead of thrown, so the hardware gate can stay structured
+ *  (round16 P3 #39). */
+type TemplateHashState = { ok: true; hash: string | null } | { ok: false; error: string };
+
+function templateHashState(root: string): TemplateHashState {
+  try {
+    return { ok: true, hash: createHash('sha256').update(fs.readFileSync(templatePath(root))).digest('hex') };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return { ok: true, hash: null };
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 /** sha256 of the raw .template bytes — null when the project has none */
 export function templateHashOf(root: string): string | null {
-  const file = templatePath(root);
-  if (!fs.existsSync(file)) return null;
-  return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const state = templateHashState(root);
+  if (!state.ok) throw new Error(`the project .template could not be read: ${state.error}`);
+  return state.hash;
 }
 
 function sha256File(file: string): string | null {
@@ -324,8 +339,19 @@ export function checkFlashAck(root: string): { ok: true; ack: FlashAck } | { ok:
         'the flash receipt was created on another machine (the project was copied or moved?) — run Download once in the MRVC extension on THIS machine to verify the hardware setup here.',
     };
   }
-  const current = templateHashOf(root);
-  if (ack.templateHash !== current) {
+  const current = templateHashState(root);
+  if (!current.ok) {
+    // a transient read failure (AV/scanner/editor holding .template) must
+    // surface as the SAME structured stale gate, never as a raw fs error
+    // escaping the MCP tool (round16 P3 #39)
+    return {
+      ok: false,
+      reason: 'stale',
+      message:
+        `the .template flash parameters could not be read (${current.error}) — ask the user to make the file readable and run Download in the MRVC extension again before using this tool.`,
+    };
+  }
+  if (ack.templateHash !== current.hash) {
     return {
       ok: false,
       reason: 'stale',

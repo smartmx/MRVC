@@ -8,7 +8,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ProjectStore, MrsProject } from './projects';
-import { parseStackUsage, parseDumpCalls, stackReport, callReport, isExpandDump } from '../core/analysis';
+import { parseStackUsage, mergeDumpCalls, stackReport, callReport, isExpandDump } from '../core/analysis';
 import { t } from '../core/i18n';
 
 function activeOrPick(store: ProjectStore, node?: unknown): MrsProject | undefined {
@@ -94,7 +94,9 @@ export async function showCallAnalysisCmd(store: ProjectStore, node?: unknown): 
     vscode.window.showInformationMessage(t('analysisNoDumps'));
     return;
   }
-  const calls = dumps.flatMap((d) => parseDumpCalls(d));
+  // merge across TUs through the shared dedupe set — a static inline edge
+  // appears in every dump that inlined it and must count once (round16 #69)
+  const calls = mergeDumpCalls(dumps);
   if (!calls.length) {
     vscode.window.showInformationMessage(t('analysisNoCalls'));
     return;

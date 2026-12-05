@@ -11,6 +11,7 @@ import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 
 const require = createRequire(import.meta.url);
+const testEnv = require('./test-env.js');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const outCore = path.join(here, '..', 'out', 'core');
 
@@ -24,9 +25,10 @@ if (!projectDir) {
   process.exit(2);
 }
 
-const install = locateInstall(undefined);
+const mrsRoot = testEnv.mrs('mrs2') ?? testEnv.mrs('mrs3');
+const install = mrsRoot ? locateInstall(mrsRoot) : null;
 if (!install) {
-  console.error('MounRiver install not found');
+  console.error('MounRiver install not found (set MRVC_TEST_MRS2 or MRVC_TEST_MRS3)');
   process.exit(2);
 }
 const cp = Cproject.load(projectDir);
@@ -39,7 +41,8 @@ const gen = generateMakefiles(cp, tc);
 console.log(`[mrs2] generated ${gen.files.length} makefile fragments, ${gen.sourceCount} sources, dirs: ${gen.dirs.join(', ')}`);
 
 const args = process.argv[3] === 'clean' ? ['clean'] : ['-j8', 'all'];
-const makeExe = resolveMakeExe(install);
+const makeKind = testEnv.mrs('mrs2') === mrsRoot ? 'mrs2' : 'mrs3';
+const makeExe = testEnv.make(makeKind) ?? resolveMakeExe(install);
 if (!makeExe) {
   console.error('make not found (bundled or on PATH)');
   process.exit(2);

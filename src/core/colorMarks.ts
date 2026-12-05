@@ -93,21 +93,24 @@ function resolveLogic(projectRoot: string, linkedFolders: Map<string, string>, l
   return path.normalize(path.join(projectRoot, ...segs));
 }
 
-/** read all marks of one project (empty when the file is absent/broken) */
-export function listMarks(projectRoot: string, linkedFolders: Map<string, string>): ColorMark[] {
-  const out: ColorMark[] = [];
-  let data: MarkDetails;
+/** decode the store JSON, or undefined when the text is not valid JSON /
+ * not the expected `{ details: [...] }` shape. A BOM is tolerated (some
+ * editors save JSON with one). */
+function decodeMarkDetails(text: string): MarkDetails | undefined {
   try {
-    // strip BOM: some editors save JSON with one — parse would fail and the
-    // existing marks would be wiped by the next setMark
-    data = JSON.parse(fs.readFileSync(markFile(projectRoot), 'utf-8').replace(/^\uFEFF/, '')) as MarkDetails;
+    const data = JSON.parse(text.replace(/^\uFEFF/, '')) as unknown;
+    if (!data || typeof data !== 'object' || !Array.isArray((data as MarkDetails).details)) return undefined;
+    return data as MarkDetails;
   } catch {
-    return out;
+    return undefined;
   }
-  // legal JSON with the wrong shape (null, a number, truncated edits) must
-  // degrade to "no marks" rather than throw into decoration refreshes
-  if (!data || !Array.isArray(data.details)) return out;
-  for (const d of data.details) {
+}
+
+/** map decoded details onto ColorMark records — shared by the read and the
+ * write entry points so both resolve linked folders identically */
+function marksOf(data: MarkDetails, projectRoot: string, linkedFolders: Map<string, string>): ColorMark[] {
+  const out: ColorMark[] = [];
+  for (const d of data.details ?? []) {
     if (!d || !d.logic_file || !d.color) continue;
     out.push({
       logicFile: d.logic_file,
@@ -116,6 +119,44 @@ export function listMarks(projectRoot: string, linkedFolders: Map<string, string
     });
   }
   return out;
+}
+
+/** read all marks of one project (empty when the file is absent/broken) */
+export function listMarks(projectRoot: string, linkedFolders: Map<string, string>): ColorMark[] {
+  let text: string;
+  try {
+    text = fs.readFileSync(markFile(projectRoot), 'utf-8');
+  } catch {
+    return [];
+  }
+  // legal JSON with the wrong shape (null, a number, truncated edits) must
+  // degrade to "no marks" rather than throw into decoration refreshes
+  const data = decodeMarkDetails(text);
+  return data ? marksOf(data, projectRoot, linkedFolders) : [];
+}
+
+/** Marks a WRITE may build on. A missing store is the only empty state a
+ * rewrite may start from: when the file EXISTS but cannot be parsed (power
+ * loss/truncation, a hand edit, a concurrent MRS2 write), rewriting it from
+ * "no marks" silently dropped every existing flag (round16 #72). A corrupt
+ * file is left untouched — the readable error below reaches the command
+ * handler instead of a destructive write. */
+function readMarksForWrite(projectRoot: string, linkedFolders: Map<string, string>): ColorMark[] {
+  const file = markFile(projectRoot);
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw new Error(`MRVC: cannot read the file-flag store ${file}: ${(err as Error).message}`);
+  }
+  const data = decodeMarkDetails(text);
+  if (!data) {
+    throw new Error(
+      `MRVC: the file-flag store ${file} is not valid preferredColor JSON — refusing to overwrite it (the existing flags would be lost). Repair or remove the file, then retry.`
+    );
+  }
+  return marksOf(data, projectRoot, linkedFolders);
 }
 
 function writeMarks(projectRoot: string, details: Array<{ logic_file: string; color: string }>): void {
@@ -127,7 +168,7 @@ function writeMarks(projectRoot: string, details: Array<{ logic_file: string; co
 
 /** add/overwrite the flag of one file (replacing any previous color) */
 export function setMark(projectRoot: string, linkedFolders: Map<string, string>, logicFile: string, color: string): void {
-  const marks = listMarks(projectRoot, linkedFolders);
+  const marks = readMarksForWrite(projectRoot, linkedFolders);
   const abs = resolveLogic(projectRoot, linkedFolders, logicFile);
   const key = fold(abs);
   const next = marks.filter((m) => fold(m.absFile) !== key);
@@ -142,7 +183,7 @@ export function setMark(projectRoot: string, linkedFolders: Map<string, string>,
 export function clearMark(projectRoot: string, linkedFolders: Map<string, string>, logicFile: string): void {
   const abs = resolveLogic(projectRoot, linkedFolders, logicFile);
   const key = fold(abs);
-  const marks = listMarks(projectRoot, linkedFolders);
+  const marks = readMarksForWrite(projectRoot, linkedFolders);
   const next = marks.filter((m) => fold(m.absFile) !== key);
   if (next.length === marks.length) return;
   writeMarks(

@@ -43,14 +43,47 @@ export function escapeIncludeEntry(p: string): string {
     .replace(/,/g, '[,]');
 }
 
+/** VS Code's glob-aware comma splitter (QueryBuilder's splitGlobAware)
+ *  toggles a brace state on EVERY `{` / `}` — including the ones
+ *  escapeIncludeEntry wraps as `[{]` / `[}]` — and only splits a comma while
+ *  that state is closed. A path that still has a brace group "open" after
+ *  scanning it (more opening braces than closings IN ORDER: `}{` also ends
+ *  open) therefore swallows every following include entry into one glob, and
+ *  the search falls back to a parent directory or finds nothing (round16
+ *  P3 #62). */
+function leavesBraceGroupOpen(p: string): boolean {
+  let inBraces = false;
+  for (const ch of p) {
+    if (ch === '{') inBraces = true;
+    else if (ch === '}') inBraces = false;
+  }
+  return inBraces;
+}
+
 /** open the Search view scoped to these directories (the include box takes a
  *  comma-separated list — one entry per project root plus each linked
  *  folder's resolved physical directory). Every entry is escaped first:
  *  commas would split the list mid-path and glob metacharacters would turn
- *  a literal directory into a pattern. */
+ *  a literal directory into a pattern. A scope path with an unbalanced `{`
+ *  is SKIPPED with a warning rather than emitted: the workbench splitter
+ *  would merge every following entry into its broken glob (round16 P3 #62). */
 export function searchInScope(roots: string[]): void {
+  const safe = roots.filter((r) => !leavesBraceGroupOpen(r));
+  if (safe.length !== roots.length) {
+    const dropped = roots.length - safe.length;
+    if (!safe.length) {
+      void vscode.window.showWarningMessage(
+        `MRVC: every search scope path contains an unmatched "{" (${dropped}) — VS Code would parse the include list as one broken glob, so the search was not started. Rename the folder or search it manually.`
+      );
+      return;
+    }
+    void vscode.window.showWarningMessage(
+      `MRVC: ${dropped} search scope path(s) contain an unmatched "{" and were skipped — the remaining ${safe.length} scope(s) are searched.`
+    );
+  }
+  if (!safe.length) return;
   void vscode.commands.executeCommand('workbench.action.findInFiles', {
-    filesToInclude: roots.map(escapeIncludeEntry).join(','),
+    filesToInclude: safe.map(escapeIncludeEntry).join(','),
   });
 }
 

@@ -404,16 +404,36 @@ function picolibcCompileSpec(cp: Cproject, p: 'c' | 'cpp'): string {
   return v && v !== 'disabled' ? ' --specs=picolibc.specs' : '';
 }
 
+/** A `-D`/`-U` argument is emitted UNQUOTED into the compiler recipe, so any
+ *  shell control character in it would chain/redirect commands at build time
+ *  (round16 follow-up; the make-function guard covers `$(shell …)`, not
+ *  `;`/`&`). Legitimate macro names/values never need these. */
+function assertDefineArg(kind: '-D' | '-U', value: string): void {
+  const bad = /[;&|<>`\r\n]/.exec(value);
+  if (bad) {
+    throw new Error(
+      `unsafe ${kind} argument "${value}": "${bad[0]}" cannot be carried safely through the build recipe ` +
+        `(defines are passed to the compiler unquoted)`
+    );
+  }
+}
+
 /** -D/-U/-I/... for the C compiler (getCCompilerOptions) */
 export function cCompilerOptions(cp: Cproject, skipIncludes = false, style: '1x' | '2x' = '1x'): string {
   let t = '';
   if (cp.optionBool('c.compiler.nostdinc')) t += ' -nostdinc';
   if (cp.optionBool('c.compiler.preprocessonly')) t += ' -E';
   for (const d of cp.listOption('c.compiler.defs').values) {
-    if (d) t += ` -D${d}`;
+    if (d) {
+      assertDefineArg('-D', d);
+      t += ` -D${d}`;
+    }
   }
   for (const u of cp.listOption('c.compiler.undef').values) {
-    if (u) t += ` -U${u}`;
+    if (u) {
+      assertDefineArg('-U', u);
+      t += ` -U${u}`;
+    }
   }
   if (!skipIncludes) {
     for (const i of resolveList(cp, 'c.compiler.include.paths', (v) => v, { dropUnresolved: true, dropMissing: true, style })) {
@@ -470,10 +490,16 @@ export function cppCompilerOptions(cp: Cproject, skipIncludes = false, style: '1
   if (cp.optionBool('cpp.compiler.nostdincpp')) t += ' -nostdinc++';
   if (cp.optionBool('cpp.compiler.preprocessonly')) t += ' -E';
   for (const d of cp.listOption('cpp.compiler.defs').values) {
-    if (d) t += ` -D${d}`;
+    if (d) {
+      assertDefineArg('-D', d);
+      t += ` -D${d}`;
+    }
   }
   for (const u of cp.listOption('cpp.compiler.undef').values) {
-    if (u) t += ` -U${u}`;
+    if (u) {
+      assertDefineArg('-U', u);
+      t += ` -U${u}`;
+    }
   }
   if (!skipIncludes) {
     for (const i of resolveList(cp, 'cpp.compiler.include.paths', (v) => v, { dropUnresolved: true, dropMissing: true, style })) {
@@ -529,10 +555,16 @@ export function intellisenseArgs(cp: Cproject, kind: 'c' | 'cpp' | 'asm'): strin
   const defsSuffix = kind === 'asm' ? 'assembler.defs' : `${pre}.defs`;
   const undefSuffix = kind === 'asm' ? 'assembler.undefs' : `${pre}.undef`;
   for (const d of cp.listOption(defsSuffix).values) {
-    if (d) args.push(`-D${d}`);
+    if (d) {
+      assertDefineArg('-D', d);
+      args.push(`-D${d}`);
+    }
   }
   for (const u of cp.listOption(undefSuffix).values) {
-    if (u) args.push(`-U${u}`);
+    if (u) {
+      assertDefineArg('-U', u);
+      args.push(`-U${u}`);
+    }
   }
   if (cp.optionBool(`${pre}.nostdinc`)) args.push('-nostdinc');
   // dropMissing aligns IntelliSense with the makefile pipeline: EVT template
@@ -568,10 +600,16 @@ export function assemblerOptions(cp: Cproject, skipIncludes = false, style: '1x'
   if (cp.optionBool('assembler.nostdinc')) t += ' -nostdinc';
   if (cp.optionBool('assembler.preprocessonly')) t += ' -E';
   for (const d of cp.listOption('assembler.defs').values) {
-    if (d) t += ` -D${d}`;
+    if (d) {
+      assertDefineArg('-D', d);
+      t += ` -D${d}`;
+    }
   }
   for (const u of cp.listOption('assembler.undefs').values) {
-    if (u) t += ` -U${u}`;
+    if (u) {
+      assertDefineArg('-U', u);
+      t += ` -U${u}`;
+    }
   }
   if (!skipIncludes) {
     for (const i of resolveList(cp, 'assembler.include.paths', (v) => v, { dropUnresolved: true, dropMissing: true, style })) {

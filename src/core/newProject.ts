@@ -170,9 +170,12 @@ export function createProjectFromTemplate(template: TemplateChip, opts: CreatePr
   // PowerShell metacharacters are rejected in addition to filesystem-illegal
   // ones: the name is interpolated into the Expand-Archive -Command string,
   // where `$`, backtick and quotes would be evaluated or break quoting.
-  // Whitespace too — renameProject rejects it, and letting a spaced name
-  // through would fail creation halfway (half-renamed template state)
-  if (!name || /[\\/:*?"<>|\s]/.test(name) || /[$`'"]/.test(name)) {
+  // `& ; =` are the makefile/artifact-identity hazards the generator refuses
+  // later (artifactName defaults to ${ProjName}), so the rename inside the
+  // template flow must reject them HERE — the wizard alone is not a guard
+  // for programmatic callers. Whitespace too — renameProject rejects it, and
+  // letting a spaced name through would fail creation halfway.
+  if (!name || /[\\/:*?"<>|\s]/.test(name) || /[$`'"&;=]/.test(name)) {
     throw new Error(`Invalid project name "${opts.projectName}"`);
   }
   const parent = path.resolve(opts.parentDir);
@@ -303,36 +306,81 @@ export function createProjectFromTemplate(template: TemplateChip, opts: CreatePr
     throw new Error(`Template is not a valid MRS project (${e instanceof Error ? e.message : String(e)})`);
   }
 
-  // MRS2: an empty <name>.wvproj marks the project (content gets rebuilt
-  // by the IDE on open)
-  fs.writeFileSync(path.join(projectRoot, `${name}.wvproj`), '', 'utf-8');
-
-  // the template display name drives the launch migration: the launch named
-  // after the TEMPLATE follows the project rename; user-named launches keep
-  // their filenames. NEVER rename an arbitrary first launch when several
-  // exist — a multi-launch template would clobber a user launch (round28
-  // P2-2). Real MRS zips ship the launch as a bare ".launch" (no basename).
-  const oldName = readProjectDisplayName(projectRoot);
-  const launches = fs.readdirSync(projectRoot).filter((f) => f.toLowerCase().endsWith('.launch'));
-  const namedLaunch = oldName ? launches.find((f) => f.toLowerCase() === `${oldName.toLowerCase()}.launch`) : undefined;
-  const bareLaunch = launches.find((f) => f.toLowerCase() === '.launch');
-  const singleLaunch = launches.length === 1 ? launches[0] : undefined;
-  const preRename = namedLaunch ?? bareLaunch ?? singleLaunch; // template-named, then MRS's bare marker, then unambiguous single
-  if (preRename && preRename.toLowerCase() !== `${name.toLowerCase()}.launch`) {
-    // (round29 P2) a launch already carrying the requested name must NEVER be
-    // overwritten by the template launch — fs.renameSync replaces the target
-    // on Windows. Pick a unique fallback name ("Name-template",
-    // "Name-template-2", …) instead: both launches survive and renameProject
-    // migrates every launch's attrs anyway, so nothing is lost.
-    let preTarget = `${name}.launch`;
-    if (launches.some((f) => f.toLowerCase() === preTarget.toLowerCase())) {
-      let k = 1;
-      do {
-        preTarget = `${name}-template${k > 1 ? '-' + k : ''}.launch`;
-        k++;
-      } while (launches.some((f) => f.toLowerCase() === preTarget.toLowerCase()));
+  // ONE restore routine for every failure that mutated the extracted
+  // template: drop launch/marker files creation added (the pre-renamed
+  // launch, the fresh marker) and rewrite every snapshotted file.
+  const restoreSnapshot = (): void => {
+    const keepL = new Set(snapshot.launches.map((l) => l.name.toLowerCase()));
+    const keepW = new Set(snapshot.wvprojs.map((w) => w.name.toLowerCase()));
+    for (const f of fs.readdirSync(projectRoot)) {
+      const low = f.toLowerCase();
+      const added = (low.endsWith('.launch') && !keepL.has(low)) || (low.endsWith('.wvproj') && !keepW.has(low));
+      if (added) fs.rmSync(path.join(projectRoot, f), { force: true });
     }
-    fs.renameSync(path.join(projectRoot, preRename), path.join(projectRoot, preTarget));
+    for (const l of snapshot.launches) fs.writeFileSync(path.join(projectRoot, l.name), l.data);
+    fs.writeFileSync(path.join(projectRoot, '.project'), snapshot.project);
+    for (const w of snapshot.wvprojs) fs.writeFileSync(path.join(projectRoot, w.name), w.data);
+    if (snapshot.template !== undefined) fs.writeFileSync(path.join(projectRoot, '.template'), snapshot.template);
+  };
+
+  // (round16 P3 #54) the marker write and the launch pre-rename mutate the
+  // extracted template OUTSIDE the rename guard below. A transient EPERM
+  // (AV scanner / indexer holding a just-extracted file) used to escape with
+  // a HALF-CREATED folder — .project/.cproject/.template plus the new marker
+  // and an un-renamed template launch — and every retry then failed with
+  // "already exists". Both steps now share the failure cleanup: restore the
+  // snapshot and remove the folder this call created so a retry extracts
+  // cleanly.
+  let oldName: string | undefined;
+  try {
+    // MRS2: an empty <name>.wvproj marks the project (content gets rebuilt
+    // by the IDE on open)
+    fs.writeFileSync(path.join(projectRoot, `${name}.wvproj`), '', 'utf-8');
+
+    // the template display name drives the launch migration: the launch named
+    // after the TEMPLATE follows the project rename; user-named launches keep
+    // their filenames. NEVER rename an arbitrary first launch when several
+    // exist — a multi-launch template would clobber a user launch (round28
+    // P2-2). Real MRS zips ship the launch as a bare ".launch" (no basename).
+    oldName = readProjectDisplayName(projectRoot);
+    const launches = fs.readdirSync(projectRoot).filter((f) => f.toLowerCase().endsWith('.launch'));
+    const namedLaunch = oldName ? launches.find((f) => f.toLowerCase() === `${oldName!.toLowerCase()}.launch`) : undefined;
+    const bareLaunch = launches.find((f) => f.toLowerCase() === '.launch');
+    const singleLaunch = launches.length === 1 ? launches[0] : undefined;
+    const preRename = namedLaunch ?? bareLaunch ?? singleLaunch; // template-named, then MRS's bare marker, then unambiguous single
+    if (preRename && preRename.toLowerCase() !== `${name.toLowerCase()}.launch`) {
+      // (round29 P2) a launch already carrying the requested name must NEVER be
+      // overwritten by the template launch — fs.renameSync replaces the target
+      // on Windows. Pick a unique fallback name ("Name-template",
+      // "Name-template-2", …) instead: both launches survive and renameProject
+      // migrates every launch's attrs anyway, so nothing is lost.
+      let preTarget = `${name}.launch`;
+      if (launches.some((f) => f.toLowerCase() === preTarget.toLowerCase())) {
+        let k = 1;
+        do {
+          preTarget = `${name}-template${k > 1 ? '-' + k : ''}.launch`;
+          k++;
+        } while (launches.some((f) => f.toLowerCase() === preTarget.toLowerCase()));
+      }
+      fs.renameSync(path.join(projectRoot, preRename), path.join(projectRoot, preTarget));
+    }
+  } catch (e) {
+    let cleaned = false;
+    try {
+      restoreSnapshot();
+      // the folder did not exist before this call — remove it entirely so a
+      // retry is not blocked by "already exists"
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+      cleaned = true;
+    } catch {
+      // best effort — the error below names the manual cleanup
+    }
+    throw new Error(
+      `project creation failed (${e instanceof Error ? e.message : String(e)})` +
+        (cleaned
+          ? ' — the partially created folder was removed; retry'
+          : ' — restoring the extracted template also failed; delete the folder and retry')
+    );
   }
 
   // rename from the template display name to the requested one
@@ -345,21 +393,10 @@ export function createProjectFromTemplate(template: TemplateChip, opts: CreatePr
     try {
       renameProject(projectRoot, name);
     } catch (e) {
-      // restore the extracted template state exactly: drop launch/marker
-      // files creation or the failed rename ADDED (the pre-renamed launch,
-      // the fresh marker), rewrite every snapshotted file
+      // restore the extracted template state exactly (shared routine — the
+      // same one the marker/pre-rename cleanup uses)
       try {
-        const keepL = new Set(snapshot.launches.map((l) => l.name.toLowerCase()));
-        const keepW = new Set(snapshot.wvprojs.map((w) => w.name.toLowerCase()));
-        for (const f of fs.readdirSync(projectRoot)) {
-          const low = f.toLowerCase();
-          const added = (low.endsWith('.launch') && !keepL.has(low)) || (low.endsWith('.wvproj') && !keepW.has(low));
-          if (added) fs.rmSync(path.join(projectRoot, f), { force: true });
-        }
-        for (const l of snapshot.launches) fs.writeFileSync(path.join(projectRoot, l.name), l.data);
-        fs.writeFileSync(path.join(projectRoot, '.project'), snapshot.project);
-        for (const w of snapshot.wvprojs) fs.writeFileSync(path.join(projectRoot, w.name), w.data);
-        if (snapshot.template !== undefined) fs.writeFileSync(path.join(projectRoot, '.template'), snapshot.template);
+        restoreSnapshot();
       } catch {
         // best effort — the warning below still reports the failure
       }

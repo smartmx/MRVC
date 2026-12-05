@@ -463,6 +463,10 @@ const strings: Record<string, { en: string; 'zh-cn': string }> = {
     en: 'MRVC: MRS IDE build of "{0}" failed — see the "MRVC MRS build" terminal for the compiler errors.',
     'zh-cn': 'MRVC：MRS IDE 编译“{0}”失败——编译错误见 "MRVC MRS build" 终端。',
   },
+  mrsBuildCleanFailed: {
+    en: 'MRVC: MRS IDE clean of "{0}" FAILED — MRS reported "Clean Failed." (see the "MRVC MRS build" terminal); the output directory may be partially cleaned.',
+    'zh-cn': 'MRVC：MRS IDE 清理“{0}”失败——MRS 报告了 "Clean Failed."（详见 "MRVC MRS build" 终端），输出目录可能只清理了一部分。',
+  },
   mrsBuildNoResult: {
     en: 'MRVC: MRS IDE run for "{0}" ended without a result marker {1}— no completion marker and no error signature. It may simply be slow; try a longer "mrvc.mrsBuild.timeoutSec".',
     'zh-cn': 'MRVC：“{0}”的 MRS IDE 运行无结果标记{1}——既没有完成标记也没有错误签名。可能只是较慢，请调大 "mrvc.mrsBuild.timeoutSec" 后重试。',
@@ -1110,14 +1114,63 @@ const strings: Record<string, { en: string; 'zh-cn': string }> = {
     en: 'MRVC: MCP client config (command + args) copied to the clipboard.',
     'zh-cn': 'MRVC：MCP 客户端配置（command + args）已复制到剪贴板。',
   },
+  macroConflictTitle: {
+    en: '{0} macro(s) are defined with different values across panes — apply anyway?',
+    'zh-cn': '有 {0} 个宏在不同栏中取值不一致——仍要继续应用吗？',
+  },
+  macroConflictApply: { en: 'Apply anyway', 'zh-cn': '仍然应用' },
+  macroConflictBack: { en: 'Go back', 'zh-cn': '返回修改' },
+  powerCancelRestored: {
+    en: 'MRVC: download cancelled after power-off — target power for "{0}" has been restored.',
+    'zh-cn': 'MRVC：下载在断电后已取消——已为“{0}”恢复目标供电。',
+  },
+  powerCancelStillOff: {
+    en: 'MRVC: download cancelled after power-off and restoring power for "{0}" failed — target may remain unpowered.',
+    'zh-cn': 'MRVC：下载在断电后取消且恢复“{0}”供电失败——目标板可能仍处于断电状态。',
+  },
+  powerRestoreAfterAbort: {
+    en: 'MRVC: {0} after power-off — target power for "{1}" has been restored.',
+    'zh-cn': 'MRVC：断电后{0}——已为“{1}”恢复目标供电。',
+  },
+  powerRestoreAfterAbortFailed: {
+    en: 'MRVC: {0} after power-off and restoring power for "{1}" failed — target may remain unpowered.',
+    'zh-cn': 'MRVC：断电后{0}且恢复“{1}”供电失败——目标板可能仍处于断电状态。',
+  },
+  linkOpBusy: {
+    en: 'Another WCH-Link operation is already in progress. Please wait.',
+    'zh-cn': '已有另一项 WCH-Link 硬件操作正在进行，请稍候。',
+  },
+  linkOpBusyBy: {
+    en: 'Another WCH-Link operation is already in progress ({0}). Please wait.',
+    'zh-cn': '已有另一项 WCH-Link 硬件操作正在进行（{0}），请稍候。',
+  },
+  linkLockError: {
+    en: 'Cannot acquire WCH-Link lock ({0}): {1}. Check or remove the lock file (or set MRVC_LINK_LOCK_PATH) and retry.',
+    'zh-cn': '无法获取 WCH-Link 锁（{0}）：{1}。请检查或删除锁文件（或设置 MRVC_LINK_LOCK_PATH）后重试。',
+  },
+  mcpExportLegacySkills: {
+    en: 'MRVC: upgraded from an older export without skill tracking — pre-existing files in mrvc-skills/ were kept untouched ({0}). Remove unused old files manually if needed.',
+    'zh-cn': 'MRVC：已从旧版导出升级（原导出未记录技能清单），mrvc-skills/ 中原有文件已保留未删（{0}），如不再需要请手动清理。',
+  },
+  solutionLoadFailed: {
+    en: 'MRVC: failed to load solution "{0}" ({1}). Falling back to folder mode.',
+    'zh-cn': 'MRVC：加载解决方案“{0}”失败（{1}），已回退为普通文件夹模式。',
+  },
 };
 
 /** translate a key with optional {0}/{1} substitution */
 export function t(key: string, ...args: (string | number)[]): string {
   const entry = strings[key];
-  let text = entry ? entry[current] : key;
-  args.forEach((a, i) => {
-    text = text.replace(`{${i}}`, String(a));
+  const text = entry ? entry[current] : key;
+  // ONE regex pass over the template (round16 #57): replacing per argument
+  // with split/join rescanned already-inserted text, so an argument that
+  // contains `{1}`/`{3}` literals (file/project names) was substituted again.
+  // Unknown or missing placeholders stay verbatim.
+  return text.replace(/\{(\d+)\}/g, (whole: string, digits: string) => {
+    const index = Number(digits);
+    // reject non-canonical spellings like {01} (the old split/join never
+    // matched them) and out-of-range arguments
+    if (!Number.isInteger(index) || index < 0 || index >= args.length || String(index) !== digits) return whole;
+    return String(args[index]);
   });
-  return text;
 }

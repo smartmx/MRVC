@@ -1,0 +1,93 @@
+# MRVC MCP 服务器（`mrvc-mcp`，V0.3.9 二十七个工具）
+
+当 AI 客户端通过 stdio 挂载了 `mrvc-mcp`（由 MRVC 扩展导出的独立 MCP 服务器，零 `vscode` 依赖）时，**优先使用 `mrvc_*` MCP 工具**完成工程发现、读写、构建、分析、导出与硬件烧录控制——无需手改 `.cproject`/`.project` XML 或手拼命令行。
+
+## 导出目录结构与客户端配置
+
+在 VS Code 的 MRVC `Project Explorer` 标题栏 `…` 菜单执行 **Export AI MCP Server（导出 AI MCP 服务器）** 后，会在目标目录下生成：
+
+```
+<导出位置>/mrvc-mcp/
+├── mcp-server.js          # 独立 stdio JSON-RPC MCP 服务器（27 工具）
+├── package.json           # 导出标记（name=mrvc-mcp-server、version、mrvc.installPaths、mrsVersion）
+├── README.md              # 客户端配置说明与环境变量指南
+├── mrvc-skills/           # 随导出的同名 Skill 包（可直接复制/链接到 AI 客户端 skills 目录）
+└── node_modules/koffi/    # 仅 Linux/macOS 携带：POSIX 硬件桥 FFI 运行时（Windows 走 P/Invoke，不携带）
+```
+
+MCP 客户端（Claude Code / ZCode / OpenCode / Cursor 等）标准配置：
+
+```json
+{
+  "command": "node",
+  "args": ["<导出位置>/mrvc-mcp/mcp-server.js"]
+}
+```
+
+## 环境变量与 MRS 安装解析优先级
+
+1. 每次工具调用显式传入 `mrsInstallPath` 参数（正/反斜杠、尾分隔符、`\.` 与资源层子路径均自动规范化识别；不合法即报错，不静默回退）；
+2. 环境变量 `MRVC_MRS_INSTALL_PATH`（同上规范化规则；不合法同样报错）；
+3. 本机惯例安装位置（Windows `C:\MounRiver\MounRiver_Studio2` / `Studio3`、Linux `/usr/share/MRS3/MRS-linux-x64`、macOS `/Applications/MounRiver Studio 3.app`）；
+4. 导出目录 `package.json` 的 `mrvc.installPaths` + `mrvc.mrsVersion` 代次偏好（headless 进程读不到 VS Code 设置，由导出命令自动刻入）。
+
+其余可选环境变量：
+- `MRVC_MCP_DEFAULT_ROOT`：`mrvc_discover_projects` 默认扫描根目录（缺省为服务器工作目录）。
+- `MRVC_MCP_BUILD_TIMEOUT_SEC`：单次 `make` 构建超时秒数（默认 `600`）。
+- `MRVC_LINK_LOCK_PATH`：覆盖跨进程 WCH-Link 咨询锁文件路径（缺省为 `~/.mrvc/link-op.lock`，与 VS Code 扩展下载/掉电复位/属性页硬件操作/WCH-LinkUtility 及 MCP 的 4 个硬件工具共享互斥；构建/清理/重构类 MCP 工具走进程内串行互斥，并只读探测跨进程链路锁以避开进行中的烧录/复位，WCH-LinkUtility 会话豁免）。
+- 导出目录下的 `package.json` 会记录 `mrvc.skillFiles`，重新导出在目标真实路径的 `.mrvc-export.lock`（30 分钟租期并显式续租）下按 `payload → prune → marker → README` 顺序执行，并在锁内复核 foreign/降级确认；单次删除失败会保留旧标记供下次重试，升级自无记录旧导出时保守保留原有文件并提示手动检查。
+
+## 二十七个工具清单（按工作流分组）
+
+### 1. 工程发现与只读检查（10 个，严格零写入）
+
+| 工具 | 用途 |
+|---|---|
+| `mrvc_discover_projects` | 递归发现合法工程（必须同时具备 `*.wvproj` + `.project` + `.cproject`，跟随 junction/符号链接并防环），返回摘要 |
+| `mrvc_get_install_info` | 解析当前生效 MRS 安装（MRS2/MRS3/纯工具链）、可用工具链列表、make 与 OpenOCD 路径 |
+| `mrvc_get_project_config` | 读取活动配置、全部配置名、C/C++ 模式、工具链、产物名、链接目录与真实 `-I/-D` 编译示例行（并提示悬空 sourceEntry） |
+| `mrvc_audit_project` | 只读体检全部 `<cconfiguration>`（无 value 的枚举选项、非法 `.template` Address、`rvGcc` 形态、XML 结构、`.cproject` 解析失败归入可修复 `project-xml`、`.project`/`.cproject` 同名及陈旧链接）；`ok` 仅按可修复项计数判定，report-only 单列 |
+| `mrvc_check_preprocessor` | 检查活动配置 C / C++ / Assembler 三份 `-D` 列表的同名异值分歧（只读报告） |
+| `mrvc_list_linked_folders` | 列出所有链接文件夹（名称、`locationURI`、解析后路径、磁盘存在性），不做自动修复 |
+| `mrvc_get_build_log` | 读取最近一次扩展构建记录（`buildContentRecord.txt` 位置，无记录时结构化返回） |
+| `mrvc_stack_usage` | 解析活动配置输出目录下的 `.su` 文件，统计函数自用栈总量、动态帧函数及 Top N |
+| `mrvc_call_analysis` | 解析 `-fdump-rtl-expand` 转储（兼容 `.cpp/.cc/.Cxx` 等全部后缀变体），跨 TU 去重并按函数头还原 C++ 成员函数/转换运算符限定名，输出 `caller → callee` 调用边表 |
+| `mrvc_check_wchlink_firmware` | 只读探测已连接 WCH-Link 固件版本与期望版本（`wchlink.wcfg`），`upgrade-needed` 时附 WCH-LinkUtility 升级指引 |
+
+### 2. 受保护的工程写工具（9 个，均走备份+重解析回滚壳）
+
+| 工具 | 用途与关键约束 |
+|---|---|
+| `mrvc_repair_project` | 按配置名定位修复缺 value 的枚举选项、清零异常 Address；传 `includeStaleLinks: true` 时可把附近能定位的陈旧链接改写为 `PARENT-N-PROJECT_LOC`（找不到则原样回列，不臆造） |
+| `mrvc_set_config_option` | 按 `field`（共 18 类）与 `configIndex` 修改配置；`language` 默认 `"both"`（C/C++ 成对写），可选 `"c"`/`"cpp"`/`"asm"`。18 个字段：`includePaths`、`defines`、`optimizationLevel`、`linkerScript`、`warningsAll`、`warningsExtra`、`gcSections`、`functionSections`、`dataSections`、`lto`、`debugInfoLevel`（支持 `default`/`none`/`minimal`/`max`）、`cDialect` / `cppDialect`（禁止传 `"default"`）、`userObjects`、`linkedLibs`、`libSearchPaths`、`artifactName`、`outputPrefix`（`artifactName` 允许精确 `${ProjName}`，其余构建身份只接受纯段名，拒绝路径分隔符、空白、shell 元字符及 `# % : =`；list 字段拒绝 make 函数调用 `$(shell ...)` 等与 `-D`/`-U` 注入字符） |
+| `mrvc_manage_configurations` | `action` 支持 `list`（严格只读）、`add`（按 `copyFrom`/`copyFromIndex` 深拷贝，`copyFrom` 不存在报错并返回实际 `copiedFrom`）、`rename`（仅大小写改名放行，活动配置同步更新 `.template Target Path`）、`delete`（拒绝删活动配置，至少保留一个）、`setActive`（重排 `.cproject` 至索引 0 并按新活动配置更新 `.template Target Path`）；全部读写入口不触发 `.project` 自动修复，支持 `index` 消歧同名配置 |
+| `mrvc_set_build_exclusion` | 对应 IDE 的 Exclude/Include From Build（`action`: `exclude`/`include`/`check`），按逻辑路径写入活动配置 `sourceEntries`；根目录单文件 Include 仅删 token 不建非法 entry，顶层命名文件夹 Exclude→Include 经 `.vscode/mrvc/excluded-entries.json` 恢复原 excluding |
+| `mrvc_rename_project` | 同步改名 `.project` 显示名、`<新名>.wvproj` 标记、全部 `*.launch` 属性与 `<原工程名>.launch` 文件名、`.template Target Path`（目标 `.launch` 已存在则原子拒绝；名称统一拒绝 `& ; = $` 反引号单引号等非法字符） |
+| `mrvc_switch_project_type` | C ↔ C++ 转换：`toCpp` 时先处理全部 `<cconfiguration>`（镜像 `c.*` 选项 + 补 `<inputType>`）最后再翻 `.project ccnature`，任一配置失败自动独立回滚；切回 C 移除新增 `<inputType>` |
+| `mrvc_add_linked_folder` | 新增外部链接文件夹（必须传绝对且存在的目录），以 `PARENT-N-PROJECT_LOC` 宏写 `.project` 并遍历全部配置同步写入 C/Asm（C++ 工程含 C++）include、根扫描 token 与命名 `sourceEntry` |
+| `mrvc_change_linked_folder_target` | 改写已有链接的 `locationURI` 为 `PARENT-N-PROJECT_LOC`（不改链接名）；禁止自环、祖先目录与工程根；目标可暂不存在但响应附 warning |
+| `mrvc_remove_linked_folder` | 按链接名删除 `.project` 链接并遍历全部配置同步清理 `.cproject` 引用（C/C++/Asm include、命名 `sourceEntry`、根排除标记） |
+
+### 3. 构建、单文件编译、清理与导出（5 个）
+
+| 工具 | 用途与关键约束 |
+|---|---|
+| `mrvc_build` | 支持 `target`: `build`/`rebuild`/`clean`，`configs`: `active`/`all`，`analysis: true`（注入 `-fstack-usage` 与 `-fdump-rtl-expand`），`timeoutSec`。`build`/`rebuild` 前执行**陈旧链接门禁**与链路锁只读探测；支持 `notifications/cancelled` 取消并清理子进程树；`clean` 不扫源、未构建工程确定性空跑；输出仅随响应返回，**不写扩展构建记录** |
+| `mrvc_compile_file` | 生成 makefile 后按磁盘逐段规范化逻辑路径大小写（链接段用链接键名），直接无 shell `spawn` make 单个 `<logicDir>/<base>.o` 目标（传未加引号的原始 `objTarget`，不翻倍 `%`）；自动拒绝非编译后缀、输出目录内路径、已排除文件、纯 C 工程里的 C++ 文件及陈旧链接工程 |
+| `mrvc_delete_output` | 删除输出目录（`scope`: `active`/`all`，`keepImages: true/false`）。基于构建模型 + `.vscode/mrvc/output-history.json`（SHA-256 核验；MRVC 自身辅助文件 `*.expand` 与旧电源日志纳入归属），保留 `USER_OBJS` / 外部修改产物并在 `survivors` 回列；`scope:"active"` 会按真实物理路径（fail-closed）合并同一输出目录下所有配置的镜像保留名单与归属 target |
+| `mrvc_export_cmake` | 生成 `CMakeLists.txt`（已存在时需传 `overwrite: true`）；C++ 工程使用 C++ 链接选项，纳入 `USER_OBJS` 与 WCH 辅助库，`-T`/`-L`/`-Wl,-Map` 映射进导出树相对路径，跨盘链接导出为 `Shared/...`，全部写入值拒绝反引号 |
+| `mrvc_generate_intellisense_db` | 生成 `.vscode/compile_commands.json`（包含已排除文件以便编辑器跳转）；先经 `resolveContainedMetaDir` / `assertContainedMetaFile` 校验 `.vscode` 非符号链接/junction 且路径受限于工程根内，再原子 `.tmp` + `rename` 写盘 |
+
+### 4. 硬件操作与强安全门禁（3 个）
+
+| 工具 | 门禁条件 |
+|---|---|
+| `mrvc_flash` | 必须存在本机由扩展**手动下载成功**后写入的 `.vscode/mrvc/flash-verified.json`，且 `.template` SHA-256 与整套 FlashPlan 指纹（固件路径/地址/verify/reset/eraseAll/banks/board cfg 路径与内容哈希/openocd 路径/powerOn 轨）**逐字段一致**（允许重新编译同路径固件，改动参数未重新手动下载即拒绝并回列期望指纹） |
+| `mrvc_power_off_reset` | 使用独立凭据 `.vscode/mrvc/power-verified.json`（需先在扩展手动执行过 Power-Off Reset），严格校验电压（仅 `3v3`/`5v`）及延时/board cfg/openocd 指纹；电源日志写至 `.vscode/mrvc/power/`；OFF 阶段失败或取消时尽力恢复 ON；普通 WCH-Link 拒绝（仅 LinkE/DAPLink/LinkW） |
+| `mrvc_set_power_output` | 立即切换电源轨（off → 延时 → on，不做会话状态锁存）；严格校验电压（仅 `3v3`/`5v`），同样绑定 `power-verified.json` 与支持电源控制的 Link 型号门禁，OFF 失败/取消时尽力恢复 ON |
+
+## 安全与并发契约要点
+
+- **写保护壳（`withBackup`）**：所有 9 个写工具在修改前将触及的 `.cproject`/`.project`/`<name>.wvproj`/`.template`/`*.launch` 备份至 `.vscode/mrvc/mcp-backup/<stamp>/`（戳含毫秒与序号防同秒碰撞），写后重新解析 `.cproject`/`.template`，任何校验失败自动恢复原文件。
+- **`.gitignore` fail-closed**：所有 `.vscode/mrvc/` 元数据写盘（`flash-verified.json`、`power-verified.json`、`output-history.json`）都通过跨进程历史锁先确认同目录 `.gitignore` 已包含对应忽略规则；若 `.gitignore` 为链接/目录或写入确认失败，则拒绝写盘并保证旧文件与临时文件不残留。
+- **协议、互斥与取消清理**：仅对带 `id` 的 JSON-RPC 请求应答，`initialize` 固定应答受支持协议版本；构建与硬件工具共用进程内互斥锁并支持 `notifications/cancelled` 取消（通过 `AsyncLocalStorage` 传递取消信号并终止子进程树；Windows 超时与取消调用 `taskkill /PID /T /F` 清理整棵进程树，Linux/macOS 杀进程组）。

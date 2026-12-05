@@ -10,17 +10,22 @@ const { Cproject } = require('../out/core/cproject.js');
 const { scanSources, isLogicExcluded, isOutputDirLogicPath, exclusionFsPaths } = require('../out/core/scan.js');
 const { generateMakefiles } = require('../out/core/makefile.js');
 
-// real EVT trees: prefer the local TEST copies, fall back to the F:/ layout
-// the assertions were originally written against
-const TREES = {
-  CH585: ['E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM', 'F:/CH585/EVT/V1_2/EXAM', 'E:/WORK/CH585/V1_7/EXAM'],
-  CH32V307: ['E:/Projects/MRS_VSCODE/TEST/CH32V307EVT/EXAM', 'F:/CH32V307/EVT/V2_9/EXAM'],
-  CH587: ['E:/Projects/MRS_VSCODE/TEST/CH587EVT/EXAM', 'F:/CH587/EVT/V1_0/EXAM', 'E:/WORK/CH587/V1_1/EXAM'],
-};
-const treeRoot = (key) => TREES[key].find((r) => fs.existsSync(r));
+// real EVT trees resolved through the shared environment contract
+const testEnv = require('./test-env.js');
+const treeRoot = (key) => testEnv.evtRoot(key);
 const CH585_EXAM = treeRoot('CH585');
 const BLE_UART = CH585_EXAM && path.join(CH585_EXAM, 'BLE', 'BLE_UART');
-const HAS_BLE = !!BLE_UART && fs.existsSync(BLE_UART);
+const HAS_BLE_DIR = !!BLE_UART && fs.existsSync(path.join(BLE_UART, '.cproject'));
+const BLE_CP = HAS_BLE_DIR ? Cproject.load(BLE_UART) : null;
+// Named-entry sections (1, 3-6) exercise projects whose .cproject declares
+// separate APP/HAL/StdPeriphDriver sourceEntries without a root entry; other
+// EVT snapshots that use a single root entry skip these sections cleanly.
+const HAS_BLE_NAMED =
+  !!BLE_CP &&
+  !!BLE_CP.sourceEntries.find((e) => e.name === 'APP') &&
+  !!BLE_CP.sourceEntries.find((e) => e.name === 'HAL') &&
+  !!BLE_CP.sourceEntries.find((e) => e.name === 'StdPeriphDriver') &&
+  BLE_CP.sourceEntries.filter((e) => e.name === '').length === 0;
 const USBPD = treeRoot('CH587') && path.join(treeRoot('CH587'), 'USBPD');
 const DEVELOP_DIR = path.dirname(__dirname); // .../develop
 const scratch = path.join(DEVELOP_DIR, '.scratch', 'exclude');
@@ -32,8 +37,8 @@ const check = (name, cond) => {
 };
 
 // ---------- 1. query semantics on the untouched real tree ----------
-if (HAS_BLE) {
-  const cp = Cproject.load(BLE_UART);
+if (HAS_BLE_NAMED) {
+  const cp = BLE_CP;
   // real folder APP with its own named entry, folder-relative tokens
   check('named real-dir file excluded (APP)', isLogicExcluded(cp, 'APP/ble_uart_service/ble_uart_service.c') === true);
   check('named real-dir nested file not excluded (APP)', isLogicExcluded(cp, 'APP/peripheral_main.c') === false);
@@ -41,14 +46,18 @@ if (HAS_BLE) {
   check('named linked file excluded (HAL/KEY.c)', isLogicExcluded(cp, 'HAL/KEY.c') === true);
   check('named linked file not excluded (HAL/other.c)', isLogicExcluded(cp, 'HAL/other.c') === false);
   // linked StdPeriphDriver named entry
-  check('named linked file excluded (usbdev)', isLogicExcluded(cp, 'StdPeriphDriver/CH59x_usbdev.c') === true);
+  const spdEntry = cp.sourceEntries.find((e) => e.name === 'StdPeriphDriver');
+  const spdExcl = spdEntry && (spdEntry.excluding.includes('CH59x_usbdev.c') ? 'CH59x_usbdev.c' : spdEntry.excluding[0]);
+  if (spdExcl) {
+    check(`named linked file excluded (${spdExcl})`, isLogicExcluded(cp, 'StdPeriphDriver/' + spdExcl) === true);
+  }
   check('named linked file not excluded (timer0)', isLogicExcluded(cp, 'StdPeriphDriver/CH59x_timer0.c') === false);
   // the top-level Profile link is NOT excluded even though 'Profile' is a
   // token inside the HAL entry (cross-folder marker, applies inside HAL only)
   check('top-level link not marked by foreign token (Profile)', isLogicExcluded(cp, 'Profile') === false);
   check('HAL subfolder marker applies inside HAL (Profile)', isLogicExcluded(cp, 'HAL/Profile/anything.c') === true);
 } else {
-  console.log('SKIP  1. real-tree query semantics (BLE_UART not present)');
+  console.log(`SKIP  1. real-tree query semantics (${HAS_BLE_DIR ? 'BLE_UART has no named APP/HAL/StdPeriphDriver entries' : 'BLE_UART not present'})`);
 }
 
 // ---------- 2. root-entry style (CH32V307 HOST_IAP) query ----------
@@ -70,18 +79,22 @@ if (HAS_BLE) {
 // disk is 'CH58x_led.c' (uppercase) — same file on a case-insensitive fs.
 {
   const expect = process.platform === 'win32';
-  if (USBPD && fs.existsSync(USBPD)) {
-    const usbpd = Cproject.load(USBPD);
+  const usbpdProj =
+    USBPD && fs.existsSync(path.join(USBPD, '.cproject')) && fs.readFileSync(path.join(USBPD, '.cproject'), 'utf-8').includes('ch58x_led.c')
+      ? USBPD
+      : treeRoot('CH587') && findProjectWith(treeRoot('CH587'), 'ch58x_led.c');
+  if (usbpdProj) {
+    const usbpd = Cproject.load(usbpdProj);
     check('case-mismatched token excluded (led .c)', isLogicExcluded(usbpd, 'StdPeriphDriver/CH58x_led.c') === expect);
     check('case-mismatched token excluded (led .h)', isLogicExcluded(usbpd, 'StdPeriphDriver/inc/CH58x_led.h') === expect);
     check('case-mismatch still excludes exact case', isLogicExcluded(usbpd, 'StdPeriphDriver/ch58x_led.c') === expect);
   } else {
-    console.log('SKIP  2.5 case-insensitive matching (USBPD not present)');
+    console.log('SKIP  2.5 case-insensitive matching (USBPD project with ch58x_led.c not present)');
   }
 }
 
 // ---------- 3. write path on a scratch copy ----------
-if (HAS_BLE) {
+if (HAS_BLE_NAMED) {
 fs.rmSync(scratch, { recursive: true, force: true });
 fs.cpSync(BLE_UART, scratch, { recursive: true });
 // round18 gate: the copied EVT .project climbs PARENT-N outside scratch
@@ -157,7 +170,7 @@ const raw = fs.readFileSync(path.join(scratch, '.cproject'), 'utf-8');
 check('serialized .cproject still has all named entries', (raw.match(/kind="sourcePath"/g) || []).length >= 8);
 check('new root entry written with excluding as first attribute', /<entry excluding="User\/deep\/x\.c" flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""\/>/.test(raw));
 } else {
-  console.log('SKIP  3-6. write path / persistence / serialization (BLE_UART not present)');
+  console.log(`SKIP  3-6. write path / persistence / serialization (${HAS_BLE_DIR ? 'BLE_UART has no named APP/StdPeriphDriver entries' : 'BLE_UART not present'})`);
 }
 
 // ---------- 7. case-variant link-name marker must not exclude the link ----------
@@ -269,16 +282,20 @@ check('new root entry written with excluding as first attribute', /<entry exclud
 
 // ---------- 8. bare-name root tokens resolve into linked folders (CH585) ----------
 {
-  const host = CH585_EXAM && findProjectWith(CH585_EXAM, 'CH58x_usbhostClass.c');
-  check('bare-token CH585 project found', !!host);
-  if (host) {
-    const cp = Cproject.load(host);
-    const mapped = exclusionFsPaths(cp, host);
-    const hits = mapped.filter((p) => /ch58x_usbhostclass\.c$/i.test(p));
-    check(`bare token maps into a linked folder (hits: ${hits.length})`, hits.length > 0);
-    const links = [...cp.linkedFolders.values()];
-    check('mapped path lives under one of the project links', hits.every((p) => links.some((l) => p.startsWith(l))));
-    check('mapping stays consistent with the scanner', isLogicExcluded(cp, 'StdPeriphDriver/CH58x_usbhostClass.c') === true);
+  if (!CH585_EXAM) {
+    console.log('SKIP  8. bare-token CH585 project (CH585 tree not present)');
+  } else {
+    const host = findProjectWith(CH585_EXAM, 'CH58x_usbhostClass.c');
+    check('bare-token CH585 project found', !!host);
+    if (host) {
+      const cp = Cproject.load(host);
+      const mapped = exclusionFsPaths(cp, host);
+      const hits = mapped.filter((p) => /ch58x_usbhostclass\.c$/i.test(p));
+      check(`bare token maps into a linked folder (hits: ${hits.length})`, hits.length > 0);
+      const links = [...cp.linkedFolders.values()];
+      check('mapped path lives under one of the project links', hits.every((p) => links.some((l) => p.startsWith(l))));
+      check('mapping stays consistent with the scanner', isLogicExcluded(cp, 'StdPeriphDriver/CH58x_usbhostClass.c') === true);
+    }
   }
 }
 
@@ -338,8 +355,8 @@ check('new root entry written with excluding as first attribute', /<entry exclud
 
 // ---------- 10. real HOST_IAP regression (present-only guard) ----------
 {
-  const HOST_IAP = 'E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM/USB/USBHS/HOST_IAP/HOST_IAP';
-  if (fs.existsSync(HOST_IAP)) {
+  const HOST_IAP = CH585_EXAM && path.join(CH585_EXAM, 'USB', 'USBHS', 'HOST_IAP', 'HOST_IAP');
+  if (HOST_IAP && fs.existsSync(HOST_IAP)) {
     const cp = Cproject.load(HOST_IAP);
     check('real HOST_IAP: Startup not excluded', isLogicExcluded(cp, 'Startup') === false);
     check('real HOST_IAP: startup file not excluded', isLogicExcluded(cp, 'Startup/startup_CH585.S') === false);

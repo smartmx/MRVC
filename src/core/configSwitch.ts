@@ -33,7 +33,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
-import { Cproject, configurationName, configNameProblem, isValidConfigName } from './cproject';
+import { Cproject, configurationName, configNameProblem, isValidConfigName, foldPathOnPlatform } from './cproject';
 import { strictXmlFileError } from './audit';
 import { XElement } from './xml';
 import { readTemplate, templateSet } from './templateFile';
@@ -62,6 +62,8 @@ export interface ManageResult {
   active: string;
   /** .template Target Path written (rename of the active config only) */
   targetPath?: string;
+  /** add only: the configuration the newcomer was actually cloned from */
+  copiedFrom?: string;
 }
 
 /** resolve a directory ENTRY name (no separators, not absolute) inside root */
@@ -145,7 +147,12 @@ function cloneElement(src: XElement): XElement {
 /** load .cproject for a write operation: same hard XML gate as Apply, and
  *  every configuration must live under one parent to be reorderable */
 function loadForWrite(projectRoot: string): { cp: Cproject; els: XElement[]; names: string[] } {
-  const cp = Cproject.load(projectRoot);
+  // repairProject:false — a configuration write must touch ONLY the
+  // .cproject it was asked to edit. The default auto-repair would rewrite
+  // unrelated stale linkedResources in .project as a rider (round16 P3-20);
+  // stale links keep their own explicit, counted repair path (the audit /
+  // repair flow's repairLinkedResources pass).
+  const cp = Cproject.load(projectRoot, { repairProject: false });
   const xmlError = strictXmlFileError(cp.file, 'cproject');
   if (xmlError) {
     throw new Error(`.cproject XML is invalid (${xmlError}) — run Audit And Repair first`);
@@ -180,9 +187,10 @@ function assertValidName(name: string): void {
  * were imported from outside MRVC and never passed through here.
  */
 function assertFreeOutputName(projectRoot: string, name: string): void {
-  if (fs.existsSync(path.join(projectRoot, name))) {
+  const dir = path.join(projectRoot, name);
+  if (fs.existsSync(dir)) {
     throw new Error(
-      `a directory named "${name}" already exists in the project — a configuration's name becomes its build output directory, so reusing it would put real files at risk of deletion`
+      `a directory named "${name}" already exists in the project (${dir}) — a configuration's name becomes its build output directory, so reusing it would put real files at risk of deletion. If it is an old output folder from a renamed/deleted configuration, remove or move it manually first.`
     );
   }
 }
@@ -242,7 +250,7 @@ function writeTemplateTarget(projectRoot: string, cp: Cproject, name: string): s
 
 /** configuration names in file order — index 0 is the active one */
 export function listConfigurations(projectRoot: string): string[] {
-  return Cproject.load(projectRoot).configurationNames;
+  return Cproject.load(projectRoot, { repairProject: false }).configurationNames;
 }
 
 /**
@@ -311,7 +319,19 @@ export function switchConfiguration(projectRoot: string, name: string, index?: n
   parent.ws.splice(i0, 0, movedWs);
   cp.save();
 
-  const targetPath = writeTemplateTarget(projectRoot, cp, name);
+  // re-read AFTER the reorder: writeTemplateTarget's default file name is
+  // the NEW active configuration's artifactName — the pre-switch model still
+  // exposes the OLD active one, so an empty Target Path used to become
+  // "<newConfig>/<oldArtifact>.hex" (round16 P3-23). A reload of the file we
+  // just wrote cannot fail for a model this method itself validated; keep
+  // the old model only as a defensive fallback.
+  let switched = cp;
+  try {
+    switched = Cproject.load(projectRoot, { repairProject: false });
+  } catch {
+    /* keep the pre-switch model */
+  }
+  const targetPath = writeTemplateTarget(projectRoot, switched, name);
 
   // .wvproj snapshot: reorder the same way and keep flashConfig in step.
   // MRS2 ignores the file, so problems here are reported, never fatal.
@@ -378,7 +398,12 @@ export function addConfiguration(
       throw new Error(`configuration #${copyFromIndex} is not named "${copyFrom}" — the list changed, reopen Manage`);
     }
     sourceIdx = copyFromIndex;
-  } else if (copyFrom && names.includes(copyFrom)) {
+  } else if (copyFrom !== undefined) {
+    // an explicitly named source that does not exist is an ERROR, never a
+    // silent clone of the ACTIVE configuration (the old fallback copied the
+    // wrong settings and the caller had no way to notice; round16 P3-21).
+    // resolveConfigIndex also refuses an ambiguous name, like every other
+    // Manage operation. copyFrom === undefined still means the active one.
     sourceIdx = resolveConfigIndex(names, copyFrom);
   }
   const sourceName = names[sourceIdx];
@@ -417,7 +442,7 @@ export function addConfiguration(
       // snapshot only — MRS2 never reads it
     }
   }
-  return { names: [...names, name], active: names[0] };
+  return { names: [...names, name], active: names[0], copiedFrom: sourceName };
 }
 
 /**
@@ -436,7 +461,13 @@ export function renameConfiguration(projectRoot: string, oldName: string, newNam
   // the no-op above; every collision with ANOTHER row still refuses)
   const others = names.filter((_, i) => i !== idx);
   assertUnique(others, newName);
-  assertFreeOutputName(projectRoot, newName);
+  // a case-only rename (win32 folds the two names onto ONE directory) hits
+  // the configuration's OWN build output dir — `obj` -> `OBJ` after a build
+  // must succeed on Windows, so the free-name check only runs when the
+  // directory name really changes (round16 P3-22)
+  if (foldPathOnPlatform(newName) !== foldPathOnPlatform(oldName)) {
+    assertFreeOutputName(projectRoot, newName);
+  }
   renameConfigBlock(els[idx], newName);
   const nextNames = names.map((n, i) => (i === idx ? newName : n));
   const targetPath = idx === 0 ? writeTemplateTarget(projectRoot, cp, newName) : undefined;

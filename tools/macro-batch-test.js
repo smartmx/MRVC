@@ -6,6 +6,7 @@
  */
 const path = require('path');
 const fs = require('fs');
+const testEnv = require('./test-env.js');
 
 const { parseMacroLines, macroListToText, macroNameConflicts, unionMacroLists, macroStats, mergeMacroList } = require('../out/core/macroDefs.js');
 const { Cproject } = require('../out/core/cproject.js');
@@ -81,9 +82,7 @@ const check = (name, cond) => {
 }
 
 // ---------- 5. end-to-end apply over SCRATCH copies ----------
-const LED_PROJ = ['E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM/LED', 'F:/CH585/EVT/V1_2/EXAM/LED', 'E:/WORK/CH585/V1_7/EXAM/LED'].find((p) =>
-  fs.existsSync(path.join(p, '.cproject'))
-);
+const LED_PROJ = testEnv.evtProject('CH585', 'LED');
 if (!LED_PROJ) {
   console.log('SKIP  5. end-to-end (no real LED tree found)');
 } else {
@@ -154,6 +153,24 @@ if (!LED_PROJ) {
   check('e2e: stored as quoted listOptionValue (CDT shape)', raw.includes('&quot;DEBUG=1&quot;') && raw.includes('&quot;NEW_MACRO=42&quot;'));
 
   fs.rmSync(WS, { recursive: true, force: true });
+}
+
+// ---------- 4. round13 P3 #19: conflict dialog i18n keys exist ----------
+{
+  const { t } = require('../out/core/i18n.js');
+  check('round13 #19: macroConflictTitle resolves', t('macroConflictTitle', 2) !== 'macroConflictTitle' && t('macroConflictTitle', 2).includes('2'));
+  check('round13 #19: macroConflictApply & Back resolve', t('macroConflictApply') !== 'macroConflictApply' && t('macroConflictBack') !== 'macroConflictBack');
+}
+
+// ---------- 6. round16 #57: single-pass placeholder substitution ----------
+{
+  const { t } = require('../out/core/i18n.js');
+  const s = t('solutionLoadFailed', 'board{1}.wvsln', 'disk error');
+  check('round16 #57: inserted argument text containing {1} is not re-substituted', s.includes('board{1}.wvsln') && s.includes('disk error'), s);
+  const missing = t('solutionLoadFailed', 'only');
+  check('round16 #57: a placeholder with no argument stays verbatim', missing.includes('{1}'), missing);
+  const plain = t('solutionLoadFailed', 'a.wvsln', 'boom');
+  check('round16 #57: ordinary substitution still works', plain.includes('a.wvsln') && plain.includes('boom') && !plain.includes('{0}'), plain);
 }
 
 console.log(failures ? `\n${failures} FAILURES` : '\nall macro batch tests passed');

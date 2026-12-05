@@ -24,6 +24,8 @@
  * partial conversion left the second configuration building C++ with the old
  * C-only option set (round27 P2-2).
  */
+import * as fs from 'fs';
+import * as path from 'path';
 import { Cproject } from './cproject';
 import { hasLegacyCppNature, setCppNature } from './projectFile';
 
@@ -47,34 +49,58 @@ import { hasLegacyCppNature, setCppNature } from './projectFile';
  * migration (fires only on the mis-spelled nature).
  */
 export function setProjectCpp(projectRoot: string, on: boolean): { mirrored: number } {
-  setCppNature(projectRoot, on);
-  // repairProject:false — the switch must apply ONLY the conversion; the
-  // default repair would ride a stale-link auto-repair of unrelated links on
-  // this load (round27 P2-1, same rule as the other write flows)
-  const cp = Cproject.load(projectRoot, { repairProject: false });
-  // every configuration after the first (multi-config projects: obj+dbg)
-  const laterConfigs = cp.configurationNames.length - 1;
-  if (!on) {
-    if (cp.removeCppCompilerInputType()) cp.save();
-    for (let i = 1; i <= laterConfigs; i++) {
-      const cfg = Cproject.loadConfigAt(projectRoot, i, { repairProject: false });
-      if (cfg.removeCppCompilerInputType()) cfg.save();
+  const projectFile = path.join(projectRoot, '.project');
+  const cprojectFile = path.join(projectRoot, '.cproject');
+  const origProject = fs.existsSync(projectFile) ? fs.readFileSync(projectFile, 'utf-8') : undefined;
+  const origCproject = fs.existsSync(cprojectFile) ? fs.readFileSync(cprojectFile, 'utf-8') : undefined;
+  try {
+    // repairProject:false — the switch must apply ONLY the conversion; the
+    // default repair would ride a stale-link auto-repair of unrelated links on
+    // this load (round27 P2-1, same rule as the other write flows)
+    const cp = Cproject.load(projectRoot, { repairProject: false });
+    // every configuration after the first (multi-config projects: obj+dbg)
+    const laterConfigs = cp.configurationNames.length - 1;
+    let mirrored = 0;
+    if (!on) {
+      if (cp.removeCppCompilerInputType()) cp.save();
+      for (let i = 1; i <= laterConfigs; i++) {
+        const cfg = Cproject.loadConfigAt(projectRoot, i, { repairProject: false });
+        if (cfg.removeCppCompilerInputType()) cfg.save();
+      }
+    } else {
+      mirrored = cp.ensureCppOptionsFromC();
+      // MRS2's C++ projects also carry the C++ compiler's <inputType>; a project
+      // converted to C++ must look like one when MRS2 opens it
+      const inputTypeAdded = cp.ensureCppCompilerInputType();
+      if (mirrored > 0 || inputTypeAdded) cp.save();
+      for (let i = 1; i <= laterConfigs; i++) {
+        const cfg = Cproject.loadConfigAt(projectRoot, i, { repairProject: false });
+        const opts = cfg.ensureCppOptionsFromC();
+        const it = cfg.ensureCppCompilerInputType();
+        if (opts > 0 || it) cfg.save();
+        mirrored += opts;
+      }
     }
-    return { mirrored: 0 };
+    // Flip .project nature ONLY after every .cproject configuration succeeds
+    setCppNature(projectRoot, on);
+    return { mirrored };
+  } catch (err) {
+    try {
+      if (origCproject !== undefined && fs.existsSync(cprojectFile) && fs.readFileSync(cprojectFile, 'utf-8') !== origCproject) {
+        fs.writeFileSync(cprojectFile, origCproject, 'utf-8');
+      }
+    } catch {
+      // best-effort rollback for .cproject
+    }
+    try {
+      if (origProject !== undefined && fs.existsSync(projectFile) && fs.readFileSync(projectFile, 'utf-8') !== origProject) {
+        fs.writeFileSync(projectFile, origProject, 'utf-8');
+      }
+    } catch {
+      // best-effort rollback for .project
+    }
+    throw err;
   }
-  let mirrored = cp.ensureCppOptionsFromC();
-  // MRS2's C++ projects also carry the C++ compiler's <inputType>; a project
-  // converted to C++ must look like one when MRS2 opens it
-  const inputTypeAdded = cp.ensureCppCompilerInputType();
-  if (mirrored > 0 || inputTypeAdded) cp.save();
-  for (let i = 1; i <= laterConfigs; i++) {
-    const cfg = Cproject.loadConfigAt(projectRoot, i, { repairProject: false });
-    const opts = cfg.ensureCppOptionsFromC();
-    const it = cfg.ensureCppCompilerInputType();
-    if (opts > 0 || it) cfg.save();
-    mirrored += opts;
-  }
-  return { mirrored };
 }
 
 /**

@@ -8,6 +8,7 @@
  */
 const path = require('path');
 const fs = require('fs');
+const testEnv = require('./test-env.js');
 const { Cproject } = require('../out/core/cproject.js');
 const { commonOptions, cCompilerOptions, cppCompilerOptions, cLinkerOptions, cppLinkerOptions } = require('../out/core/flags.js');
 
@@ -83,9 +84,7 @@ check('isa=double abi=none -> fd in march only', (() => {
 })());
 
 // 3. the real CH32V307 FPU EVT example (isa.fp=single, abi.fp=single)
-const FPU_PROJ = ['E:/Projects/MRS_VSCODE/TEST/CH32V307EVT/EXAM/FPU/FPU', 'E:/WORK/CH32V307/V3_1/FPU/FPU'].find((p) =>
-  fs.existsSync(path.join(p, '.cproject'))
-);
+const FPU_PROJ = testEnv.evtProject('CH32V307', 'FPU/FPU');
 if (FPU_PROJ) {
   const cp = Cproject.load(FPU_PROJ);
   check('real FPU project: isa.fp reads single', cp.optionEnum('target.isa.fp') === 'single');

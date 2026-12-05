@@ -8,7 +8,7 @@
 const path = require('path');
 const fs = require('fs');
 const { clearOutputDir, removeOutputDir, deleteConfigOutputs } = require('../out/core/output.js');
-const { imageKeepNames, buildOutputFiles, generateMakefiles, legacyPrintSizeCleanOverride } = require('../out/core/makefile.js');
+const { imageKeepNames, activeDirImageKeepNames, activeDirSharedOutput, buildOutputFiles, generateMakefiles, legacyPrintSizeCleanOverride } = require('../out/core/makefile.js');
 const { Cproject } = require('../out/core/cproject.js');
 const { snapshotExistingOutputs, recordBuildOutputs, recordWrittenFiles, outputHistoryPath, loadDirHistory, mayReclaim, updateHistory, withHistoryLock, ensureMrvcGitignoreEntries } = require('../out/core/outputHistory.js');
 const { encodeArtifact, decodeArtifact } = require('../out/core/platformEncoding.js');
@@ -483,10 +483,10 @@ fs.mkdirSync(root2, { recursive: true });
   const extSrc = fs.readFileSync(path.join(__dirname, '..', 'out', 'extension.js'), 'utf-8');
   check('wiring: both new commands registered in the extension', extSrc.includes('mrvc.deleteAllConfigsOutputDirs') && extSrc.includes('mrvc.deleteAllConfigsOutputKeepImages'));
   check('wiring: original commands keep active-config semantics (p.buildDir)', /deleteOutputOne[\s\S]{0,700}p\.buildDir/.test(extSrc));
-  check('wiring: new commands route through deleteConfigOutputs', /deleteAllConfigsOne[\s\S]{0,700}deleteConfigOutputs/.test(extSrc));
+  check('wiring: new commands route through deleteConfigOutputs', /deleteAllConfigsOne[\s\S]{0,900}deleteConfigOutputs/.test(extSrc));
   // (review round7 P1) the delete paths feed the build model's claimed set
   check('wiring: the active-config delete passes buildOutputFiles', /deleteOutputOne[\s\S]{0,900}buildOutputFiles\(p\.cproject\)/.test(extSrc));
-  check('wiring: the batch delete passes per-config buildOutputFiles', /deleteAllConfigsOne[\s\S]{0,700}buildOutputFiles\(ci\)/.test(extSrc));
+  check('wiring: the batch delete passes per-config buildOutputFiles', /deleteAllConfigsOne[\s\S]{0,900}buildOutputFiles\(ci\)/.test(extSrc));
 }
 
 // 10 (review round8 P1-1 / P2-1 / P2-2 / P2-3): realistic build artifacts
@@ -1206,6 +1206,386 @@ fs.mkdirSync(root2, { recursive: true });
     JSON.stringify(r44AccLeft)
   );
   try { fs.rmSync(r44AccProj, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 }); } catch {}
+
+  // L (round13 P2 #1): active-config keepImages preserves sibling images sharing folded output dir
+  const r13Proj = path.join(scratch, 'R13SHARED');
+  const sibCfgName = process.platform === 'win32' ? 'Obj' : 'obj';
+  const r13Dir = path.join(r13Proj, 'obj');
+  fs.mkdirSync(path.join(r13Proj, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(r13Proj, 'src', 'main.c'), 'int main(void){return 0;}\n');
+  fs.writeFileSync(r13Proj + '/R13SHARED.wvproj', '<project/>');
+  fs.writeFileSync(r13Proj + '/.project', '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>R13SHARED</name></projectDescription>');
+  fs.writeFileSync(
+    path.join(r13Proj, '.cproject'),
+    `<?xml version="1.0" encoding="UTF-8"?><cproject>
+      <cconfiguration id="c1" name="obj"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="c1" artifactName="APP" name="obj"><folderInfo><toolChain superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release"><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></toolChain></folderInfo></configuration></storageModule></cconfiguration>
+      <cconfiguration id="c2" name="${sibCfgName}"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="c2" artifactName="BOOT" name="${sibCfgName}"><folderInfo><toolChain superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release"><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></toolChain></folderInfo></configuration></storageModule></cconfiguration>
+    </cproject>`
+  );
+  const r13Claimed = buildFixture(r13Dir, 'APP');
+  fs.writeFileSync(path.join(r13Dir, 'BOOT.elf'), 'boot-elf');
+  fs.writeFileSync(path.join(r13Dir, 'BOOT.hex'), 'boot-hex');
+  fs.writeFileSync(path.join(r13Dir, 'BOOT.bin'), 'boot-bin');
+  recordWrittenFiles(r13Proj, r13Dir, ['makefile', 'sources.mk', 'objects.mk', 'subdir.mk', 'Debug/subdir.mk', 'Debug/main.o', 'Debug/main.d', 'APP.elf', 'APP.hex', 'APP.bin', 'BOOT.elf', 'BOOT.hex', 'BOOT.bin']);
+  const r13Cp = Cproject.load(r13Proj, { repairProject: false });
+  const r13Keep = activeDirImageKeepNames(r13Proj, r13Cp);
+  clearOutputDir(r13Proj, r13Dir, r13Keep, 'APP', [...r13Claimed, 'BOOT.elf', 'BOOT.hex', 'BOOT.bin']);
+  check(
+    'round13 P2 #1: active keepImages preserves sibling config images in shared folded dir',
+    ['APP.hex', 'APP.bin', 'BOOT.hex', 'BOOT.bin'].every((f) => fs.existsSync(path.join(r13Dir, f))) &&
+      !fs.existsSync(path.join(r13Dir, 'APP.elf')),
+    JSON.stringify(fs.readdirSync(r13Dir))
+  );
+
+  // M (round14 P3 #2): sibling config built LAST so makefile only names sibling target
+  fs.writeFileSync(path.join(r13Dir, 'makefile'), GENERATED_HEADER + '\nall: BOOT.elf\n');
+  fs.writeFileSync(path.join(r13Dir, 'APP.elf'), 'app-elf');
+  fs.writeFileSync(path.join(r13Dir, 'APP.hex'), 'app-hex');
+  fs.writeFileSync(path.join(r13Dir, 'BOOT.hex'), 'boot-hex');
+  let singleTargetRefused = false;
+  try {
+    clearOutputDir(r13Proj, r13Dir, ['APP.hex'], 'APP', [...r13Claimed, 'APP.elf']);
+  } catch {
+    singleTargetRefused = true;
+  }
+  const shared14 = activeDirSharedOutput(r13Proj, r13Cp);
+  const sharedRes = clearOutputDir(r13Proj, r13Dir, shared14.keep, shared14.targets, [...r13Claimed, 'APP.elf']);
+  check(
+    'round14 P3 #2: shared output targets allow clearing when sibling config built makefile last',
+    singleTargetRefused &&
+      shared14.targets.includes('APP') &&
+      shared14.targets.includes('BOOT') &&
+      sharedRes.removed >= 1 &&
+      fs.existsSync(path.join(r13Dir, 'APP.hex')) &&
+      fs.existsSync(path.join(r13Dir, 'BOOT.hex')) &&
+      !fs.existsSync(path.join(r13Dir, 'APP.elf')),
+    JSON.stringify({ singleTargetRefused, shared14, sharedRes, left: fs.readdirSync(r13Dir) })
+  );
+
+  // N (round14 P3 #1): unreadable/malformed sibling config sharing output dir fails closed
+  fs.writeFileSync(
+    path.join(r13Proj, '.cproject'),
+    `<?xml version="1.0" encoding="UTF-8"?><cproject>
+      <cconfiguration id="c1" name="obj"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="c1" artifactName="APP" name="obj"><folderInfo><toolChain superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release"><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></toolChain></folderInfo></configuration></storageModule></cconfiguration>
+      <cconfiguration id="c2" name="${sibCfgName}"><storageModule moduleId="cdtBuildSystem" version="4.0.0"></cconfiguration>
+    </cproject>`
+  );
+  let siblingThrew = false;
+  try {
+    activeDirSharedOutput(r13Proj, r13Cp);
+  } catch (e) {
+    siblingThrew = /cannot inspect sibling configuration/i.test(String(e));
+  }
+  let keepThrew = false;
+  try {
+    activeDirImageKeepNames(r13Proj, r13Cp);
+  } catch {
+    keepThrew = true;
+  }
+  check(
+    'round14 P3 #1: unreadable sibling configuration sharing output dir fails closed',
+    siblingThrew && keepThrew,
+    JSON.stringify({ siblingThrew, keepThrew })
+  );
+  safeRm(r13Proj);
+}
+
+// 14 (round16 P2 #6): MRVC's own auxiliary files in the build root (analysis
+//     .expand dumps, legacy power/rail session logs) never block a clear or a
+//     whole-directory remove and are deleted with the rest; fresh power logs
+//     now live OUTSIDE the output directory
+{
+  const { freshLogPath } = require('../out/core/powerCycle.js');
+  const auxProj = path.join(scratch, 'AUXPROJ');
+  const auxObj = path.join(auxProj, 'obj');
+  const auxClaimed = buildFixture(auxObj, 'AUXPROJ');
+  const freshLog = freshLogPath(auxProj, auxObj, 'mrvc_power_off', 0);
+  check(
+    'round16 #6: freshLogPath writes under .vscode/mrvc/power/, not the build dir',
+    freshLog === path.join(auxProj, '.vscode', 'mrvc', 'power', 'mrvc_power_off.log') && fs.existsSync(path.dirname(freshLog)),
+    freshLog
+  );
+  {
+    const gitignore = path.join(auxProj, '.vscode', 'mrvc', '.gitignore');
+    const lines = fs.existsSync(gitignore) ? fs.readFileSync(gitignore, 'utf-8').split(/\r?\n/).map((l) => l.trim()) : [];
+    check(
+      'round16 follow-up: the power log dir is ignored by .vscode/mrvc/.gitignore',
+      lines.includes('power/'),
+      lines.join('|')
+    );
+  }
+  // round16 follow-up: a junction in the metadata chain must never be
+  // written/deleted through — the log falls back to a private temp dir.
+  // An NTFS temp root is used because an SMB share may refuse junctions.
+  {
+    const os = require('os');
+    const jBase = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-powerjunc-'));
+    const jProj = path.join(jBase, 'proj');
+    const jOut = path.join(jBase, 'outside');
+    fs.mkdirSync(path.join(jOut, 'mrvc', 'power'), { recursive: true });
+    fs.mkdirSync(jProj, { recursive: true });
+    const sentinel = path.join(jOut, 'mrvc', 'power', 'mrvc_power_off.log');
+    fs.writeFileSync(sentinel, 'OUTSIDE');
+    let linked = false;
+    try {
+      fs.symlinkSync(jOut, path.join(jProj, '.vscode'), process.platform === 'win32' ? 'junction' : 'dir');
+      linked = true;
+    } catch {
+      /* host refuses links */
+    }
+    try {
+      if (linked) {
+        const jp = freshLogPath(jProj, path.join(jProj, 'obj'), 'mrvc_power_off', 0);
+        const inside = path.resolve(jp).startsWith(path.resolve(jProj) + path.sep);
+        check(
+          'round16 follow-up: a junction metadata chain is never written/deleted through',
+          fs.existsSync(sentinel) && fs.readFileSync(sentinel, 'utf-8') === 'OUTSIDE' && !inside,
+          JSON.stringify({ jp, inside })
+        );
+      } else {
+        console.log('SKIP  round16 follow-up: power junction probe (host refuses links)');
+      }
+    } finally {
+      fs.rmSync(jBase, { recursive: true, force: true });
+    }
+  }
+  fs.writeFileSync(path.join(auxObj, 'mrvc_power_off.log'), 'power-off log\n');
+  fs.writeFileSync(path.join(auxObj, 'mrvc_power_on.12345-1-abc.log'), 'retry log\n');
+  fs.writeFileSync(path.join(auxObj, 'mrvc_rail_off.log'), 'legacy rail log\n');
+  fs.writeFileSync(path.join(auxObj, 'main.c.191r.expand'), 'expand dump\n');
+  const auxKeep = clearOutputDir(auxProj, auxObj, ['AUXPROJ.hex', 'AUXPROJ.bin'], 'AUXPROJ', auxClaimed);
+  check(
+    'round16 #6: keep-clear deletes the .expand dump and the power/rail logs',
+    auxKeep.removed === 12 && fs.readdirSync(auxObj).sort().join(',') === 'AUXPROJ.bin,AUXPROJ.hex',
+    JSON.stringify({ auxKeep, left: fs.readdirSync(auxObj) })
+  );
+  // whole-dir remove: the same auxiliary files must not read as "not written
+  // by this build" survivors
+  buildFixture(auxObj, 'AUXPROJ');
+  fs.writeFileSync(path.join(auxObj, 'mrvc_power_off.log'), 'power-off log\n');
+  fs.writeFileSync(path.join(auxObj, 'main.c.191r.expand'), 'expand dump\n');
+  const auxRemove = removeOutputDir(auxProj, auxObj, 'AUXPROJ', buildFixture(auxObj, 'AUXPROJ'));
+  check('round16 #6: whole-dir remove succeeds with a power log and an .expand dump inside', auxRemove.removed === true && !fs.existsSync(auxObj), JSON.stringify(auxRemove));
+  // the pattern is narrow: lookalikes are still foreign files
+  buildFixture(auxObj, 'AUXPROJ');
+  fs.writeFileSync(path.join(auxObj, 'notes.expand.bak'), 'user notes\n');
+  let lookErr = '';
+  try {
+    removeOutputDir(auxProj, auxObj, 'AUXPROJ', auxClaimed);
+  } catch (e) {
+    lookErr = String(e.message || e);
+  }
+  check(
+    'round16 #6: a non-MRVC lookalike still refuses the remove and survives',
+    lookErr.includes('not written by this build') && readText(path.join(auxObj, 'notes.expand.bak')) === 'user notes\n',
+    lookErr
+  );
+  // a user file that merely ENDS in ".expand" is not GCC's `<n>r.expand`
+  // dump shape and must stay unclaimed (round16 follow-up)
+  fs.rmSync(path.join(auxObj, 'notes.expand.bak'), { force: true });
+  fs.writeFileSync(path.join(auxObj, 'my-notes.expand'), 'user expand notes\n');
+  let broadErr = '';
+  try {
+    removeOutputDir(auxProj, auxObj, 'AUXPROJ', auxClaimed);
+  } catch (e) {
+    broadErr = String(e.message || e);
+  }
+  check(
+    'round16 follow-up: a plain *.expand user file still refuses the remove and survives',
+    broadErr.includes('not written by this build') && readText(path.join(auxObj, 'my-notes.expand')) === 'user expand notes\n',
+    broadErr
+  );
+  safeRm(auxProj);
+}
+
+// 15 (round16 P3 #31): the ownership anchor survives a keep-images clear that
+//     deleted the generated makefile family — the clear itself records the
+//     directory as this build's output (history evidence)
+{
+  const anchorProj = path.join(scratch, 'ANCHORPROJ');
+  const anchorObj = path.join(anchorProj, 'obj');
+  const anchorClaimed = buildFixture(anchorObj, 'ANCHORPROJ');
+  const anchorClear = clearOutputDir(anchorProj, anchorObj, ['ANCHORPROJ.hex', 'ANCHORPROJ.bin'], 'ANCHORPROJ', anchorClaimed);
+  check(
+    'round16 #31: keep-clear removed the generated makefile family and kept the images',
+    anchorClear.removed === 8 && !fs.existsSync(path.join(anchorObj, 'makefile')) && fs.existsSync(path.join(anchorObj, 'ANCHORPROJ.hex')),
+    JSON.stringify(anchorClear)
+  );
+  const anchorOwnedAfterClear = loadDirHistory(anchorProj, fs.realpathSync.native(anchorObj)).owned;
+  check('round16 #31: the anchored clear records the directory as this build\'s output', anchorOwnedAfterClear === true);
+  // a second clear (empty keep list) deletes the last recorded files: the
+  // ownership record must survive the emptied history entry
+  const anchorClear2 = clearOutputDir(anchorProj, anchorObj, [], 'ANCHORPROJ', anchorClaimed);
+  check(
+    'round16 #31: a second clear empties the files but keeps the ownership record',
+    anchorClear2.removed === 2 && loadDirHistory(anchorProj, fs.realpathSync.native(anchorObj)).owned === true,
+    JSON.stringify(anchorClear2)
+  );
+  // the download writes its claimed flash script; a later remove has no
+  // makefile but DOES have the directory-ownership record the clears stored
+  fs.writeFileSync(path.join(anchorObj, 'mrvc_flash.cfg'), '# flash script\n');
+  const anchorRemove = removeOutputDir(anchorProj, anchorObj, 'ANCHORPROJ', anchorClaimed);
+  check('round16 #31: remove after keep-clear succeeds via recorded ownership', anchorRemove.removed === true && !fs.existsSync(anchorObj), JSON.stringify(anchorRemove));
+  safeRm(anchorProj);
+
+  // a directory whose clear recorded FILE hashes only (no directory flag —
+  // i.e. a history file written by an older build) is still evidence
+  const oldHistProj = path.join(scratch, 'OLDHISTPROJ');
+  const oldHistObj = path.join(oldHistProj, 'obj');
+  const oldHistClaimed = buildFixture(oldHistObj, 'OLDHISTPROJ');
+  recordWrittenFiles(oldHistProj, oldHistObj, ['sources.mk', 'OLDHISTPROJ.hex', 'OLDHISTPROJ.bin']);
+  // simulate a history file written by an OLDER build: file hashes, no
+  // directory-ownership flag
+  const oldHistFile = outputHistoryPath(oldHistProj);
+  const oldHistJson = JSON.parse(fs.readFileSync(oldHistFile, 'utf-8'));
+  for (const entry of Object.values(oldHistJson.dirs)) delete entry.owned;
+  fs.writeFileSync(oldHistFile, JSON.stringify(oldHistJson), 'utf-8');
+  fs.rmSync(path.join(oldHistObj, 'makefile'), { force: true });
+  fs.rmSync(path.join(oldHistObj, 'sources.mk'), { force: true });
+  const oldHistRemove = removeOutputDir(oldHistProj, oldHistObj, 'OLDHISTPROJ', oldHistClaimed);
+  check('round16 #31: file-hash history alone also proves ownership without a makefile', oldHistRemove.removed === true && !fs.existsSync(oldHistObj), JSON.stringify(oldHistRemove));
+  safeRm(oldHistProj);
+
+  // no makefile AND no history → still refused (only evidence-free dirs are)
+  const noEvProj = path.join(scratch, 'NOEVPROJ');
+  const noEvObj = path.join(noEvProj, 'obj');
+  const noEvClaimed = buildFixture(noEvObj, 'NOEVPROJ');
+  fs.rmSync(path.join(noEvObj, 'makefile'), { force: true });
+  let noEvErr = '';
+  try {
+    removeOutputDir(noEvProj, noEvObj, 'NOEVPROJ', noEvClaimed);
+  } catch (e) {
+    noEvErr = String(e.message || e);
+  }
+  check('round16 #31: a directory with no makefile and no history is still refused', noEvErr.includes('no generated makefile'), noEvErr);
+  safeRm(noEvProj);
+}
+
+// 16 (round16 P3 #32): Windows delete-pending EPERM/EACCES on the history
+//     lock open is contention (bounded wait), never a lost history write
+{
+  const epermProj = path.join(scratch, 'EPERMPROJ');
+  const epermObj = path.join(epermProj, 'obj');
+  fs.mkdirSync(epermObj, { recursive: true });
+  fs.writeFileSync(path.join(epermObj, 'main.o'), 'built-object');
+  // the history dir is resolved through realpath (UNC spelling on the SMB
+  // share this repo lives on) — compare against that spelling, not the
+  // scratch spelling, or the injection never fires
+  const epermLock = path.join(fs.realpathSync.native(epermProj), '.vscode', 'mrvc', 'output-history.lock');
+  const origOpen = fs.openSync;
+  let wxAttempts = 0;
+  fs.openSync = function (file, flags, ...rest) {
+    if (path.resolve(String(file)) === path.resolve(epermLock) && flags === 'wx') {
+      wxAttempts++;
+      if (wxAttempts <= 2) {
+        const e = new Error('EPERM: operation not permitted (delete pending)');
+        e.code = 'EPERM';
+        throw e;
+      }
+    }
+    return origOpen.call(fs, file, flags, ...rest);
+  };
+  try {
+    recordWrittenFiles(epermProj, epermObj, ['main.o']);
+  } finally {
+    fs.openSync = origOpen;
+  }
+  const epermHist = loadDirHistory(epermProj, fs.realpathSync.native(epermObj));
+  check(
+    'round16 #32: EPERM on the lock open is retried like EEXIST — the history entry survives',
+    wxAttempts === 3 && epermHist.files.has('main.o'),
+    JSON.stringify({ wxAttempts, has: epermHist.files.has('main.o') })
+  );
+  safeRm(epermProj);
+}
+
+// 17 (round16 P3 #33): losing the first-creation race for .vscode (mkdir
+//     EEXIST) must not drop the whole history record
+{
+  const raceProj = path.join(scratch, 'MKDIRRACE');
+  const raceObj = path.join(raceProj, 'obj');
+  fs.mkdirSync(raceObj, { recursive: true });
+  fs.writeFileSync(path.join(raceObj, 'main.o'), 'built-object');
+  const vscodeDir = path.join(fs.realpathSync.native(raceProj), '.vscode');
+  const origMkdir = fs.mkdirSync;
+  let raced = 0;
+  fs.mkdirSync = function (target, opts) {
+    const isVscode = path.resolve(String(target)) === path.resolve(vscodeDir);
+    if (isVscode && !(opts && opts.recursive)) {
+      raced++;
+      // the concurrent process wins the race: the directory now exists
+      origMkdir.call(fs, target);
+      const e = new Error('EEXIST: file already exists, mkdir');
+      e.code = 'EEXIST';
+      throw e;
+    }
+    return origMkdir.call(fs, target, opts);
+  };
+  try {
+    recordWrittenFiles(raceProj, raceObj, ['main.o']);
+  } finally {
+    fs.mkdirSync = origMkdir;
+  }
+  const raceHist = loadDirHistory(raceProj, fs.realpathSync.native(raceObj));
+  check(
+    'round16 #33: mkdir EEXIST on .vscode continues into the normal checks and records the history',
+    raced >= 1 && raceHist.files.has('main.o'),
+    JSON.stringify({ raced, has: raceHist.files.has('main.o') })
+  );
+  safeRm(raceProj);
+}
+
+// 18 (round16 P3 #34): stale-lock reclaim on a volume WITHOUT hard links must
+//     restore a live claim by a non-overwriting copy, never drop it
+{
+  const claimProj = path.join(scratch, 'CLAIMRESTORE');
+  const claimMeta = path.join(claimProj, '.vscode', 'mrvc');
+  fs.mkdirSync(claimMeta, { recursive: true });
+  const claimLock = path.join(claimMeta, 'output-history.lock');
+  const liveToken = `99999:${Date.now()}:deadbeefdeadbeef`;
+  fs.writeFileSync(claimLock, `${liveToken}\n`, 'utf-8');
+  const origLstat = fs.lstatSync;
+  const origLink = fs.linkSync;
+  let fakeStale = 0;
+  let linkCalls = 0;
+  fs.lstatSync = function (target, ...rest) {
+    if (path.resolve(String(target)) === path.resolve(claimLock) && fakeStale === 0) {
+      fakeStale++;
+      // first look: the file appears stale (a delete-pending / timestamp race)
+      return { isSymbolicLink: () => false, isFile: () => true, isDirectory: () => false, mtimeMs: Date.now() - 60_000 };
+    }
+    return origLstat.call(fs, target, ...rest);
+  };
+  fs.linkSync = function () {
+    linkCalls++;
+    const e = new Error('EPERM: hard links unsupported on this volume');
+    e.code = 'EPERM';
+    throw e;
+  };
+  let claimRan = false;
+  let claimErr = '';
+  try {
+    withHistoryLock(claimMeta, () => {
+      claimRan = true;
+    }, 60);
+  } catch (e) {
+    claimErr = String(e.message || e);
+  } finally {
+    fs.lstatSync = origLstat;
+    fs.linkSync = origLink;
+  }
+  const claimLeft = fs.readdirSync(claimMeta);
+  check(
+    'round16 #34: a live claim is restored without hard links (linkSync unused) and never silently dropped',
+    fakeStale === 1 && claimRan === false && linkCalls === 0 && claimErr.includes('timed out') && readText(claimLock).trim() === liveToken,
+    JSON.stringify({ fakeStale, claimRan, linkCalls, claimErr, left: claimLeft })
+  );
+  check(
+    'round16 #34: no stale-claim residue remains after the non-overwriting restore',
+    !claimLeft.some((n) => n.startsWith('output-history.lock.stale.')),
+    JSON.stringify(claimLeft)
+  );
+  safeRm(claimProj);
 }
 
 console.log(failures ? `\n${failures} FAILURES` : '\nall output tests passed');

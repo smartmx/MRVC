@@ -9,6 +9,7 @@ import os from 'os';
 import { fileURLToPath } from 'url';
 
 const require = createRequire(import.meta.url);
+const testEnv = require('./test-env.js');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DEVELOP_DIR = path.dirname(here);
 const outCore = path.join(DEVELOP_DIR, 'out', 'core');
@@ -112,14 +113,10 @@ const ARGS = { chipId: 6, clkSpeed: 1, dbgMode: 0 };
 
 // 2. load.wcfg parsing against the real MRS2 installation (present-only)
 {
-  const MRS2_ROOT =
-    process.env.MRS2_HOME ||
-    ['C:/MounRiver/MounRiver_Studio2', 'D:/MounRiver/MounRiver_Studio2'].find((r) =>
-      fs.existsSync(path.join(r, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'manifest.json'))
-    );
+  const MRS2_ROOT = testEnv.mrs('mrs2');
   const WCH = MRS2_ROOT
     ? `${MRS2_ROOT}/resources/app/resources/win32/components/WCH`
-    : 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/components/WCH';
+    : 'Z:/no-such-mrs2/resources/app/resources/win32/components/WCH';
   if (fs.existsSync(path.join(WCH, 'Others', 'CommunicationLib'))) {
     const win32 = `${MRS2_ROOT}/resources/app/resources/win32`;
     const lib = resolveCommLib({ resourcesDir: win32, kind: 'ide', root: '', components: '', makeBin: '', openocdExe: '', openocdCfg: '', linkUtilityExe: '', toolchains: [] });
@@ -172,15 +169,17 @@ const ARGS = { chipId: 6, clkSpeed: 1, dbgMode: 0 };
   check('bridge: 64-bit DLL picks System32 PowerShell', bridgePowerShell(pe64) === POWERSHELL_X64);
   check('bridge: both PowerShells exist on this machine', fs.existsSync(POWERSHELL_X86) && fs.existsSync(POWERSHELL_X64));
 
-  // real installations, when present: MRS2 = 32-bit, the MRS3 beta = 64-bit
-  const mrs2Dll = 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/components/WCH/Others/CommunicationLib/default/McuCompilerDll.dll';
-  if (fs.existsSync(mrs2Dll)) {
+  // real installations, when present: MRS2 = 32-bit, MRS3 = 64-bit
+  const mrs2 = testEnv.mrs('mrs2');
+  const mrs2Dll = mrs2 && path.join(testEnv.resourcesDir(mrs2), 'components', 'WCH', 'Others', 'CommunicationLib', 'default', 'McuCompilerDll.dll');
+  if (mrs2Dll && fs.existsSync(mrs2Dll)) {
     check('bridge: real MRS2 McuCompilerDll is 32-bit -> SysWOW64', bridgePowerShell(mrs2Dll) === POWERSHELL_X86);
   } else {
     console.log('SKIP  real MRS2 McuCompilerDll (not present)');
   }
-  const mrs3Dll = 'F:/MyProjects/MRS2_VSCODE/MRS3/MounRiver_Studio3/resources/app/resources/win32/components/WCH/Others/CommunicationLib/default/McuCompilerDll.dll';
-  if (fs.existsSync(mrs3Dll)) {
+  const mrs3 = testEnv.mrs('mrs3');
+  const mrs3Dll = mrs3 && path.join(testEnv.resourcesDir(mrs3), 'components', 'WCH', 'Others', 'CommunicationLib', 'default', 'McuCompilerDll.dll');
+  if (mrs3Dll && fs.existsSync(mrs3Dll)) {
     check('bridge: real MRS3 beta McuCompilerDll is 64-bit -> System32', bridgePowerShell(mrs3Dll) === POWERSHELL_X64);
   } else {
     console.log('SKIP  MRS3 beta install (not present)');

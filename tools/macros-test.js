@@ -14,7 +14,7 @@
  */
 const path = require('path');
 const fs = require('fs');
-const { convertLogicToFullPath } = require('../out/core/macros.js');
+const { convertLogicToFullPath, resolveLocationUri, makeLocationUri, toPosix } = require('../out/core/macros.js');
 const { Cproject } = require('../out/core/cproject.js');
 const { cCompilerOptions, cppCompilerOptions, assemblerOptions } = require('../out/core/flags.js');
 
@@ -47,6 +47,22 @@ for (const v of [
 check(
   'subpath form -> <root>/Core',
   convertLogicToFullPath(proj, 'NFC_LIB', '${workspace_loc:/${ProjName}/Core}', new Map()) === path.join(proj, 'Core')
+);
+// round14 #10: ${project} root and backslash forms
+check(
+  'round14 #10: ${project} bare, slash, and backslash forms resolve cleanly',
+  convertLogicToFullPath(proj, 'NFC_LIB', '${project}', new Map()) === path.normalize(proj) &&
+    convertLogicToFullPath(proj, 'NFC_LIB', '${project}\\', new Map()) === path.normalize(proj) &&
+    convertLogicToFullPath(proj, 'NFC_LIB', '${project}\\Core', new Map()) === path.join(proj, 'Core')
+);
+// round15 #17: ${workspace_loc:/${ProjName}\...} backslash forms resolve cleanly
+fs.mkdirSync(path.join(proj, 'Core', 'Sub'), { recursive: true });
+check(
+  'round15 #17: ${workspace_loc:/${ProjName}\\...} backslash forms resolve cleanly',
+  convertLogicToFullPath(proj, 'NFC_LIB', '${workspace_loc:/${ProjName}\\}', new Map()) === path.normalize(proj) &&
+    convertLogicToFullPath(proj, 'NFC_LIB', '${workspace_loc:/${ProjName}\\Core}', new Map()) === path.join(proj, 'Core') &&
+    convertLogicToFullPath(proj, 'NFC_LIB', '${workspace_loc:/${ProjName}\\Core\\Sub}', new Map()) === path.join(proj, 'Core', 'Sub') &&
+    convertLogicToFullPath(proj, 'NFC_LIB', '${workspace_loc:\\}', new Map()) === path.normalize(proj)
 );
 
 // --- 2. compiler flags: root -I present, missing dir dropped, relative kept
@@ -120,6 +136,117 @@ const sysCp = Cproject.load(sysDir);
 
 const sysFlags = cCompilerOptions(sysCp, false, '2x');
 check('C -isystem carries the project root', sysFlags.includes(`-isystem"${posixLowerDrive(sysDir)}"`), sysFlags);
+
+// --- round16 #50: file: URI semantics (UNC authority + POSIX absolute)
+{
+  const w = path.win32;
+  const unc = w.normalize('\\\\server\\share\\x');
+  if (process.platform === 'win32') {
+    const uri = makeLocationUri(proj, unc);
+    check('round16 #50: UNC target is written with a proper file:// authority', uri === 'file://server/share/x', uri);
+    check('round16 #50: makeLocationUri/resolveLocationUri round-trips UNC', resolveLocationUri(proj, uri) === unc, resolveLocationUri(proj, uri));
+    check('round16 #50: file://server/share/x parses back to a UNC path', resolveLocationUri(proj, 'file://server/share/x') === unc, resolveLocationUri(proj, 'file://server/share/x'));
+    check(
+      'round16 #50: file:/server/share/x (legacy UNC spelling) parses back to a UNC path',
+      resolveLocationUri(proj, 'file:/server/share/x') === unc,
+      resolveLocationUri(proj, 'file:/server/share/x')
+    );
+    check('round16 #50: file:/C:/work/inc is a drive path', resolveLocationUri(proj, 'file:/C:/work/inc') === w.normalize('C:\\work\\inc'));
+    check('round16 #50: file:///C:/work/inc (empty authority) is a drive path', resolveLocationUri(proj, 'file:///C:/work/inc') === w.normalize('C:\\work\\inc'));
+    // a POSIX absolute URI is not a Windows path; it must at least stay
+    // ROOTED and never be joined to the project root (the old code returned
+    // `home\u\lib`, a project-relative path)
+    const posixAbs = resolveLocationUri(proj, 'file:/home/u/lib');
+    check('round16 #50: POSIX absolute URI keeps a root (never project-relative)', w.isAbsolute(posixAbs) && w.basename(posixAbs) === 'lib', posixAbs);
+  } else {
+    check('round16 #50: POSIX absolute URI keeps its leading slash', resolveLocationUri(proj, 'file:/home/u/lib') === '/home/u/lib', resolveLocationUri(proj, 'file:/home/u/lib'));
+    const target = path.join(path.dirname(proj), 'Shared');
+    const back = resolveLocationUri(proj, makeLocationUri(proj, target));
+    check('round16 #50: PARENT-N POSIX round trip', back === path.normalize(target), back);
+  }
+}
+
+// --- round16 #51: PARENT-N expansion is capped and stops at the root
+{
+  const t0 = Date.now();
+  const deep = resolveLocationUri(proj, 'PARENT-1000000000000000-PROJECT_LOC/x');
+  const ms = Date.now() - t0;
+  check('round16 #51: a quadrillion-level PARENT-N returns promptly', ms < 1000 && path.basename(deep) === 'x', `${deep} in ${ms} ms`);
+  const huge = resolveLocationUri(proj, `PARENT-${'9'.repeat(400)}-PROJECT_LOC/x`);
+  check('round16 #51: an overlong digit string cannot hang', path.basename(huge) === 'x', huge);
+  check(
+    'round16 #51: normal PARENT-1 expansion still works',
+    resolveLocationUri(proj, 'PARENT-1-PROJECT_LOC/x') === path.normalize(path.join(path.dirname(proj), 'x'))
+  );
+}
+
+// --- round16 #73: backslash normalization stays platform-gated
+{
+  check(
+    'round16 #73: toPosix converts backslashes only on win32',
+    process.platform === 'win32' ? toPosix('a\\b') === 'a/b' : toPosix('a\\b') === 'a\\b'
+  );
+  if (process.platform === 'win32') {
+    check(
+      'round16 #73: Windows macro backslash subpaths still resolve',
+      convertLogicToFullPath(proj, 'NFC_LIB', '${workspace_loc:/${ProjName}\\Core}', new Map()) === path.join(proj, 'Core') &&
+        convertLogicToFullPath(proj, 'NFC_LIB', '${project}\\Core', new Map()) === path.join(proj, 'Core')
+    );
+  } else {
+    // discriminating case for the GATING itself: the pre-fix code split on
+    // backslashes on EVERY platform, so on POSIX this token must stay ONE
+    // path segment (round16 follow-up — the win32-only asserts above pass
+    // against both implementations)
+    const posix = convertLogicToFullPath(proj, 'NFC_LIB', '${workspace_loc:/${ProjName}/a\\b}', new Map());
+    check('round16 #73: POSIX keeps a backslash inside the file name', posix === path.join(proj, 'a\\b'), String(posix));
+  }
+}
+
+// --- round16 #82: root spellings with no path segments resolve to the root
+{
+  const links = new Map([['LIB', path.join(scratch, 'lib')]]);
+  for (const v of [
+    '${workspace_loc:/${ProjName}/.}',
+    '${workspace_loc:/${ProjName}//}',
+    '${workspace_loc:/${ProjName}/./}',
+    '${workspace_loc:/${ProjName}\\.}',
+    '${project}/.',
+    '${project}//',
+  ]) {
+    const r = convertLogicToFullPath(proj, 'NFC_LIB', v, links);
+    check(`round16 #82: root spelling ${v} resolves to the project root`, r === path.normalize(proj), `got ${r}`);
+  }
+  if (process.platform === 'win32') {
+    // `\` is a Windows separator; on POSIX it is a legal filename character
+    const r = convertLogicToFullPath(proj, 'NFC_LIB', '${project}\\.', links);
+    check('round16 #82: Windows ${project}\\. root spelling resolves to the project root', r === path.normalize(proj), `got ${r}`);
+  }
+}
+
+// --- round16 #72: a corrupt flag store is never silently replaced
+// (colorMarks has no test file of its own in this cluster; keep the
+// regression next to the other pure-core checks so it runs with this suite)
+{
+  const { setMark, listMarks } = require('../out/core/colorMarks.js');
+  const root = path.join(scratch, 'flags');
+  fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(root, '.mrs'), { recursive: true });
+  const store = path.join(root, '.mrs', 'preferredColor.json');
+  const links = new Map();
+  fs.writeFileSync(store, JSON.stringify({ details: [{ logic_file: 'src/a.c', color: 'Green' }] }), 'utf-8');
+  setMark(root, links, 'src/b.c', 'Red');
+  check('round16 #72: a valid store keeps existing marks on setMark', listMarks(root, links).length === 2);
+  const corrupt = '{"details": [';
+  fs.writeFileSync(store, corrupt, 'utf-8');
+  let error = '';
+  try {
+    setMark(root, links, 'src/c.c', 'Blue');
+  } catch (e) {
+    error = String(e && e.message);
+  }
+  check('round16 #72: corrupt store refuses the write with a readable error', /not valid preferredColor JSON/.test(error), error);
+  check('round16 #72: corrupt store is left byte-identical', fs.readFileSync(store, 'utf-8') === corrupt);
+}
 
 if (failures > 0) {
   console.log(`\n${failures} FAILED`);

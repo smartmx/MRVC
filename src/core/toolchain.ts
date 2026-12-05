@@ -895,15 +895,26 @@ export function selectInstall(
     install = v3 ?? v2 ?? vt; // auto prefers MRS3, then MRS2, then standalone
   }
   // only when no field is valid: look at the conventional locations, merely to
-  // OFFER them (the caller asks the user before adopting)
+  // OFFER them (the caller asks the user before adopting). A candidate is
+  // offered only when it passes the same startup criterion (round16 P3 #29):
+  // a tree locateLayout recognizes but checkInstallPath rejects (no launcher)
+  // must not become a "Use detected" button whose path the next validation
+  // refuses again.
   const detected = install
     ? null
-    : locateInstall(undefined, {
-        defaults: [
-          ...(defaults.mrs2 ?? conventionalInstalls().mrs2),
-          ...(defaults.mrs3 ?? conventionalInstalls().mrs3),
-        ],
-      });
+    : ((): MrsInstall | null => {
+        const lists: Array<['mrs2' | 'mrs3', string[]]> = [
+          ['mrs2', defaults.mrs2 ?? conventionalInstalls().mrs2],
+          ['mrs3', defaults.mrs3 ?? conventionalInstalls().mrs3],
+        ];
+        for (const [gen, list] of lists) {
+          for (const p of list) {
+            const c = checkInstallPath(p, gen);
+            if (c.ok) return c.install!;
+          }
+        }
+        return null;
+      })();
   return {
     install,
     requested,
@@ -942,9 +953,18 @@ export interface CustomToolchain {
 export function resolveCustomToolchain(entry: CustomToolchain): ToolchainInfo | null {
   const binDir = path.join(entry.path, 'bin');
   if (!fs.existsSync(binDir)) return null;
+  /** a bin/ that cannot be listed (a plain file, no permission) makes this
+   *  one custom entry invalid (round16 P3 #30) — it must never escape as an
+   *  exception that breaks every getInstall() caller. */
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(binDir);
+  } catch {
+    return null;
+  }
   let prefix = entry.prefix;
   if (!prefix) {
-    const gcc = fs.readdirSync(binDir).find((f) => /^.*gcc\.exe$/i.test(f) || /^.*gcc$/i.test(f));
+    const gcc = entries.find((f) => /^.*gcc\.exe$/i.test(f) || /^.*gcc$/i.test(f));
     if (!gcc) return null;
     prefix = gcc.slice(0, gcc.toLowerCase().lastIndexOf('gcc'));
   }
@@ -978,10 +998,18 @@ export function mergeCustomToolchains(install: MrsInstall, custom: CustomToolcha
   const resolved: ToolchainInfo[] = [];
   const customNames = new Set<string>();
   for (const entry of custom) {
-    const tc = resolveCustomToolchain(entry);
-    if (tc) {
-      resolved.push(tc);
-      customNames.add(tc.name.toLowerCase());
+    // a malformed entry (no path, non-string fields) is skipped like a
+    // missing bin/: one bad settings row must not break every getInstall()
+    // caller (round16 P3 #30 follow-up)
+    if (!entry || typeof entry.path !== 'string' || !entry.path.trim()) continue;
+    try {
+      const tc = resolveCustomToolchain(entry);
+      if (tc) {
+        resolved.push(tc);
+        customNames.add(tc.name.toLowerCase());
+      }
+    } catch {
+      /* unreadable bin/ or odd fields — treat the entry as invalid */
     }
   }
   const installed = install.toolchains.filter((t) => !customNames.has(t.name.toLowerCase()));

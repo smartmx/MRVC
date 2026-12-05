@@ -12,11 +12,14 @@ import { scanSources } from '../core/scan';
 import { checkWCHLinkFirmware, formatLinkVersion, runWlinkOp, wchlinkFirmwareCfgPath, WlinkFirmwareCheck } from '../core/wlink';
 import { MrsInstall } from '../core/toolchain';
 import { chipDbRoot, scanChipDb, chipForTemplate, guardLinkedChip } from '../core/chipdb';
-import { executeFlashTask, powerLinkUnsupportedNotice, powerOffBeforeDownload, runLinkOperation, selectBoardCfg } from './powerCycle';
+import { describeLinkLockFailure, executeFlashTask, linkOpActive, powerLinkUnsupportedNotice, powerOffBeforeDownload, restorePowerAfterCancel, runLinkOperation, selectBoardCfg } from './powerCycle';
+import { waitTaskProcess } from './taskRunner';
 import { writeFlashAck, fingerprintFlashPlan } from '../core/flashAck';
 import { noteSdiPrintfEnabled, noteSdiPrintfFailed, noteSdiPrintfNotRequested } from '../core/sdiState';
 import { powerOutputRail } from '../core/powerState';
 import { t } from '../core/i18n';
+import { tryAcquireLinkLock, LINK_UTILITY_OWNER } from '../core/linkLock';
+import { anyBuildActive, beginExternalBuild } from './tasks';
 
 /**
  * What a download will actually flash for this project — the .template
@@ -108,6 +111,28 @@ export async function flashProject(store: ProjectStore, proj?: MrsProject): Prom
 }
 
 /**
+ * State a Build And Download run pins BEFORE the build starts. An external
+ * configuration switch during the make reloads `project` in place; without
+ * this snapshot the post-build download would resolve `project.hexPath`,
+ * `.template` values and `buildDir` against the NEW configuration and could
+ * flash a stale artifact from another output directory (round16 perf P1
+ * review P3-1 follow-up).
+ */
+export interface DownloadPin {
+  cproject: MrsProject['cproject'];
+  template: MrsProject['template'];
+}
+
+/** A read-only view of `project` whose configuration/template come from the
+ *  pre-build snapshot. Prototype inheritance keeps every method working. */
+function pinnedProjectView(project: MrsProject, pin: DownloadPin): MrsProject {
+  const view = Object.create(project) as MrsProject;
+  view.cproject = pin.cproject;
+  view.template = pin.template;
+  return view;
+}
+
+/**
  * The download pipeline shared by the Download command and Build and
  * Download (the latter calls it only after a successful build). Resolves
  * false when the download failed; a cancelled stale-target fix or "compile
@@ -116,20 +141,63 @@ export async function flashProject(store: ProjectStore, proj?: MrsProject): Prom
 export async function downloadProject(
   store: ProjectStore,
   project: MrsProject,
-  token?: vscode.CancellationToken
+  token?: vscode.CancellationToken,
+  pin?: DownloadPin
 ): Promise<boolean> {
+  if (linkOpActive()) {
+    vscode.window.showWarningMessage(t('linkOpBusy'));
+    return false;
+  }
+  // a make run rewriting the same output tree under the download's feet
+  // (round16 P3 #17): the BuildManager mirrors its guards into the
+  // module-level registry, and the MRS IDE silent builds register there too.
+  if (anyBuildActive(project.root)) {
+    vscode.window.showWarningMessage(t('buildAlreadyRunning', project.projectName));
+    return false;
+  }
+  const lock = tryAcquireLinkLock({ owner: 'vscode:download' });
+  if (!lock.acquired) {
+    const info = describeLinkLockFailure(lock);
+    if (info.isBusy) vscode.window.showWarningMessage(info.message);
+    else vscode.window.showErrorMessage(info.message);
+    return false;
+  }
+  // builds started from ANY path must refuse while this download reads the
+  // output tree: register the project for the whole operation (the lock
+  // alone already refuses other PROCESSES; this covers this process's paths
+  // that do not check the lock)
+  const endDownload = beginExternalBuild(project.root);
+  let launchUtility = false;
   // ONE link operation across the WHOLE lifecycle — the pre-download checks
   // and modals, the OFF pass, the powerOffDelayMs sleep, the download task
   // and the SDI step. Between those stages the task-level latch drops to
   // zero, so the rail switch QuickPick must (and does) refuse on the
   // operation-level latch (round51 P3).
-  return runLinkOperation(() => downloadProjectInner(store, project, token));
+  try {
+    return await runLinkOperation(() =>
+      downloadProjectInner(
+        store,
+        project,
+        token,
+        () => {
+          launchUtility = true;
+        },
+        pin
+      )
+    );
+  } finally {
+    endDownload();
+    lock.handle.release();
+    if (launchUtility) openLinkUtility();
+  }
 }
 
 async function downloadProjectInner(
   store: ProjectStore,
   project: MrsProject,
-  token?: vscode.CancellationToken
+  token?: vscode.CancellationToken,
+  onRequestUtility?: () => void,
+  pin?: DownloadPin
 ): Promise<boolean> {
   const cancelled = (): false => {
     vscode.window.showInformationMessage(t('downloadCancelled', project.projectName));
@@ -142,15 +210,24 @@ async function downloadProjectInner(
     vscode.window.showErrorMessage(t('installNotFound'));
     return false;
   }
-
-  // Stale .template Target Path (EVT trees record another project's
-  // artifact, e.g. CH394Q__MACRAW -> obj\CH394Q__TCP_SERVER.hex, absent on
-  // this machine): the download falls back to the project's own artifact,
-  // but .template still records a file that does not exist. Ask FIRST — the
-  // recorded value is the user's to change. On confirm the key is rewritten
-  // and the user is told to download again; on decline the value stays and
-  // the download proceeds with the fallback resolution as before.
-  const stale = staleTargetPath(project.root, project.hexPath);
+  // use the PRE-BUILD configuration/template for every artifact/template
+  // lookup below; reloadProjectQuiet always replaces these objects, and an
+  // external configuration switch may have changed their values while make
+  // was running (P3-1 follow-up)
+  const view = pin ? pinnedProjectView(project, pin) : project;
+  // the stale-target prompt reads .template from DISK. Run it only when the
+  // built configuration and the template's Target Path did not change since
+  // the pin; after an external switch the on-disk file describes another
+  // configuration, and healing it with the pinned artifact would corrupt
+  // that configuration's value.
+  const configChanged = Boolean(
+    pin &&
+      (pin.cproject.configName !== project.cproject.configName ||
+        pin.cproject.targetName !== project.cproject.targetName ||
+        pin.cproject.outputPrefix !== project.cproject.outputPrefix)
+  );
+  const templateChanged = configChanged || Boolean(pin && pin.template.values['Target Path'] !== project.template.values['Target Path']);
+  const stale = templateChanged ? undefined : staleTargetPath(project.root, view.hexPath);
   if (stale) {
     const fix = t('templateTargetFix');
     const pick = await vscode.window.showWarningMessage(
@@ -160,7 +237,7 @@ async function downloadProjectInner(
       t('templateTargetKeep')
     );
     if (pick === fix) {
-      healTargetPath(project.root, project.hexPath);
+      healTargetPath(project.root, view.hexPath);
       project.reload();
       // modal, not a toast: the confirmation must be seen — a plain
       // notification right after the dialog can be missed or suppressed by
@@ -174,20 +251,20 @@ async function downloadProjectInner(
   // Nothing to flash: neither the recorded target nor the project's own
   // artifact exists (project never built). Point the user at the compile
   // step — the .template Target Path is the MRS-side way to aim elsewhere.
-  const hex = resolveDownloadTarget(project);
+  const hex = resolveDownloadTarget(view);
   if (!hex || !fs.existsSync(hex)) {
     // modal like the stale-target prompt — the "build first" guidance must
     // not be missable as a fading toast. NOT a failure: the pipeline stopped
     // on a user-actionable prerequisite without attempting a download, so it
     // resolves true (the same contract as the cancelled stale-target fix).
-    await vscode.window.showWarningMessage(t('projectNotBuilt', project.hexPath), { modal: true });
+    await vscode.window.showWarningMessage(t('projectNotBuilt', view.hexPath), { modal: true });
     return true;
   }
   if (isCancelled()) return cancelled();
 
   const cfg = vscode.workspace.getConfiguration('mrvc');
   const openocd = cfg.get<string>('openocd.path') || install.openocdExe;
-  const boardCfg = selectBoardCfg(project, cfg);
+  const boardCfg = selectBoardCfg(view, cfg);
   // power-off-reset download: de-energise before the session, the script
   // brings the rail back up (prepareFlash powerOn as its FIRST step) — the
   // rail is the session state (3.3 V until manually switched; core/powerState).
@@ -211,7 +288,7 @@ async function downloadProjectInner(
   // properties Chip page) → chip-family inference from source-file prefixes
   // (EVT trees ship without .template) → CH58x-style default
   const address =
-    cfg.get<string>('flash.address') || project.template.values['Address'] || inferFlashAddressFromSources(project) || '0x00000000';
+    cfg.get<string>('flash.address') || view.template.values['Address'] || inferFlashAddressFromSources(view) || '0x00000000';
   // prepareFlash rejects a malformed address (an unset setting key, a .template
   // Address someone typed by hand). It must surface as an error message here:
   // callers like "Build And Download" await this after a successful build,
@@ -222,11 +299,11 @@ async function downloadProjectInner(
   // after a successful download) describes exactly the plan that ran
   const verify = cfg.get<boolean>('flash.verify', true);
   const reset = cfg.get<boolean>('flash.reset', true);
-  const eraseAll = String(project.template.values['Erase All'] ?? '').trim().toLowerCase() === 'true';
-  const banks = project.kernel ? 2 : 1;
+  const eraseAll = String(view.template.values['Erase All'] ?? '').trim().toLowerCase() === 'true';
+  const banks = view.kernel ? 2 : 1;
   try {
     plan = prepareFlash({
-      buildDir: project.buildDir,
+      buildDir: view.buildDir,
       address,
       verify,
       reset,
@@ -248,7 +325,7 @@ async function downloadProjectInner(
   // Only an explicit "download anyway" gets past the dialog — Esc/closing it
   // cancels, and a cancelled download is reported as not completed (same as
   // declining the firmware-upgrade prompt below).
-  const mismatch = await chipFamilyMismatch(install, project);
+  const mismatch = await chipFamilyMismatch(install, view);
   if (isCancelled()) return cancelled();
   if (mismatch) {
     const proceed = t('chipMismatchContinue');
@@ -288,7 +365,7 @@ async function downloadProjectInner(
       if (pick === continueBtn) {
         // fall through to the download
       } else {
-        if (pick === openUtil) openLinkUtility();
+        if (pick === openUtil) onRequestUtility?.();
         return false;
       }
     }
@@ -304,18 +381,18 @@ async function downloadProjectInner(
   // forwarder in one DLL session — verified on a CH394Q EVT: the boot banner
   // appears on the WCH-Link CDC port. The pass runs AFTER the OpenOCD
   // download so the flash itself stays on the tested OpenOCD path.
-  const sdiPrintf = String(project.template.values['SDIPrintf'] ?? '').trim().toLowerCase() === 'true';
+  const sdiPrintf = String(view.template.values['SDIPrintf'] ?? '').trim().toLowerCase() === 'true';
   let sdiChipId = 0;
   let sdiClk = 1;
   let sdiDbg = 0;
   let sdiAddr = 0;
   if (sdiPrintf) {
     const db = scanChipDb(chipDbRoot(install.resourcesDir));
-    const control = db.available ? chipForTemplate(db, project.template.values) : undefined;
+    const control = db.available ? chipForTemplate(db, view.template.values) : undefined;
     sdiChipId = control && control.id > 0 ? control.id : 0;
-    const clk = Number((project.template.values['CLKSpeed'] ?? '1').trim());
+    const clk = Number((view.template.values['CLKSpeed'] ?? '1').trim());
     sdiClk = clk === 2 || clk === 3 ? clk : 1;
-    sdiDbg = (project.template.values['DebugInterfaceMode'] ?? '0').trim() === '1' ? 1 : 0;
+    sdiDbg = (view.template.values['DebugInterfaceMode'] ?? '0').trim() === '1' ? 1 : 0;
     const parsed = /^0x/i.test(address) ? parseInt(address.slice(2), 16) : parseInt(address, 10);
     sdiAddr = Number.isFinite(parsed) ? parsed : 0;
   }
@@ -335,9 +412,12 @@ async function downloadProjectInner(
       await vscode.window.showWarningMessage(notice, { modal: true });
       return false;
     }
-    if (!(await powerOffBeforeDownload(project, install, cfg, powerOn, token))) return isCancelled() ? cancelled() : false;
+    if (!(await powerOffBeforeDownload(view, install, cfg, powerOn, token))) return isCancelled() ? cancelled() : false;
   }
-  if (isCancelled()) return cancelled();
+  if (isCancelled()) {
+    if (powerOff && powerOn) await restorePowerAfterCancel(view, install, cfg, powerOn, 'cancelled');
+    return cancelled();
+  }
 
   store.setActive(project);
   const task = new vscode.Task(
@@ -350,8 +430,15 @@ async function downloadProjectInner(
   // NO -l on the main download (progress belongs in the terminal); the
   // power-off pass has its own log classifier.
   const code = await executeFlashTask(task, token);
-  if (isCancelled()) return cancelled();
+  if (isCancelled()) {
+    if (powerOff && powerOn) await restorePowerAfterCancel(view, install, cfg, powerOn, 'cancelled');
+    return cancelled();
+  }
   if (code !== 0) {
+    // NOT a cancellation: the ON restore must say so instead of claiming the
+    // user cancelled the download (round16 P3 #41); a task that ended with
+    // no exit code at all is an abort, not a make failure
+    if (powerOff && powerOn) await restorePowerAfterCancel(view, install, cfg, powerOn, code === undefined ? 'aborted' : 'failed');
     vscode.window.showErrorMessage(t('downloadFailed', project.projectName, code ?? 'unknown'));
     return false;
   }
@@ -428,6 +515,17 @@ export function openLinkUtility(): void {
     vscode.window.showErrorMessage(t('linkUtilityNotFound'));
     return;
   }
+  if (linkOpActive()) {
+    vscode.window.showWarningMessage(t('linkOpBusy'));
+    return;
+  }
+  const lock = tryAcquireLinkLock({ owner: LINK_UTILITY_OWNER });
+  if (!lock.acquired) {
+    const info = describeLinkLockFailure(lock);
+    if (info.isBusy) vscode.window.showWarningMessage(info.message);
+    else vscode.window.showErrorMessage(info.message);
+    return;
+  }
   const task = new vscode.Task(
     { type: 'mrvc-tool', task: 'wch-link-utility' },
     'MRVC: WCH-LinkUtility',
@@ -435,7 +533,11 @@ export function openLinkUtility(): void {
     new vscode.ProcessExecution(install.linkUtilityExe, [], { cwd: path.dirname(install.linkUtilityExe) })
   );
   task.presentationOptions = { reveal: vscode.TaskRevealKind.Never };
-  void vscode.tasks.executeTask(task);
+  // The GUI session holds the cross-process lock for its whole lifetime, so
+  // flash/power operations stay refused — but it must NOT raise the
+  // operation latch: build-type gates ignore a utility-owned lock and would
+  // otherwise stay blocked until the tool window closes (round16 P3 #17).
+  void waitTaskProcess(task, 'mrvc-tool').finally(() => lock.handle.release());
 }
 
 export function openMrsTerminal(store: ProjectStore): void {
@@ -456,5 +558,7 @@ export function openMrsTerminal(store: ProjectStore): void {
     cwd: store.active?.root,
   });
   terminal.show();
-  terminal.sendText('echo MRVC toolchain environment ready (gcc, make, openocd on PATH)');
+  // double quotes: the parentheses are a PowerShell sub-expression and a
+  // bash/zsh syntax error in an unquoted echo argument (round16 P3 #42)
+  terminal.sendText('echo "MRVC toolchain environment ready (gcc, make, openocd on PATH)"');
 }

@@ -130,27 +130,30 @@ const LOG = 'E:/prj/obj/mrvc_power_off.log';
   check('verdict: invalid command name fails the ON pass', powerPassVerdict('on', 1, 'invalid command name "pow5v"', 0).action === 'fail');
 }
 
-// 7. freshLogPath (round-12 P3-2): the two failure modes round 11 fixed must
-// stay fixed — build-dir creation, and the unique-name fallback when the old
-// log cannot be deleted. A private temp dir per run; nothing outside it is
+// 7. freshLogPath (round-12 P3-2, moved in round16 P3 #6): the two failure
+// modes round 11 fixed must stay fixed — metadata-dir creation, and the
+// unique-name fallback when the old log cannot be deleted. The log now lands
+// in <root>/.vscode/mrvc/power so an MRVC power log never blocks
+// mrvc_delete_output. A private temp dir per run; nothing outside it is
 // touched.
 {
   const ROOT2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-power-'));
   try {
     const buildDir = path.join(ROOT2, 'obj');
+    const powerDir = path.join(ROOT2, '.vscode', 'mrvc', 'power');
     const p1 = freshLogPath(ROOT2, buildDir, 'mrvc_power_off', 0);
     check(
-      'fresh log: missing build dir is created, primary name returned',
-      fs.existsSync(buildDir) && p1 === path.join(buildDir, 'mrvc_power_off.log')
+      'fresh log: missing metadata dir is created, primary name returned under .vscode/mrvc/power',
+      fs.existsSync(powerDir) && p1 === path.join(powerDir, 'mrvc_power_off.log')
     );
     // deterministic stand-in for an indexer/AV lock: a DIRECTORY at the
     // primary log name makes rmSync(force) throw, exactly like a held file
-    const primary = path.join(buildDir, 'mrvc_power_on.log');
+    const primary = path.join(powerDir, 'mrvc_power_on.log');
     fs.mkdirSync(primary);
     const p2 = freshLogPath(ROOT2, buildDir, 'mrvc_power_on', 1);
     check(
       'fresh log: held primary falls back to a unique name in the same dir',
-      p2 !== primary && path.dirname(p2) === buildDir && path.basename(p2).startsWith('mrvc_power_on.') && fs.statSync(primary).isDirectory()
+      p2 !== primary && path.dirname(p2) === powerDir && path.basename(p2).startsWith('mrvc_power_on.') && fs.statSync(primary).isDirectory()
     );
     let escaped = false;
     try {
@@ -159,6 +162,10 @@ const LOG = 'E:/prj/obj/mrvc_power_off.log';
       escaped = true;
     }
     check('fresh log: a build dir outside the project root is rejected', escaped);
+    check(
+      'fresh log: the log does NOT land in the build dir (delete-output stays possible)',
+      !fs.existsSync(path.join(buildDir, 'mrvc_power_off.log'))
+    );
   } finally {
     fs.rmSync(ROOT2, { recursive: true, force: true });
   }
@@ -222,11 +229,19 @@ const LOG = 'E:/prj/obj/mrvc_power_off.log';
     },
   };
 
+  // round16 P3 #66: flash.js consumes the build registry from ./tasks; the
+  // behavior check at the end drives the REAL download entry, so these are
+  // the only exports it needs to reach its first exit (getInstall null).
+  const flashTasksStub = { anyBuildActive: () => false, beginExternalBuild: () => () => {} };
+
   const originalLoad = Module._load;
   Module._load = function (request, parent, isMain) {
+    const from = (parent && parent.filename) || '';
     if (request === 'vscode') return vscodeStub;
-    if (request === './projects' && parent && /powerCycle\.js$/.test(parent.filename || '')) return projectsStub;
-    if (request === './taskRunner' && parent && /powerCycle\.js$/.test(parent.filename || '')) return taskRunnerStub;
+    if (request === './projects' && /powerCycle\.js$/.test(from)) return projectsStub;
+    if (request === './taskRunner' && /powerCycle\.js$/.test(from)) return taskRunnerStub;
+    if (request === './projects' && /flash\.js$/.test(from)) return { getInstall: () => null, ProjectStore: class {} };
+    if (request === './tasks' && /flash\.js$/.test(from)) return flashTasksStub;
     return originalLoad.apply(this, arguments);
   };
   try {
@@ -259,7 +274,7 @@ const LOG = 'E:/prj/obj/mrvc_power_off.log';
     const flashSrc = fs.readFileSync(path.join(DEVELOP_DIR, 'src', 'vscode', 'flash.ts'), 'utf8');
     const pcSrc = fs.readFileSync(path.join(DEVELOP_DIR, 'src', 'vscode', 'powerCycle.ts'), 'utf8');
     check('rail: flash.ts samples the session rail exactly once', (flashSrc.match(/powerOutputRail\(/g) || []).length === 1);
-    check('rail: flash.ts passes its sample into the OFF pass', flashSrc.includes('powerOffBeforeDownload(project, install, cfg, powerOn, token)'));
+    check('rail: flash.ts passes its sample into the OFF pass', flashSrc.includes('powerOffBeforeDownload(view, install, cfg, powerOn, token)'));
     const fnStart = pcSrc.indexOf('export async function powerOffBeforeDownload');
     const fnEnd = pcSrc.indexOf('\nexport ', fnStart + 10);
     check('rail: powerOffBeforeDownload never re-reads the session rail', !(pcSrc.slice(fnStart, fnEnd).includes('powerOutputRail(')));
@@ -317,7 +332,33 @@ const LOG = 'E:/prj/obj/mrvc_power_off.log';
     const cmdEnd = extSrc.indexOf('});', cmdStart + 10);
     check('rail: switch command refuses while a link operation is in flight', extSrc.slice(cmdStart, cmdEnd).includes('if (linkOpActive())'));
     check('rail: i18n carries the busy notice', /powerRailBusy:\s*\{/.test(fs.readFileSync(path.join(DEVELOP_DIR, 'src', 'core', 'i18n.ts'), 'utf8')));
-    check('rail: the download entry runs under the operation latch', flashSrc.includes('runLinkOperation(() => downloadProjectInner(store, project, token))'));
+    // round16 P3 #66: the download entry's latch is asserted by DRIVING the
+    // real entry (the old source-text match broke on every legal call-shape
+    // change and hid real regressions). With getInstall null the pipeline
+    // exits at its first check; the operation latch must be raised from the
+    // call until it settles — removing runLinkOperation turns this red.
+    const lockPath = path.join(ROOT6, 'link-op.lock');
+    const prevLockPath = process.env.MRVC_LINK_LOCK_PATH;
+    process.env.MRVC_LINK_LOCK_PATH = lockPath;
+    try {
+      const flash = require(path.join(DEVELOP_DIR, 'out', 'vscode', 'flash.js'));
+      const pending = flash.downloadProject({ active: null }, { projectName: 'Demo', root: ROOT6 });
+      const latchDuringDownload = linkOpActive() === true;
+      // sample the LOCK while the pipeline is still pending: asserting only
+      // that it is gone afterwards would pass even if the acquisition were
+      // deleted entirely (round16 follow-up)
+      const lockHeldDuringDownload = fs.existsSync(lockPath);
+      const downloadResult = await pending;
+      check(
+        'rail: the download entry runs under the operation latch and HOLDS the link lock',
+        latchDuringDownload && lockHeldDuringDownload && downloadResult === false
+      );
+      check('rail: the operation latch is released after the download settles', linkOpActive() === false);
+      check('rail: the download entry releases its link lock', !fs.existsSync(lockPath));
+    } finally {
+      if (prevLockPath === undefined) delete process.env.MRVC_LINK_LOCK_PATH;
+      else process.env.MRVC_LINK_LOCK_PATH = prevLockPath;
+    }
     check('rail: the Power-Off Reset entry runs under the operation latch', pcSrc.includes('runLinkOperation(() => powerOffResetInner(store, item))'));
     taskRunnerStub.waitTaskProcess = originalWait;
 

@@ -10,6 +10,7 @@ import os from 'os';
 import { fileURLToPath } from 'url';
 
 const require = createRequire(import.meta.url);
+const testEnv = require('./test-env.js');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DEVELOP_DIR = path.dirname(here); // .../develop
 const { prepareFlash, ADDRESS_RE, transientOpenOcdFailure, openocdLogArgs } = require(path.join(DEVELOP_DIR, 'out', 'core', 'flash.js'));
@@ -276,8 +277,8 @@ check('regex rejects bare hex and overflow', !ADDRESS_RE.test('0x00G00000') && !
 
 // 6. CH585 real-project shape regression (present-only guard)
 {
-  const REAL = 'F:/CH585/EVT/V1_2/EXAM/LED';
-  if (fs.existsSync(path.join(REAL, '.template'))) {
+  const REAL = testEnv.evtProject('CH585', 'LED');
+  if (REAL && fs.existsSync(path.join(REAL, '.template'))) {
     const tpl = {};
     for (const line of fs.readFileSync(path.join(REAL, '.template'), 'utf-8').split(/\r?\n/)) {
       const eq = line.indexOf('=');
@@ -293,17 +294,11 @@ check('regex rejects bare hex and overflow', !ADDRESS_RE.test('0x00G00000') && !
   }
 }
 
-// 7. chip database scan (MRS2 SDK component, present-only guard)
+// 7. chip database scan (MRS2/MRS3 SDK component, present-only guard)
 {
-  const MRS2_ROOT =
-    process.env.MRS2_HOME ||
-    ['C:/MounRiver/MounRiver_Studio2', 'D:/MounRiver/MounRiver_Studio2'].find((r) =>
-      fs.existsSync(path.join(r, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'manifest.json'))
-    );
-  const SDK = MRS2_ROOT
-    ? `${MRS2_ROOT}/resources/app/resources/win32/components/WCH/SDK/default`
-    : 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/components/WCH/SDK/default';
-  if (fs.existsSync(SDK)) {
+  const MRS_ROOT = testEnv.mrs('mrs2') ?? testEnv.mrs('mrs3');
+  const SDK = MRS_ROOT ? path.join(testEnv.resourcesDir(MRS_ROOT), 'components', 'WCH', 'SDK', 'default') : '';
+  if (SDK && fs.existsSync(SDK)) {
     const db = scanChipDb(SDK);
     check('chipdb: available', db.available === true);
     const h417 = db.series.find((s) => s.name === 'CH32H417');
@@ -428,13 +423,13 @@ check('regex rejects bare hex and overflow', !ADDRESS_RE.test('0x00G00000') && !
 // template-less V307/H417 EVT projects must infer 0x08000000, CH585 -> 0x00000000
 {
   const cases = [
-    ['F:/CH32V307/EVT/V2_9/EXAM/ETH/UDPServer', '0x08000000'],
-    ['F:/CH585/EVT/V1_2/EXAM/LED', '0x00000000'],
-    ['F:/CH32H417/EVT/V1_0/EXAM/ADC/ADC_DMA/V3F', '0x08000000'],
+    [testEnv.evtProject('CH32V307', 'ETH/UDPServer'), '0x08000000'],
+    [testEnv.evtProject('CH585', 'LED'), '0x00000000'],
+    [testEnv.evtProject('CH32H417', 'ADC/ADC_DMA/V3F'), '0x08000000'],
   ];
   for (const [root, want] of cases) {
-    if (!fs.existsSync(path.join(root, '.cproject'))) {
-      console.log(`SKIP  real infer (${path.basename(root)} tree not present)`);
+    if (!root || !fs.existsSync(path.join(root, '.cproject'))) {
+      console.log(`SKIP  real infer (${root ? path.basename(root) : 'tree'} not present)`);
       continue;
     }
     const cp = Cproject.load(root);

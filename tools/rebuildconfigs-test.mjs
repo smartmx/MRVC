@@ -27,6 +27,10 @@ const Module = require_('module');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DEVELOP_DIR = path.join(here, '..');
 
+// the build entries probe the cross-process link lock (round16 P3 #17):
+// never let a real ~/.mrvc lock on this machine decide the test outcome
+process.env.MRVC_LINK_LOCK_PATH = path.join(DEVELOP_DIR, '.scratch', 'rebuildconfigs', 'link-op.lock');
+
 let failures = 0;
 const check = (name, cond, detail) => {
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${cond || !detail ? '' : '  ' + detail}`);
@@ -175,6 +179,7 @@ toolchain.selectToolchain = (_install, _req, rvGcc) => {
   return { dir: `/fake/tc/${rvGcc ?? 'auto'}`, prefix: 'riscv-wch-elf-' };
 };
 const buildLog = require_(path.join(DEVELOP_DIR, 'out', 'core', 'buildLog.js'));
+const realBuildRecordFile = buildLog.buildRecordFile;
 buildLog.buildRecordFile = () => CANONICAL_RECORD;
 const taskWrapper = require_(path.join(DEVELOP_DIR, 'out', 'core', 'taskWrapper.js'));
 const cleanDirs = [];
@@ -233,6 +238,7 @@ const store = {
   resumeTreeRefresh() {},
   reloadActive() {},
   reloadActiveQuiet() {},
+  reloadProjectQuiet() {},
   // round4 P3: per-config scoped refresh — the multi-config flows must note
   // EACH configuration's dir, not just the active buildDir
   noteTreeDirs: (...dirs) => notedDirs.push(...dirs.filter(Boolean)),
@@ -270,8 +276,21 @@ const taskNames = (type) => executed.filter((t) => t.definition.type === type).m
   check('two cfg: toolchain resolved per config', tcCalls.join(',') === 'auto,12', tcCalls.join(','));
   check(
     'two cfg: canonical record ONLY for the active configuration',
-    buildRecords[0] === CANONICAL_RECORD && !buildRecords[1].includes('mrs-cache'),
+    // the side record must live in the SAME per-project directory as the
+    // canonical record — the old `!includes('mrs-cache')` was vacuous (the
+    // canonical path is stubbed) and could not catch the #90 regression
+    // (round16 follow-up)
+    buildRecords[0] === CANONICAL_RECORD &&
+      path.normalize(path.dirname(buildRecords[1])).toLowerCase() === path.normalize(path.dirname(CANONICAL_RECORD)).toLowerCase() &&
+      path.basename(buildRecords[1]) === 'mrvc-rebuildall-config-record.log',
     buildRecords.join(' | ')
+  );
+  // #90's actual invariant: two projects must never share a record dir
+  check(
+    'records: two projects get distinct record directories',
+    path.dirname(realBuildRecordFile(path.join(scratchRoot, 'projA'))) !==
+      path.dirname(realBuildRecordFile(path.join(scratchRoot, 'projB'))),
+    `${realBuildRecordFile(path.join(scratchRoot, 'projA'))} | ${realBuildRecordFile(path.join(scratchRoot, 'projB'))}`
   );
   check('two cfg: task names carry the configuration', taskNames('mrvc-build')[0].includes('[obj1]') && taskNames('mrvc-build')[1].includes('[obj]'), taskNames('mrvc-build').join(' | '));
   check('two cfg: finished message counts the configurations', messages.some((m) => m.includes('rebuilt 2 configuration')), messages.join(' | '));

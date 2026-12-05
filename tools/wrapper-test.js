@@ -179,14 +179,17 @@ if (process.platform !== 'win32') {
     'posix build: make streams through tee (record + terminal per line)',
     /'\/opt\/mrs\/make' -j5 all 2>&1 \| tee "\$record"/.test(sh)
   );
-  // Problems-panel path fix: the terminal copy runs through sed, which
+  // Problems-panel path fix: the terminal copy runs through awk, which
   // absolute-izes the leading `../` for the "absolute" matcher (record keeps
-  // raw lines); `&`/`|` in the root are escaped for sed
-  // (replacement-special/delimiter)
-  check('posix build: the source root is derived from the build dir', /srcRoot=\$\{PWD%\/\*\}/.test(sh) && sh.includes('srcRoot=${srcRoot//&/\\\\&}') && sh.includes('srcRoot=${srcRoot//|/\\\\|}'));
+  // raw lines); the root travels through the environment so backslashes,
+  // `&`, `|` and even newlines are carried verbatim (round16 P3 #91)
+  check(
+    'posix build: the source root is derived from the build dir',
+    /srcRoot=\$\{PWD%\/\*\}/.test(sh) && /MRVC_SRC_ROOT="\$srcRoot" awk/.test(sh)
+  );
   check(
     'posix build: the terminal copy absolute-izes the diagnostic prefix (record stays raw)',
-    /tee "\$record" \| sed "s\|\^\\\.\\\.\/\|\$\{srcRoot\}\/\|"/.test(sh) && sh.indexOf('| tee "$record"') < sh.indexOf('| sed "s|^')
+    /tee "\$record" \| MRVC_SRC_ROOT="\$srcRoot" awk/.test(sh) && sh.indexOf('| tee "$record"') < sh.indexOf('MRVC_SRC_ROOT="$srcRoot" awk')
   );
   check(
     'posix build: the exit code survives the pipe (PIPESTATUS)',

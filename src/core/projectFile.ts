@@ -642,11 +642,24 @@ export function unscannableLinkedTarget(location: string): boolean {
     return true; // missing / unreadable — the scan would skip it silently
   }
   if (!st.isDirectory()) return true;
+  let dir: fs.Dir | undefined;
   try {
-    fs.readdirSync(location);
+    // O(1) readability probe: opening + one read proves the directory can be
+    // enumerated; the old full readdirSync allocated every entry and ran for
+    // each linked folder several times per build (round16 perf P1). A
+    // walk-level readdir failure still surfaces as a ScanError, so a
+    // "opens but cannot list" directory can never silently drop sources.
+    dir = fs.opendirSync(location);
+    dir.readSync();
     return false;
   } catch {
     return true; // stat-able but not walkable
+  } finally {
+    try {
+      dir?.closeSync();
+    } catch {
+      // already closed / never opened
+    }
   }
 }
 

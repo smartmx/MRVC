@@ -8,11 +8,21 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { ProjectStore, getInstall, msg } from './projects';
-import { scanTemplates, createProjectFromTemplate, normalizeParentDirInput, TemplateChip, SdkTemplates } from '../core/newProject';
+import { scanTemplates, createProjectFromTemplate, normalizeParentDirInput, sdkRoot, TemplateChip, SdkTemplates } from '../core/newProject';
 import { t } from '../core/i18n';
 
-async function pickTemplate(db: SdkTemplates): Promise<TemplateChip | undefined> {
+async function pickTemplate(db: SdkTemplates, sdkDir?: string): Promise<TemplateChip | undefined> {
   const seriesNames = [...db.series.keys()].sort((a, b) => a.localeCompare(b));
+  if (!seriesNames.length) {
+    // a standalone toolchain / trimmed IDE installation has no SDK template
+    // tree at all (scanTemplates reads <resources>/components/WCH/SDK/
+    // default); the wizard used to stop at an EMPTY quick pick with no
+    // explanation (round16 P3 #60). Name what is missing instead.
+    void vscode.window.showErrorMessage(
+      `MRVC: no MRS project templates were found${sdkDir ? ` under "${sdkDir}"` : ''} — this installation has no "components/WCH/SDK/default" template tree (standalone toolchain installs and trimmed IDEs ship without one). Install a full MounRiver Studio, or copy its SDK component tree into this installation, then retry.`
+    );
+    return undefined;
+  }
   const seriesPick = await vscode.window.showQuickPick(seriesNames, { placeHolder: t('wizardSeries') });
   if (!seriesPick) return undefined;
   const osNames = [...db.series.get(seriesPick)!.keys()].sort((a, b) => a.localeCompare(b));
@@ -91,7 +101,7 @@ async function runWizard(store: ProjectStore, artifactType: 'exe' | 'lib'): Prom
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: t('newProjectScanning'), cancellable: false },
     () => Promise.resolve(scanTemplates(install.resourcesDir))
-  ).then((db) => pickTemplate(db))
+  ).then((db) => pickTemplate(db, sdkRoot(install.resourcesDir)))
     .then(async (template) => {
       if (!template) return;
       const name = await vscode.window.showInputBox({
@@ -100,7 +110,7 @@ async function runWizard(store: ProjectStore, artifactType: 'exe' | 'lib'): Prom
         // renameProject rejects it): reject at the FIRST step instead of
         // after the user has walked the whole wizard
         validateInput: (v) =>
-          v && v.trim() && !/[\\/:*?"<>|\s]/.test(v.trim()) && !/[$`'"]/.test(v.trim()) ? undefined : t('invalidProjectName'),
+          v && v.trim() && !/[\\/:*?"<>|\s]/.test(v.trim()) && !/[&;=$`'"]/.test(v.trim()) ? undefined : t('invalidProjectName'),
       });
       if (!name) return;
       const parentDir = await pickLocation(store.getLastCreateDir());

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'url';
 const require = createRequire(import.meta.url);
 const path = require('path');
 const fs = require('fs');
+const testEnv = require('./test-env.js');
 const { auditProjectConfig, repairProjectConfig, strictXmlStructureError } = require('../out/core/audit.js');
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -20,12 +21,87 @@ const check = (name, cond) => {
   if (!cond) failures++;
 };
 
-const LED_PROJ = ['E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM/LED', 'F:/CH585/EVT/V1_2/EXAM/LED', 'E:/WORK/CH585/V1_7/EXAM/LED'].find((r) =>
-  fs.existsSync(path.join(r, '.cproject'))
-);
+// ---- round16 (fixture-independent): strict XML grammar (P3-56), every
+// configuration audited/repaired (P3-55) and same-second repair backups
+// (P3-76). These use synthetic files so they run even without a real EVT
+// tree (the LED checks below skip in that case).
+{
+  const SYNTH = path.join(here, '..', '.scratch', 'audit-round16');
+  fs.rmSync(SYNTH, { recursive: true, force: true });
+  fs.mkdirSync(SYNTH, { recursive: true });
+
+  const E = (xml) => strictXmlStructureError(xml, 'cproject');
+  check('r16 decl: <?xml?> rejected', !!E('<?xml?><cproject/>'));
+  check('r16 decl: encoding without version rejected', !!E('<?xml encoding="UTF-8"?><cproject/>'));
+  check('r16 decl: uppercase XML target rejected', !!E('<?XML version="1.0"?><cproject/>'));
+  check('r16 decl: only version/encoding/standalone allowed', !!E('<?xml version="1.0" foo="x"?><cproject/>'));
+  check('r16 decl: legal declaration accepted', !E('<?xml version="1.0" encoding="UTF-8" standalone="no"?><cproject/>'));
+  check('r16 decl: xml-stylesheet PI stays legal', !E('<?xml version="1.0"?><?xml-stylesheet href="a.xsl"?><cproject/>'));
+  check('r16 attr: name starting with a digit rejected', !!E('<cproject 1b="2"/>'));
+  check('r16 attr: self-close gap rejected', !!E('<cproject / >'));
+  check('r16 attr: whitespace before /> stays legal', !E('<cproject x="1" />'));
+
+  const opt = (id, value) =>
+    `<option id="${id}" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc"${value === undefined ? '' : ` value="${value}"`} valueType="enumerated"/>`;
+  const cfg = (name, n, options) =>
+    `<cconfiguration id="c${n}"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="c${n}" name="${name}" artifactName="${name}"><toolChain id="t${n}" name="RISC-V Cross GCC" superClass="s">${options}</toolChain></configuration></storageModule></cconfiguration>`;
+  const writeDual = (dir, cfg1Options, cfg2Options) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.project'),
+      '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>Dual</name></projectDescription>',
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(dir, '.cproject'),
+      '<?xml version="1.0" encoding="UTF-8"?><cproject><storageModule moduleId="org.eclipse.cdt.core.settings">' +
+        cfg('cfg1', 1, cfg1Options) +
+        cfg('cfg2', 2, cfg2Options) +
+        '</storageModule></cproject>',
+      'utf-8'
+    );
+  };
+  const healthyId = 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.900001';
+  const badId = 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.900002';
+
+  // every configuration is audited, findings name their configuration and
+  // the repair removes the option from THAT block
+  const dual = path.join(SYNTH, 'dual');
+  writeDual(dual, opt(healthyId, 'rvGcc.12'), opt(badId, undefined));
+  const dualFindings = auditProjectConfig(dual).findings;
+  const dualEnums = dualFindings.filter((f) => f.code === 'enum-value-missing');
+  check('r16 dual-config: non-active configuration reported', dualEnums.length === 1);
+  check(
+    'r16 dual-config: finding names its configuration',
+    dualEnums[0] && dualEnums[0].configuration === 'cfg2' && dualEnums[0].configurationIndex === 1
+  );
+  check('r16 dual-config: detail carries the configuration name', dualEnums[0] && dualEnums[0].detail.includes('cfg2'));
+  repairProjectConfig(dual, dualEnums);
+  const dualAfter = fs.readFileSync(path.join(dual, '.cproject'), 'utf-8');
+  check('r16 dual-config: broken option removed from cfg2 only', !dualAfter.includes(badId) && dualAfter.includes(healthyId));
+  check('r16 dual-config: re-audit clean', auditProjectConfig(dual).findings.filter((f) => f.code === 'enum-value-missing').length === 0);
+
+  // two repairs within the same second must not share a backup directory
+  const same = path.join(SYNTH, 'same-second');
+  const badA = 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.900011';
+  const badB = 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.900012';
+  writeDual(same, opt(badA, undefined) + opt(badB, undefined), '');
+  const firstFix = auditProjectConfig(same).findings.filter((f) => f.optionId === badA);
+  const outA = repairProjectConfig(same, firstFix);
+  const secondFix = auditProjectConfig(same).findings.filter((f) => f.optionId === badB);
+  const outB = repairProjectConfig(same, secondFix);
+  check('r16 backup: same-second repairs get distinct directories', outA.backupDir !== outB.backupDir);
+  const snapA = fs.readFileSync(path.join(outA.backupDir, '.cproject'), 'utf-8');
+  const snapB = fs.readFileSync(path.join(outB.backupDir, '.cproject'), 'utf-8');
+  check('r16 backup: the earlier pre-write snapshot survives', snapA.includes(badA) && snapA.includes(badB));
+  check('r16 backup: the later snapshot is the intermediate state', !snapB.includes(badA) && snapB.includes(badB));
+  fs.rmSync(SYNTH, { recursive: true, force: true });
+}
+
+const LED_PROJ = testEnv.evtProject('CH585', 'LED');
 if (!LED_PROJ) {
-  console.log('SKIP: LED project not found (no real EVT tree)');
-  process.exit(0);
+  console.log(failures ? `\n${failures} FAILURES (real-tree audit skipped)` : 'SKIP: LED project not found (no real EVT tree)');
+  process.exit(failures ? 1 : 0);
 }
 
 const ROOT = path.join(here, '..', '.scratch', 'audit');

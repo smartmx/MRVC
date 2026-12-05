@@ -10,6 +10,7 @@ import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 
 const require = createRequire(import.meta.url);
+const testEnv = require('./test-env.js');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const outCore = path.join(here, '..', 'out', 'core');
 
@@ -18,17 +19,12 @@ const { parseSolution, writeSolution, appendSolutionMembers, recordBuildOrder, s
 const { Cproject } = require(path.join(outCore, 'cproject.js'));
 const { scanSources } = require(path.join(outCore, 'scan.js'));
 
-// real EVT trees: prefer the local TEST copies, fall back to the F:/ layout
-const TEST_ROOT = 'E:/Projects/MRS_VSCODE/TEST';
-const pick = (...cands) => cands.find((r) => fs.existsSync(r)) ?? cands[cands.length - 1];
-const H417 = pick(TEST_ROOT + '/CH32H417EVT/EXAM', 'F:/CH32H417/EVT/V1_0/EXAM');
-const HAS_H417 = fs.existsSync(H417);
-const LEGACY_TREES = [
-  pick(TEST_ROOT + '/CH585EVT/EXAM', 'F:/CH585/EVT/V1_2/EXAM', 'E:/WORK/CH585/V1_7/EXAM'),
-  pick(TEST_ROOT + '/CH587EVT/EXAM', 'F:/CH587/EVT/V1_0/EXAM', 'E:/WORK/CH587/V1_1/EXAM'),
-  'F:/ch573/EVT/V2_4/EXAM',
-  pick(TEST_ROOT + '/CH32V307EVT/EXAM', 'F:/CH32V307/EVT/V2_9/EXAM'),
-].filter((t) => fs.existsSync(t));
+// real EVT trees resolved through the shared environment contract
+const H417 = testEnv.evtRoot('CH32H417');
+const HAS_H417 = !!H417;
+const LEGACY_TREES = ['CH585', 'CH587', 'CH573', 'CH32V307']
+  .map((f) => testEnv.evtRoot(f))
+  .filter(Boolean);
 
 let failures = 0;
 const check = (name, cond) => {
@@ -58,24 +54,26 @@ const check = (name, cond) => {
 }
 
 // ---------- 1. discovery ----------
-const slnFiles = findSolutionFiles(H417);
+const slnFiles = HAS_H417 ? findSolutionFiles(H417) : [];
 // tree copies differ in solution count (70 upstream, 199 on the local TEST
 // copy) — assert discovery completeness against a full enumeration, not a
 // fixed count
 const truthSln = [];
-(function walk(dir, d) {
-  if (d > 12) return;
-  let entries;
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const e of entries) {
-    if (e.isFile() && e.name.toLowerCase().endsWith('.wvsln')) truthSln.push(path.join(dir, e.name));
-    else if (e.isDirectory() && !e.name.startsWith('.')) walk(path.join(dir, e.name), d + 1);
-  }
-})(H417, 0);
+if (HAS_H417) {
+  (function walk(dir, d) {
+    if (d > 12) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.isFile() && e.name.toLowerCase().endsWith('.wvsln')) truthSln.push(path.join(dir, e.name));
+      else if (e.isDirectory() && !e.name.startsWith('.')) walk(path.join(dir, e.name), d + 1);
+    }
+  })(H417, 0);
+}
 check(
   `discovered all ${truthSln.length} solutions in CH32H417 (got ${slnFiles.length})`,
   !HAS_H417 || (slnFiles.length === truthSln.length && new Set(slnFiles.map((f) => f.toLowerCase())).size === truthSln.length)
@@ -375,6 +373,15 @@ const memberDir = (name) => {
   // a second direct child -> ambiguous, both candidates reported
   fs.writeFileSync(path.join(dir, 'Second.wvsln'), 'A\n');
   check('recover: two direct children -> two candidates (caller asks)', solutionCandidates([dir]).length === 2);
+
+  // round13 P3 #15: parseSolution rejects directory paths with a clear error
+  let dirErr = '';
+  try {
+    parseSolution(dir);
+  } catch (e) {
+    dirErr = e.message || String(e);
+  }
+  check('round13 P3 #15: parseSolution rejects directory path', dirErr.includes('not a file'), dirErr);
 
   fs.rmSync(dir, { recursive: true, force: true });
 }

@@ -6,6 +6,7 @@
  */
 const path = require('path');
 const fs = require('fs');
+const testEnv = require('./test-env.js');
 
 const {
   MARK_COLORS,
@@ -82,9 +83,7 @@ const check = (name, cond) => {
 
 // ---------- 3. batch toolchain write-back (the command's core step) ----------
 {
-  const LED_PROJ = ['E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM/LED', 'F:/CH585/EVT/V1_2/EXAM/LED', 'E:/WORK/CH585/V1_7/EXAM/LED'].find((p) =>
-    fs.existsSync(path.join(p, '.cproject'))
-  );
+  const LED_PROJ = testEnv.evtProject('CH585', 'LED');
   if (!LED_PROJ) {
     console.log('SKIP  3. toolchain write-back (no real LED tree found)');
   } else {
@@ -106,7 +105,7 @@ const check = (name, cond) => {
     const reloaded = Cproject.load(p1);
     check('toolchain: rvGcc rewritten and reads back', reloaded.rvGccVersion === version);
     // and the toolchain resolver follows it (the command's effect)
-    const MRS2_ROOT = process.env.MRS2_HOME || 'C:/MounRiver/MounRiver_Studio2';
+    const MRS2_ROOT = testEnv.mrs('mrs2');
     const install = (() => {
       try {
         const { locateInstall } = require('../out/core/toolchain.js');
@@ -172,8 +171,8 @@ const check = (name, cond) => {
   const gen = generateMakefiles(cp, tcStub);
   check('path paren: project root and linked target are accepted', cp.projectRoot.includes('(') && [...cp.linkedFolders.values()].some((p) => p.includes(')')) && gen.sourceCount === 2);
   check('path paren: generated linked-folder rule keeps the literal path', fs.readFileSync(path.join(proj, 'obj', 'LIB', 'subdir.mk'), 'utf8').includes('lib(2)/extra.c'));
-  const make = 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/others/Build_Tools/Make/bin/make.exe';
-  if (fs.existsSync(make)) {
+  const make = testEnv.make('mrs2') ?? testEnv.make('mrs3');
+  if (make && fs.existsSync(make)) {
     const r = spawnSync(make, ['-n', '-B', 'all'], { cwd: path.join(proj, 'obj'), encoding: 'utf8' });
     check('path paren: bundled make parses the generated rules', r.status === 0);
   } else {
@@ -193,7 +192,7 @@ const check = (name, cond) => {
 {
   const SEMI = String.fromCharCode(59);
   const HASH = String.fromCharCode(35);
-  const make = 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/others/Build_Tools/Make/bin/make.exe';
+  const make = testEnv.make('mrs2') ?? testEnv.make('mrs3');
   const tcStub = {
     name: 'GCC12', dir: '', compilerC: 'riscv-wch-elf-gcc', compilerCpp: 'riscv-wch-elf-g++',
     linkerC: 'riscv-wch-elf-gcc', linkerCpp: 'riscv-wch-elf-g++', debugger: 'riscv-wch-elf-gdb',
@@ -269,7 +268,10 @@ const check = (name, cond) => {
   const SEMI = String.fromCharCode(59);
   const HASH = String.fromCharCode(35);
   const PCT = String.fromCharCode(37);
-  const make = 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/others/Build_Tools/Make/bin/make.exe';
+  const makeKind = testEnv.make('mrs2') ? 'mrs2' : testEnv.make('mrs3') ? 'mrs3' : undefined;
+  const make = makeKind ? testEnv.make(makeKind) : testEnv.make('mrs2');
+  const tcBase = (makeKind && testEnv.toolchainDir(makeKind)) ?? testEnv.toolchainDir('mrs2') ?? testEnv.toolchainDir('mrs3');
+  const gcc12 = tcBase ? path.join(tcBase, 'RISC-V Embedded GCC12', 'bin') : '';
   const mkProj = (ch) => {
     const base = path.join(__dirname, '..', '.scratch', 'path-chr' + ch.charCodeAt(0));
     const proj = path.join(base, 'proj' + ch + 'root');
@@ -296,14 +298,14 @@ const check = (name, cond) => {
       check('path ' + tag + ': generation accepted for project root', mk.length > 0);
       const incAbs = path.join(proj, 'inc').replace(/\\/g, '/').toLowerCase();
       check('path ' + tag + ': absolute -I flag is quoted', mk.toLowerCase().includes('-i"' + incAbs + '"'));
-      if (fs.existsSync(make)) {
+      if (make && fs.existsSync(make) && gcc12 && fs.existsSync(gcc12)) {
         const env = { ...process.env };
-        env.PATH = 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/components/WCH/Toolchain/RISC-V Embedded GCC12/bin' + path.delimiter + path.dirname(make);
+        env.PATH = gcc12 + path.delimiter + path.dirname(make);
         const r = spawnSync(make, ['-B', 'all'], { cwd: path.join(proj, 'obj'), encoding: 'utf8', env });
         check('path ' + tag + ': real make builds through sh (quoted args)', r.status === 0);
         if (r.status !== 0) console.log('  diag ' + tag + ':', String(r.stderr || r.stdout).split(/\r?\n/).filter(Boolean).slice(0, 3).join(' | ').slice(0, 300));
       } else {
-        console.log('SKIP  path ' + tag + ': bundled make not found');
+        console.log('SKIP  path ' + tag + ': bundled make or GCC12 toolchain not found');
       }
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
@@ -342,8 +344,11 @@ const check = (name, cond) => {
 // the same layout under CH592% successfully — "%" is a literal in rule
 // words); backticks would command-substitute inside the quoted sh args.
 {
-  const SRC_TREE = 'F:/CH592/CH592-EVT-RTOS更新/CH592#';
-  const make = 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/others/Build_Tools/Make/bin/make.exe';
+  const SRC_TREE = process.env.MRVC_TEST_CH592_RTOS ?? (testEnv.legacyEnabled() ? 'F:/CH592/CH592-EVT-RTOS更新/CH592#' : '');
+  const makeKind = testEnv.make('mrs2') ? 'mrs2' : testEnv.make('mrs3') ? 'mrs3' : undefined;
+  const make = makeKind ? testEnv.make(makeKind) : testEnv.make('mrs2');
+  const tcBase = (makeKind && testEnv.toolchainDir(makeKind)) ?? testEnv.toolchainDir('mrs2') ?? testEnv.toolchainDir('mrs3');
+  const gcc12 = tcBase ? path.join(tcBase, 'RISC-V Embedded GCC12', 'bin') : '';
   const tcStub = {
     name: 'GCC12', dir: '', compilerC: 'riscv-wch-elf-gcc', compilerCpp: 'riscv-wch-elf-g++',
     linkerC: 'riscv-wch-elf-gcc', linkerCpp: 'riscv-wch-elf-g++', debugger: 'riscv-wch-elf-gdb',
@@ -365,9 +370,13 @@ const check = (name, cond) => {
     lbracket: ['[', true],
     btick: ['`', 'reject'],
   };
-  if (!fs.existsSync(SRC_TREE)) {
+  if (!SRC_TREE || !fs.existsSync(SRC_TREE)) {
     console.log('SKIP  char matrix: source tree not found');
   } else {
+    const canBuild = !!(make && fs.existsSync(make) && gcc12 && fs.existsSync(gcc12));
+    if (!canBuild) {
+      console.log('SKIP  char matrix build: bundled make or GCC12 toolchain not found');
+    }
     for (const [tag, chDef] of Object.entries(CASES)) {
       const [ch, expected] = chDef;
       const caseDir = path.join(__dirname, '', '.scratch', 'char-matrix', tag);
@@ -379,14 +388,12 @@ const check = (name, cond) => {
       let built = false;
       try {
         generateMakefiles(Cproject.load(proj), tcStub);
-        if (fs.existsSync(make)) {
+        if (canBuild) {
           const env = { ...process.env };
-          env.PATH = 'C:/MounRiver/MounRiver_Studio2/resources/app/resources/win32/components/WCH/Toolchain/RISC-V Embedded GCC12/bin' + path.delimiter + path.dirname(make);
+          env.PATH = gcc12 + path.delimiter + path.dirname(make);
           const r = spawnSync(make, ['all'], { cwd: path.join(proj, 'obj'), encoding: 'utf8', env });
           built = r.status === 0;
           if (!built) console.log('  diag ' + tag + ':', String(r.stderr || r.stdout).split(/\r?\n/).filter(Boolean).slice(0, 2).join(' | ').slice(0, 260));
-        } else {
-          console.log('SKIP  char matrix build: bundled make not found');
         }
       } catch (e) {
         threw = String(e.message || e);
@@ -395,8 +402,10 @@ const check = (name, cond) => {
       }
       if (expected === 'reject') {
         check('char matrix ' + tag + ': rejected with explicit message', threw.indexOf('Linked folder path') !== -1 || threw.indexOf('backtick') !== -1);
-      } else {
+      } else if (canBuild) {
         check('char matrix ' + tag + ': generation accepted, built=' + built + ' (expected ' + expected + ')', !threw && built === expected);
+      } else {
+        check('char matrix ' + tag + ': generation accepted (build skipped: no make/GCC12)', !threw);
       }
     }
   }
@@ -722,5 +731,157 @@ const check = (name, cond) => {
   }
 }
 
-console.log(failures ? `\n${failures} FAILURES` : '\nall enhancement tests passed');
-process.exit(failures ? 1 : 0);
+// ---------- 12. Add/Remove Linked Folder wires C, assembler AND C++ include
+// lists into EVERY configuration (round16 P2 #9/#10) ----------
+const linkedCmdDone = (async () => {
+  const NodeModule = require('module');
+  const OPT = 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.';
+  const writeFixture = (dir, cpp) => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.project'),
+      '<?xml version="1.0" encoding="UTF-8"?>\n<projectDescription>\n<name>Demo</name>\n' +
+        (cpp ? '<natures><nature>org.eclipse.cdt.core.ccnature</nature></natures>\n' : '') +
+        '</projectDescription>\n'
+    );
+    const cfg = (n) =>
+      '<cconfiguration id="cfg-' + n + '"><storageModule moduleId="cdtBuildSystem" version="4.0.0">' +
+      '<configuration artifactName="Demo" buildArtefactType="org.eclipse.cdt.build.core.buildArtefactType.exe" name="' + n + '">' +
+      '<folderInfo id="fi-' + n + '" name="/" resourcePath=""><toolChain id="tc-' + n + '" name="GNU RISC-V Cross Toolchain" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release">' +
+      '<option id="c-' + n + '" superClass="' + OPT + 'c.compiler.include.paths" valueType="includePath"/>' +
+      '<option id="asm-' + n + '" superClass="' + OPT + 'assembler.include.paths" valueType="includePath"/>' +
+      '<option id="cpp-' + n + '" superClass="' + OPT + 'cpp.compiler.include.paths" valueType="includePath"/>' +
+      '</toolChain></folderInfo>' +
+      '<sourceEntries><entry flags="VALUE_WORKSPACE_PATH|RESOLVED" kind="sourcePath" name=""/></sourceEntries>' +
+      '</configuration></storageModule></cconfiguration>';
+    fs.writeFileSync(
+      path.join(dir, '.cproject'),
+      '<?xml version="1.0" encoding="UTF-8"?>\n<cproject><storageModule moduleId="cdtBuildSystem" version="4.0.0">' + cfg('obj') + cfg('dbg') + '</storageModule></cproject>'
+    );
+  };
+  const base = path.join(__dirname, '..', '.scratch', 'linked-cmd');
+  const root = path.join(base, 'cpp');
+  const target = path.join(base, 'target');
+  fs.rmSync(base, { recursive: true, force: true });
+  fs.mkdirSync(path.join(target, 'inc'), { recursive: true });
+  writeFixture(root, true);
+  const ui = [];
+  const vscodeStub = {
+    window: {
+      showOpenDialog: async () => [{ fsPath: target }],
+      showInputBox: async () => 'Target',
+      showInformationMessage: (m) => {
+        ui.push(['info', m]);
+        return Promise.resolve(undefined);
+      },
+      showWarningMessage: (m, _opts, ...buttons) => {
+        ui.push(['warn', m]);
+        return Promise.resolve(buttons[0]);
+      },
+      showErrorMessage: (m) => {
+        ui.push(['error', m]);
+        return Promise.resolve(undefined);
+      },
+    },
+  };
+  const originalLoad = NodeModule._load;
+  NodeModule._load = function (request, parent, isMain) {
+    if (request === 'vscode') return vscodeStub;
+    return originalLoad.apply(this, arguments);
+  };
+  try {
+    const { addLinkedFolderCmd, removeLinkedFolderCmd, changeLinkedFolderPathCmd } = require('../out/vscode/linkedFolders.js');
+    const project = { root, projectName: 'Demo' };
+    const store = { active: project, reloadProject: () => undefined };
+    const logic = '${workspace_loc:/${ProjName}/Target}';
+    const lists = (i) => {
+      const cp = Cproject.loadConfigAt(root, i);
+      return {
+        c: cp.listOption('c.compiler.include.paths').values,
+        asm: cp.listOption('assembler.include.paths').values,
+        cpp: cp.listOption('cpp.compiler.include.paths').values,
+      };
+    };
+    await addLinkedFolderCmd(store);
+    const a0 = lists(0);
+    const a1 = lists(1);
+    check('link-cmd: C include lands in the ACTIVE configuration', a0.c.includes(logic), JSON.stringify(a0));
+    check('link-cmd: C include lands in the OTHER configuration too (round16 P2 #10)', a1.c.includes(logic), JSON.stringify(a1));
+    check('link-cmd: assembler include lands in every configuration', a0.asm.includes(logic) && a1.asm.includes(logic), JSON.stringify([a0.asm, a1.asm]));
+    check(
+      'link-cmd: C++ include lands in every configuration (round16 P2 #9)',
+      a0.cpp.includes(logic) && a1.cpp.includes(logic),
+      JSON.stringify([a0.cpp, a1.cpp])
+    );
+    const rawAdd = fs.readFileSync(path.join(root, '.cproject'), 'utf-8');
+    check(
+      'link-cmd: the named sourceEntry stays on configuration 0 only',
+      (rawAdd.match(/name="Target"/g) || []).length === 1,
+      String((rawAdd.match(/name="Target"/g) || []).length)
+    );
+    const rootEntry = Cproject.load(root).sourceEntries.find((e) => e.name === '');
+    check('link-cmd: root scan excludes the link', !!rootEntry && rootEntry.excluding.includes('Target'), JSON.stringify(rootEntry && rootEntry.excluding));
+    check('link-cmd: no error surfaced by the add command', !ui.some(([k]) => k === 'error'), JSON.stringify(ui));
+
+    await removeLinkedFolderCmd(store, { linkedName: 'Target', project });
+    const r0 = lists(0);
+    const r1 = lists(1);
+    check(
+      'link-cmd: remove clears C/assembler/C++ includes in every configuration',
+      ![r0.c, r0.asm, r0.cpp, r1.c, r1.asm, r1.cpp].some((l) => l.includes(logic)),
+      JSON.stringify([r0, r1])
+    );
+    check('link-cmd: remove drops the named sourceEntry', !Cproject.load(root).sourceEntries.some((e) => e.name === 'Target'));
+    check(
+      'link-cmd: remove clears the root-scan token',
+      !(Cproject.load(root).sourceEntries.find((e) => e.name === '') || { excluding: [] }).excluding.includes('Target')
+    );
+    check('link-cmd: no error surfaced by the remove command', !ui.some(([k]) => k === 'error'), JSON.stringify(ui));
+
+    // round16 P3 #64: Change Linked Folder Path refuses a relative target at
+    // INPUT time (a relative path would be resolved against the extension
+    // host's cwd and written as garbage like `file:/..SRCLd`)
+    {
+      let prompt;
+      vscodeStub.window.showInputBox = async (opts) => {
+        prompt = opts;
+        return undefined; // cancel — prove the validator, write nothing
+      };
+      const projFile = { linkedResources: [{ name: 'Target', type: 2, location: target }] };
+      await changeLinkedFolderPathCmd(
+        { active: undefined },
+        { linkedName: 'Target', project: { root, projectName: 'Demo', projectFile: projFile } }
+      );
+      const absOk = process.platform === 'win32' ? 'C:\\SRC\\Ld' : '/opt/src';
+      check('link-cmd: Change Path refuses a RELATIVE target (round16 P3 #64)', typeof prompt.validateInput('..\\SRC\\Ld') === 'string');
+      check('link-cmd: Change Path accepts an absolute target', prompt.validateInput(absOk) === undefined, String(prompt.validateInput(absOk)));
+      check('link-cmd: Change Path still refuses an empty target', typeof prompt.validateInput('  ') === 'string');
+    }
+
+    // a C project never gains a C++ include entry
+    const cRoot = path.join(base, 'c');
+    writeFixture(cRoot, false);
+    await addLinkedFolderCmd({ active: { root: cRoot, projectName: 'Demo' }, reloadProject: () => undefined });
+    check(
+      'link-cmd: a C project leaves cpp.compiler.include.paths untouched',
+      Cproject.loadConfigAt(cRoot, 0).listOption('cpp.compiler.include.paths').values.length === 0 &&
+        Cproject.loadConfigAt(cRoot, 1).listOption('cpp.compiler.include.paths').values.length === 0
+    );
+  } finally {
+    NodeModule._load = originalLoad;
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+})();
+
+linkedCmdDone
+  .then(() => {
+    console.log(failures ? `\n${failures} FAILURES` : '\nall enhancement tests passed');
+    process.exit(failures ? 1 : 0);
+  })
+  .catch((e) => {
+    failures++;
+    console.log(`FAIL  linked-cmd block threw — ${e && e.message}`);
+    console.log(`\n${failures} FAILURES`);
+    process.exit(1);
+  });

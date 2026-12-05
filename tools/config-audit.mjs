@@ -12,14 +12,17 @@ import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
+const testEnv = require('./test-env.js');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const developRoot = path.join(here, '..');
 const { Cproject } = require(path.join(developRoot, 'out', 'core', 'cproject.js'));
 
-// real EVT tree: dev TEST copy, F:/ layout, or the local E:/WORK tree
-const root = process.argv[2] ??
-  ['E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM', 'F:/CH585/EVT/V1_2/EXAM', 'E:/WORK/CH585/V1_7/EXAM'].find((r) => fs.existsSync(r)) ??
-  'F:/CH585/EVT/V1_2/EXAM';
+// real EVT tree from the shared environment contract (or an explicit arg)
+const root = process.argv[2] ?? testEnv.evtRoot('CH585');
+if (!root) {
+  console.log('SKIP  config-audit: no CH585 EVT tree (pass a root or set MRVC_TEST_EVT_ROOT)');
+  process.exit(0);
+}
 
 const projects = [];
 (function walk(dir, depth) {

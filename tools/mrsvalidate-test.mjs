@@ -50,11 +50,31 @@ const MAIN_BUILT = `[10:43:07] Build Finished. (took 14s687ms)`;
 const MAIN_BUILT_ZH = `[10:43:07] 编译完成。（用时 14 秒）`;
 const MAIN_MAKE_FAIL = `make: *** [User/main.o] Error 1`;
 const MAIN_MAKE_FAIL_ZH = `mingw32-make: *** [obj/User/main.o] 错误 1`;
+// MRS3 clean markers (probed on mrs-team.mrs-vscode: `clean0` writes
+// "Clean Finished. (took {0})" on success and "Clean Failed." when make exits
+// non-zero or spawn failed; the silent action folds both into main.log)
+const MAIN_CLEAN_OK = `[10:43:07] Clean Finished. (took 3s251ms)`;
+const MAIN_CLEAN_FAIL = [`make: *** [makefile:53: clean] Error 2`, `Clean Failed.`].join('\n');
+const MAIN_CLEAN_SPAWN_FAIL = `spawn make ENOENT\nClean Failed.`;
+const EXTHOST_CANCELED = [
+  `2026-12-01 09:00:00.000 [error] Canceled: Canceled`,
+  `\tat CancellationTokenSource.cancel (node:internal/cancellation:8:12)`,
+  `\tat Object.dispose (c:\\\\MounRiver\\\\MounRiver_Studio3\\\\resources\\\\app\\\\extensions\\\\mrs-team.mrs-vscode\\\\out\\\\extension.js:2:1234)`,
+].join('\n');
 
 // ---- 1. noise filter --------------------------------------------------------
 check('noise: vim .registers ENOENT filtered', noiseError(`Error: ENOENT: no such file or directory, open '...globalStorage\\vscodevim.vim\\.registers'`));
 check('noise: a project crash signature is NOT noise', !noiseError(`TypeError: Cannot read properties of undefined (reading 'match')`));
 check('noise: an XML parse error is NOT noise', !noiseError(`Error: Invalid attribute name`));
+check('noise: extension-host shutdown "Canceled: Canceled" is noise', noiseError('Canceled: Canceled'));
+check('noise: "Error: Canceled" and "Cancelled: Cancelled" are noise', noiseError('Error: Canceled') && noiseError('Cancelled: Cancelled'));
+check('noise: an unrelated cancellation mention still is NOT noise', !noiseError('Error: could not cancel the build task'));
+{
+  const lines = errorLinesFromExthost(EXTHOST_CANCELED);
+  check('extract: the shutdown Canceled entry and its stack are dropped', lines.length === 0, JSON.stringify(lines));
+  const mixed = errorLinesFromExthost(`${EXTHOST_CANCELED}\n2026-12-01 09:00:01.000 [error] TypeError: Cannot read properties of undefined (reading 'match')`);
+  check('extract: a real crash next to the Canceled noise still surfaces', mixed.length === 1 && mixed[0].includes(`reading 'match'`), JSON.stringify(mixed));
+}
 
 // ---- 2. error-line extraction ----------------------------------------------
 {
@@ -86,6 +106,23 @@ check('verdict: make error output → parsed', mrsValidateVerdict({ mainLog: MAI
 }
 check('verdict: no evidence at all → inconclusive', mrsValidateVerdict({ mainLog: '' }).verdict === 'inconclusive');
 check('verdict: empty input safe', mrsValidateVerdict({}).verdict === 'inconclusive');
+{
+  // the extension host's shutdown path writes `Canceled: Canceled` into
+  // exthost.log — a finished/timed-out run must not read as rejected
+  const r = mrsValidateVerdict({ mainLog: '', exthostLog: EXTHOST_CANCELED, timedOut: true });
+  check('verdict: shutdown Canceled noise + timeout → inconclusive (not rejected)', r.verdict === 'inconclusive' && r.timedOut === true, JSON.stringify(r));
+  const finishedRun = mrsValidateVerdict({ mainLog: '', exthostLog: EXTHOST_CANCELED });
+  check(
+    'build semantics: shutdown Canceled is never rejected/crashed',
+    mrsBuildResult('build', r) === 'no-result' &&
+      mrsBuildResult('clean', r) === 'no-result' && // timed out
+      mrsBuildResult('build', finishedRun) === 'no-result' &&
+      mrsBuildResult('clean', finishedRun) === 'ok',
+    JSON.stringify({ timedOut: [mrsBuildResult('build', r), mrsBuildResult('clean', r)], finished: [mrsBuildResult('build', finishedRun), mrsBuildResult('clean', finishedRun)] })
+  );
+  const finished = mrsValidateVerdict({ mainLog: MAIN_BUILT, exthostLog: EXTHOST_CANCELED });
+  check('verdict: shutdown Canceled beside a finished build stays built', finished.verdict === 'built', JSON.stringify(finished));
+}
 
 // ---- 5. build-with-MRS semantics (probe 2026-11-15) ------------------------
 // compile-failure sample: Build Failed + make errors + gcc diagnostics all
@@ -120,6 +157,58 @@ const MAIN_COMPILE_FAIL = [
   // validation semantics unchanged: the same compile-failure sample PASSES
   // the legality question (parsed = accepted, code bad)
   check('validate semantics: compile-failure still passes legality (parsed)', failed.verdict === 'parsed');
+}
+
+// ---- 5b. MRS3 clean markers (round16 P2 #14) --------------------------------
+{
+  const cleanOk = mrsValidateVerdict({ mainLog: MAIN_CLEAN_OK });
+  check('clean verdict: "Clean Finished." → built (MRS accepted and cleaned)', cleanOk.verdict === 'built', JSON.stringify(cleanOk));
+  check('clean semantics: successful clean → ok', mrsBuildResult('clean', cleanOk) === 'ok');
+
+  // round16 follow-up: a REBUILD log carries the clean's "Clean Finished."
+  // BEFORE the build's "Build Failed." — the build failure must win, or the
+  // user sees a green "finished successfully" on a failed rebuild
+  const rebuildBoth = mrsValidateVerdict({
+    mainLog: `${MAIN_CLEAN_OK}\nmake: *** [makefile:53: all] Error 2\nBuild Failed.`,
+  });
+  check(
+    'rebuild semantics: "Clean Finished." + "Build Failed." is a compile failure, never ok',
+    rebuildBoth.buildFailed === true &&
+      mrsBuildResult('rebuild', rebuildBoth) === 'compile-failed' &&
+      mrsBuildResult('build', rebuildBoth) === 'compile-failed',
+    JSON.stringify(rebuildBoth)
+  );
+
+  const cleanFailed = mrsValidateVerdict({ mainLog: MAIN_CLEAN_FAIL });
+  check(
+    'clean verdict: make error + "Clean Failed." → parsed with the cleanFailed flag',
+    cleanFailed.verdict === 'parsed' && cleanFailed.cleanFailed === true,
+    JSON.stringify(cleanFailed)
+  );
+  check('clean semantics: "Clean Failed." is a FAILURE, never ok', mrsBuildResult('clean', cleanFailed) === 'clean-failed', mrsBuildResult('clean', cleanFailed));
+
+  const cleanOnly = mrsValidateVerdict({ mainLog: 'Clean Failed.' });
+  check('clean verdict: the bare "Clean Failed." marker is recognized', cleanOnly.verdict === 'parsed' && mrsBuildResult('clean', cleanOnly) !== 'ok', JSON.stringify(cleanOnly));
+
+  const spawnFailed = mrsValidateVerdict({ mainLog: MAIN_CLEAN_SPAWN_FAIL });
+  check(
+    'clean verdict: spawn failure + "Clean Failed." is a failure (not a quiet success)',
+    spawnFailed.verdict === 'parsed' && mrsBuildResult('clean', spawnFailed) !== 'ok',
+    JSON.stringify(spawnFailed)
+  );
+
+  // a lowercase spelling still flags the failure even if the exact marker
+  // list misses it (inconclusive must not become "clean ok")
+  const lower = mrsValidateVerdict({ mainLog: 'clean failed.' });
+  check(
+    'clean semantics: case-insensitive clean failure never reads as ok',
+    lower.verdict === 'inconclusive' && lower.cleanFailed === true && mrsBuildResult('clean', lower) !== 'ok',
+    JSON.stringify(lower)
+  );
+
+  // the deep-validation legality question is unchanged: a failed clean means
+  // MRS accepted the project, the ACTION failed
+  check('clean validate semantics: failed clean still passes legality (parsed)', cleanFailed.verdict === 'parsed');
 }
 
 // ---- 4. session-log discovery helpers ---------------------------------------

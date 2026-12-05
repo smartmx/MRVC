@@ -10,15 +10,17 @@ import * as fs from 'fs';
 import * as crypto from 'crypto';
 import { ProjectStore, MrsProject, getInstall } from './projects';
 import { ppCheckAfterApply } from './ppCheck';
-import { Cproject } from '../core/cproject';
+import { Cproject, validateBuildIdentityField } from '../core/cproject';
+import { tryAcquireLinkLock } from '../core/linkLock';
 import { switchConfiguration, addConfiguration, renameConfiguration, deleteConfiguration } from '../core/configSwitch';
 import { TemplateData, readTemplate, writeTemplate } from '../core/templateFile';
 import { ADDRESS_RE, displayTargetPath } from '../core/flash';
 import { resolveDownloadTarget } from './flash';
 import { ChipDb, chipDbRoot, scanChipDb, chipForTemplate } from '../core/chipdb';
 import { strictXmlFileError } from '../core/audit';
-import { WlinkArgs, WlinkOp, describeResult, runWlinkOp } from '../core/wlink';
+import { WlinkArgs, WlinkInitState, WlinkOp, describeResult, runWlinkOp } from '../core/wlink';
 import { t } from '../core/i18n';
+import { describeLinkLockFailure, linkOpActive, runLinkOperation } from './powerCycle';
 
 export type FieldType = 'bool' | 'enum' | 'string' | 'list';
 
@@ -238,9 +240,9 @@ export const FIELDS: FieldDef[] = [
   F({ key: 'postbuilddesc', page: 'buildsteps', label: 'Post-build Description', type: 'string', get: (cp) => cp.postbuildAnnounce, set: (cp, v) => cp.setBuildIdentity({ postbuildAnnounce: v }) }),
   // ---- C/C++ Build / Build Artifact ----
   F({ key: 'artifacttype', page: 'buildartifact', label: 'Artifact Type', type: 'enum', options: [['exe', 'Executable'], ['staticLib', 'Static Library']], get: (cp) => cp.artifactType, set: (cp, v) => cp.setBuildIdentity({ artifactType: v as 'exe' | 'staticLib' }) }),
-  F({ key: 'artifactname', page: 'buildartifact', label: 'Artifact name', type: 'string', get: (cp) => cp.artifactNameRaw, set: (cp, v) => cp.setBuildIdentity({ artifactName: v || '${ProjName}' }) }),
-  F({ key: 'artifactext', page: 'buildartifact', label: 'Artifact extension', type: 'string', get: (cp) => cp.artifactExtension, set: (cp, v) => cp.setBuildIdentity({ artifactExtension: v }) }),
-  F({ key: 'outprefix', page: 'buildartifact', label: 'Output prefix', type: 'string', get: (cp) => cp.outputPrefix, set: (cp, v) => cp.setBuildIdentity({ outputPrefix: v }) }),
+  F({ key: 'artifactname', page: 'buildartifact', label: 'Artifact name', type: 'string', get: (cp) => cp.artifactNameRaw, set: (cp, v) => cp.setBuildIdentity({ artifactName: v.trim() || '${ProjName}' }) }),
+  F({ key: 'artifactext', page: 'buildartifact', label: 'Artifact extension', type: 'string', get: (cp) => cp.artifactExtension, set: (cp, v) => cp.setBuildIdentity({ artifactExtension: v.trim() }) }),
+  F({ key: 'outprefix', page: 'buildartifact', label: 'Output prefix', type: 'string', get: (cp) => cp.outputPrefix, set: (cp, v) => cp.setBuildIdentity({ outputPrefix: v.trim() }) }),
 
   // ---- Optimization ----
   en('optlevel', 'opt', 'Optimization Level', 'optimization.level', [
@@ -412,7 +414,7 @@ export const FIELDS: FieldDef[] = [
   str('cppother', 'cpp.misc', 'Other compiler flags', 'cpp.compiler.other'),
 
   // ---- Assembler / Preprocessor ----
-  bool('asmpp', 'asm.pp', 'Use preprocessor (-x assembler-with-cpp)', 'assembler.usepreprocessor'),
+  bool('asmpp', 'asm.pp', 'Use preprocessor (-x assembler-with-cpp)', 'assembler.usepreprocessor', true),
   bool('asmnostdinc', 'asm.pp', 'Do not search system directories (-nostdinc)', 'assembler.nostdinc'),
   bool('asmpreonly', 'asm.pp', 'Preprocess only (-E)', 'assembler.preprocessonly'),
   list('asmdefs', 'asm.pp', 'Defined symbols (-D)', 'assembler.defs'),
@@ -617,6 +619,11 @@ export interface PathIssues {
 export function pathSyntaxProblem(value: string): { problem?: string; names: string[] } {
   const names: string[] = [];
   const stack: number[] = [];
+  /** index of the `}` that just closed a macro: a second `}` directly after
+   *  it is an unbalanced macro tail (`${a}}`), while any other `}` outside
+   *  `${...}` is a LITERAL brace — legal in a Windows file/folder name
+   *  ({gen}/inc must be accepted, round16 P3-87) */
+  let macroEnd = -1;
   for (let i = 0; i < value.length; i++) {
     if (value[i] === '$' && value[i + 1] === '{') {
       stack.push(i);
@@ -624,7 +631,14 @@ export function pathSyntaxProblem(value: string): { problem?: string; names: str
       continue;
     }
     if (value[i] === '}') {
-      if (!stack.length) return { problem: 'unexpected "}"', names };
+      if (!stack.length) {
+        // literal `}` with no open macro — accept it; only the doubled tail
+        // of an already-closed macro stays malformed. `macroEnd >= 0` is
+        // required: with the -1 sentinel a value STARTING with `}` collided
+        // with `i - 1` at i=0 and was refused (round16 follow-up).
+        if (macroEnd >= 0 && macroEnd === i - 1) return { problem: 'unexpected "}"', names };
+        continue;
+      }
       const start = stack.pop()!;
       const body = value.slice(start + 2, i);
       const name = body.split(':', 1)[0];
@@ -635,10 +649,41 @@ export function pathSyntaxProblem(value: string): { problem?: string; names: str
         return { problem: 'workspace_loc needs a path after ":"', names };
       }
       names.push(name);
+      macroEnd = i;
     }
   }
   if (stack.length) return { problem: 'unclosed "${"', names };
   return { names };
+}
+
+/** Label for a GetLinkedMCUID result. The raw id is only a TARGET-MCU answer
+ *  when the link init sequence ended 'ok': otherwise GetLinkedMCUID may
+ *  return the WCH-Link's own id (LinkE 2.23 answers 2/6, and 6 is also
+ *  CH32V30x's family id), so it must NOT be resolved through the chip
+ *  database — the page shows the raw id marked unverified instead
+ *  (round16 P3-83). `verified` lets the webview mark the field. */
+export function describeMcuQuery(
+  result: number,
+  initState: WlinkInitState | undefined,
+  chipDb: ChipDb | undefined
+): { text: string; mcuType?: string; verified: boolean } {
+  if (!(result > 0) || result >= 10000) {
+    return { text: `Linked MCU query failed (code ${result}) — check the WCH-Link connection`, verified: false };
+  }
+  if (initState !== 'ok') {
+    return {
+      text: `Linked MCU chip id: ${result} (unverified — link init ${initState ?? 'did not complete'}; this may be the WCH-Link's own id)`,
+      verified: false,
+    };
+  }
+  const mcuType = chipDb?.series.find((s) => s.id === result)?.mcuType;
+  return {
+    text: mcuType
+      ? `Linked MCU type: ${mcuType} (family id ${result})`
+      : `Linked MCU type: family id ${result} (not in the chip database)`,
+    mcuType,
+    verified: true,
+  };
 }
 
 /** Resolve one list entry against the project root for the existence check.
@@ -760,6 +805,18 @@ export function readEnum(cp: Cproject, f: FieldDef): string {
   return readEnumInfo(cp, f).value;
 }
 
+/** Shared bool decode (properties page render AND Sync page seeding): reads the
+ *  effective boolean value including model defaults (`f.def === 'true'`),
+ *  aligning `addtools.createlisting` / `addtools.printsize` with Cproject's
+ *  build model (round13 P2 #4). */
+export function readBool(cp: Cproject, f: FieldDef): boolean {
+  if (f.get) return f.get(cp) === 'true';
+  if (!f.suffix) return false;
+  if (f.suffix === 'addtools.createlisting') return cp.createListing;
+  if (f.suffix === 'addtools.printsize') return cp.printSize;
+  return cp.optionBool(f.suffix, f.def === 'true');
+}
+
 /** list fields rendered as an MRS2-style Add/Edit/Delete table, keyed to the
  *  add/edit dialog mode: 'dir'/'file' browse the project tree or the OS
  *  picker, 'ldfile' is 'file' filtered to linker scripts, 'text' is a plain
@@ -857,11 +914,12 @@ interface ConfigSession {
   renderedTpl?: Record<string, string>;
 }
 
+/** serialises WCH-Link hardware operations across ALL open Properties panels */
+let dlOpBusy = false;
+
 export class ConfigView implements vscode.Disposable {
   /** one session per open Properties panel, keyed by ProjectStore.key(root) */
   private readonly sessions = new Map<string, ConfigSession>();
-  /** serialises WCH-Link hardware operations across open Properties panels */
-  private dlOpBusy = false;
   private readonly storeSub: vscode.Disposable;
 
   constructor(
@@ -1038,7 +1096,7 @@ export class ConfigView implements vscode.Disposable {
         // row's content fingerprint: an external reorder (another window /
         // MCP setActive) moves rows between render and click — identity, not
         // position, decides which configuration is acted on
-        const freshFps = Cproject.load(project.root).configurationFingerprints();
+        const freshFps = Cproject.load(project.root, { repairProject: false }).configurationFingerprints();
         const resolvedIndex = this.resolveRowIndex(freshFps, m.index ?? 0, m.fp, 'switch');
         const res = switchConfiguration(project.root, m.name, resolvedIndex);
         project.reload();
@@ -1068,12 +1126,12 @@ export class ConfigView implements vscode.Disposable {
       try {
         // (review round2 P2) the SAME staleness resolution as switchConfig:
         // address the acted row by its rendered content fingerprint
-        const freshFpsMg = Cproject.load(project.root).configurationFingerprints();
+        const freshFpsMg = Cproject.load(project.root, { repairProject: false }).configurationFingerprints();
         if (m.command === 'addConfig') {
           if (!m.name?.trim()) throw new Error('Name is required.');
           // the Copy-from dropdown reports a ROW; pass the name AND the index
           // so two same-named source rows resolve to the clicked one
-          const names = Cproject.load(project.root).configurationNames;
+          const names = Cproject.load(project.root, { repairProject: false }).configurationNames;
           const srcRaw =
             typeof m.copyFromIndex === 'number' && m.copyFromIndex >= 0 && m.copyFromIndex < names.length
               ? m.copyFromIndex
@@ -1174,6 +1232,12 @@ export class ConfigView implements vscode.Disposable {
         }
         if (tplDirty) writeTemplate(project.root, tpl);
         project.reload();
+        // the .template may now carry a different chip identity — refresh
+        // the hardware context (chip id + support mask) the operation
+        // buttons captured at render time (round16 P3-85)
+        if (session.dlChipDb) {
+          this.post(session, { command: 'dlCtx', ctx: this.dlChipContext(project, session.dlChipDb) });
+        }
         // (review round4 P1 + round5 P1) the baseline and the savedDl payload
         // both use the DISPLAY model (missing boolean keys are 'false'):
         // after the write the panel SHOWS the disk truth — a stale checkbox
@@ -1217,23 +1281,33 @@ export class ConfigView implements vscode.Disposable {
       // one physical WCH-Link probe + one 32-bit PowerShell bridge — serialize
       // hardware ops across ALL open Properties panels (review: two panels
       // issuing Query/Erase concurrently would collide on the USB device)
-      if (this.dlOpBusy) {
-        this.post(session, { command: 'dlLog', text: 'Another WCH-Link operation is already in progress. Please wait.' });
+      if (dlOpBusy || linkOpActive()) {
+        this.post(session, { command: 'dlLog', text: t('linkOpBusy') });
         return;
       }
-      this.dlOpBusy = true;
-      void runWlinkOp(install, op, args)
+      const lock = tryAcquireLinkLock({ owner: `vscode:dlOp:${op}` });
+      if (!lock.acquired) {
+        this.post(session, { command: 'dlLog', text: describeLinkLockFailure(lock).message });
+        return;
+      }
+      dlOpBusy = true;
+      void runLinkOperation(() => runWlinkOp(install, op, args))
         .then((r) => {
           let text = describeResult(op, r);
           let mcuType: string | undefined;
+          let mcuVerified: boolean | undefined;
           // the queryMcuId result is an SDK SERIES id — resolve the MRS-parity
           // display name (flash.json type, e.g. 6 -> CH32V30x) from the chip db
-          // (round: remote panel showed the raw id while MRS2 showed CH32V30x)
+          // (round: remote panel showed the raw id while MRS2 showed CH32V30x).
+          // Only an 'ok' init makes the id a TARGET answer; any other state
+          // keeps the raw id and says it is unverified (round16 P3-83).
           if (op === 'queryMcuId' && r.result !== undefined) {
-            mcuType = session.dlChipDb?.series.find((s2) => s2.id === r.result)?.mcuType;
-            if (mcuType) text = `Linked MCU type: ${mcuType} (family id ${r.result})`;
+            const mcu = describeMcuQuery(r.result, r.initState, session.dlChipDb);
+            text = mcu.text;
+            mcuType = mcu.mcuType;
+            mcuVerified = mcu.verified;
           }
-          this.post(session, { command: 'dlLog', text, op, result: r.result, mcuType });
+          this.post(session, { command: 'dlLog', text, op, result: r.result, mcuType, mcuVerified });
         }, (e) => {
           // the bridge resolves refusals as structured results; a rejection here
           // is an unexpected failure — surface it in the log instead of an
@@ -1241,7 +1315,8 @@ export class ConfigView implements vscode.Disposable {
           this.post(session, { command: 'dlLog', text: t('dlOpFailed', e instanceof Error ? e.message : String(e)) });
         })
         .finally(() => {
-          this.dlOpBusy = false;
+          dlOpBusy = false;
+          lock.handle.release();
         });
       return;
     }
@@ -1345,6 +1420,24 @@ export class ConfigView implements vscode.Disposable {
           }
           return;
         }
+        // Validate edited build identity fields before persisting any writes
+        const identityRules: Array<[string, 'artifactName' | 'artifactExtension' | 'outputPrefix', boolean]> = [
+          ['artifactname', 'artifactName', false],
+          ['artifactext', 'artifactExtension', true],
+          ['outprefix', 'outputPrefix', true],
+        ];
+        for (const [key, fieldName, allowEmpty] of identityRules) {
+          const raw = m.values[key];
+          if (raw === undefined) continue;
+          const initialVal = session.initial.get(key);
+          if (initialVal !== undefined && raw === initialVal) continue;
+          const effective = key === 'artifactname' ? raw.trim() || '${ProjName}' : raw;
+          const err = validateBuildIdentityField(fieldName, effective, {
+            allowEmpty,
+            allowProjNameMacro: key === 'artifactname',
+          });
+          if (err) throw new Error(err);
+        }
         // .template fields first (chip identity / download address), batched
         // into one read-modify-write; the address is validated like the flash
         // code does, so a bad value aborts the whole save before any write
@@ -1417,12 +1510,34 @@ export class ConfigView implements vscode.Disposable {
           }
         }
         cp.save();
+        // (round16 P3-28) outputPrefix lives on the C/C++ linker <tool>; a
+        // minimal .cproject without one has nowhere to store it and
+        // setBuildIdentity silently no-ops. Re-read the PERSISTED value and
+        // fail the Apply for this field instead of reporting "Saved" and
+        // re-baselining the unsaved value (a second Apply would then skip it).
+        const postedPrefix = m.values['outprefix'];
+        const prefixAttempted =
+          postedPrefix !== undefined &&
+          (session.initial.get('outprefix') === undefined || postedPrefix !== session.initial.get('outprefix'));
+        const prefixProblem =
+          prefixAttempted && Cproject.load(project.root).outputPrefix !== (postedPrefix ?? '').trim()
+            ? 'the .cproject carries no C/C++ linker <tool> element to hold outputPrefix — the value was not saved; Apply again after the toolchain block exists'
+            : undefined;
         // the page and the disk agree now — re-baseline so a second Apply
         // with no further edits writes nothing
         for (const f of FIELDS) {
           const v = m.values[f.key];
           if (v === undefined) continue;
-          session.initial.set(f.key, f.tplKey ? v.trim() : v);
+          // the failed outputPrefix write stays un-baselined, so the next
+          // Apply sees the posted value as an edit and retries it
+          if (f.key === 'outprefix' && prefixProblem) continue;
+          const baseVal =
+            f.key === 'artifactname'
+              ? v.trim() || '${ProjName}'
+              : f.key === 'artifactext' || f.key === 'outprefix' || f.tplKey
+                ? v.trim()
+                : v;
+          session.initial.set(f.key, baseVal);
         }
         // the config's CONTENT changed with this write — re-base the
         // identity fingerprint onto the just-saved configuration, or the
@@ -1430,6 +1545,19 @@ export class ConfigView implements vscode.Disposable {
         // switch and refuse (round2 P2 gate calibration)
         session.renderedConfigFp = cp.activeConfigurationFingerprint();
         project.reload();
+        // the Chip page may have changed Series / MCU / Mcu Type — refresh
+        // the Download Settings hardware context (chip id + support mask)
+        // the buttons captured at render time (round16 P3-85)
+        if (session.dlChipDb) {
+          this.post(session, { command: 'dlCtx', ctx: this.dlChipContext(project, session.dlChipDb) });
+        }
+        if (prefixProblem) {
+          // other fields are on disk, but this Apply is not a success: report
+          // it and do NOT run the download-settings chain ('saved' would make
+          // the page flash "Saved" and re-baseline its dirty snapshot)
+          vscode.window.showErrorMessage(t('propertiesSaveFailed', prefixProblem));
+          return;
+        }
         this.post(session, { command: 'saved' });
         vscode.window.showInformationMessage(t('propertiesSaved', path.basename(project.root)));
         // preprocessor consistency (0.3.3, THE one trigger per user decision):
@@ -1451,10 +1579,18 @@ export class ConfigView implements vscode.Disposable {
    * `rel` must stay inside the project root (defence in depth) */
   private listImmediate(root: string, rel: string, kind: 'dir' | 'file', buildDirName: string): Array<{ name: string; rel: string }> {
     const SKIP = new Set(['.settings', '.vscode', '.mrs', 'CMakeFiles']);
-    // normalise and contain: no ../ escapes out of the project root
-    const safeRel = path.normalize(rel || '').replace(/^([/\\])+/, '');
-    if (safeRel === '..' || safeRel.startsWith(`..${path.sep}`)) return [];
-    const abs = path.resolve(root, safeRel);
+    // Split on BOTH separators and hand every rel back with POSIX '/' only:
+    // the webview addresses tree nodes by the rel we return (data-parent /
+    // checkbox value / stored include path), while path.normalize turned
+    // `a/b` into `a\b` on Windows — the third-level lookup then never
+    // matched and deep folders could not expand (round16 P3-84). '..'
+    // segments are refused outright, so no rel escapes the project root.
+    const parts = (rel || '')
+      .split(/[/\\]+/)
+      .filter((p) => p && p !== '.');
+    if (parts.includes('..')) return [];
+    const safeRel = parts.join('/');
+    const abs = path.resolve(root, ...parts);
     if (!abs.startsWith(path.resolve(root) + path.sep) && abs !== path.resolve(root)) return [];
     let entries: fs.Dirent[];
     try {
@@ -1474,6 +1610,42 @@ export class ConfigView implements vscode.Disposable {
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  /** The chip identity the Download Settings hardware controls act on: the
+   *  EFFECTIVE flash control resolved from the CURRENT .template, plus the
+   *  per-chip support bits that disable the operation buttons (MRS2's mask).
+   *  Re-posted after Apply as a fresh DL_CTX so a Series / MCU / Mcu Type
+   *  change takes effect without a full page re-render (round16 P3-85). */
+  private dlChipContext(
+    project: MrsProject,
+    chipDb: ChipDb
+  ): {
+    chipId: number;
+    series: string;
+    sdkOk: boolean;
+    mcuType: string;
+    support: { readProtectOpts: boolean; memoryAssign: boolean; eraseCodeFlash: boolean; spiPrintf: boolean };
+  } {
+    // MRS2's own fallback chain (Series -> Mcu Type -> MCU) plus the
+    // flash.json per-model "special" override — shared with the download
+    // target-chip guard in src/vscode/flash.ts. The hardware controls use the
+    // EFFECTIVE flash control (id/type/support), exactly what MRS2 passes to
+    // MRSFunc_* for this project (CH32V203CCT runs on CH32V205's control).
+    const chip = chipForTemplate(chipDb, project.template.values) ?? null;
+    const sup = chip?.support;
+    return {
+      chipId: chip?.id ?? 0,
+      series: chip?.series?.name ?? '',
+      sdkOk: chipDb.available,
+      mcuType: project.template.values['Mcu Type'] ?? '',
+      support: {
+        readProtectOpts: sup?.readProtectOpts === true,
+        memoryAssign: sup?.memoryAssign === true,
+        eraseCodeFlash: sup?.eraseCodeFlash === true,
+        spiPrintf: sup?.spiPrintf === true,
+      },
+    };
+  }
+
   /** Download Settings page (MRS2 mirror): Operations (WCH-Link hardware
    * actions through the 32-bit PowerShell bridge) + Download Parameters
    * (persisted to .template, MRS2-compatible keys) */
@@ -1489,24 +1661,12 @@ export class ConfigView implements vscode.Disposable {
     // still requires an explicit edit (or the download-time repair dialog).
     const storedTarget = tpl['Target Path'] ?? '';
     const effectiveTarget = displayTargetPath(project.root, resolveDownloadTarget(project)) || storedTarget;
-    // MRS2's own fallback chain (Series -> Mcu Type -> MCU) plus the
-    // flash.json per-model "special" override — shared with the download
-    // target-chip guard in src/vscode/flash.ts. The hard-ware controls use the
-    // EFFECTIVE flash control (id/type/support), exactly what MRS2 passes to
-    // MRSFunc_* for this project (CH32V203CCT runs on CH32V205's control).
-    const chip = chipForTemplate(chipDb, tpl) ?? null;
-    const series = chip?.series ?? null;
-    const sup = chip?.support;
     const has = (k?: boolean) => (k === true ? '' : ' disabled');
     // same display model as the save diff (round6 P1-C): a missing key and
     // an explicit 'false' both render unchecked
     const chk = (v: string | undefined) => (isOn(v) ? ' checked' : '');
-    const rptOn = sup?.readProtectOpts === true;
-    const ctx = {
-      chipId: chip?.id ?? 0,
-      series: series?.name ?? '',
-      sdkOk: chipDb.available,
-    };
+    const ctx = this.dlChipContext(project, chipDb);
+    const rptOn = ctx.support.readProtectOpts;
     return `
 <div class="dlwrap">
   <fieldset class="dlops"><legend>Operations</legend>
@@ -1518,8 +1678,8 @@ export class ConfigView implements vscode.Disposable {
     </div>
     <div class="dlrow"><label>Linked MCU Type:</label><input type="text" id="dl-mcuid" readonly><button type="button" data-dlop="queryMcuId">Query</button></div>
     <div class="dlrow"><label>Debugger Target Mode:</label><select id="dl-tgtmode"><option value="0">RISC-V</option><option value="1">ARM</option></select><button type="button" data-dlquery="linktype">Query</button><button type="button" data-dlop="applyLinkType">Apply</button></div>
-    <div class="dlrow"><label>MCU Memory Assign:</label><select id="dl-mem"></select><button type="button" data-dlop="getMemType"${has(sup?.memoryAssign)}>Query</button><button type="button" data-dlop="setMemType"${has(sup?.memoryAssign)}>Apply</button></div>
-    <div class="dlrow"><label>Erase Code Flash:</label><select id="dl-erase"><option value="0">By Pin NRST</option><option value="1">By Power off</option></select><button type="button" data-dlop="clearCodeFlash"${has(sup?.eraseCodeFlash)}>Apply</button></div>
+    <div class="dlrow"><label>MCU Memory Assign:</label><select id="dl-mem"></select><button type="button" data-dlop="getMemType"${has(ctx.support.memoryAssign)}>Query</button><button type="button" data-dlop="setMemType"${has(ctx.support.memoryAssign)}>Apply</button></div>
+    <div class="dlrow"><label>Erase Code Flash:</label><select id="dl-erase"><option value="0">By Pin NRST</option><option value="1">By Power off</option></select><button type="button" data-dlop="clearCodeFlash"${has(ctx.support.eraseCodeFlash)}>Apply</button></div>
     <div class="dlrow"><label>Operation Record:</label></div>
     <textarea id="dl-log" readonly rows="7"></textarea>
   </fieldset>
@@ -1536,14 +1696,14 @@ export class ConfigView implements vscode.Disposable {
       <label><input type="checkbox" data-dlkey="program"${chk(tpl['Program'])}> Program</label>
       <label><input type="checkbox" data-dlkey="verify"${chk(tpl['Verify'])}> Verify</label>
       <label><input type="checkbox" data-dlkey="reset"${chk(tpl['Reset'])}> Reset and Run</label>
-      <label><input type="checkbox" data-dlkey="sdiPrintf"${has(sup?.spiPrintf)}${chk(tpl['SDIPrintf'])}> Enable SDI Printf</label>
+      <label><input type="checkbox" data-dlkey="sdiPrintf"${has(ctx.support.spiPrintf)}${chk(tpl['SDIPrintf'])}> Enable SDI Printf</label>
       <label><input type="checkbox" data-dlkey="disableCodeProtect"${has(rptOn)}${chk(tpl['Disable Code-Protect'])}> Disable Code-Protect</label>
-      <label><input type="checkbox" data-dlkey="clearCodeFlash"${has(sup?.eraseCodeFlash)}${chk(tpl['Clear CodeFlash'])}> Clear CodeFlash</label>
-      <label><input type="checkbox" data-dlkey="disablePower"${has(sup?.eraseCodeFlash)}${chk(tpl['Disable Power Output'])}> Disable Power Output</label>
+      <label><input type="checkbox" data-dlkey="clearCodeFlash"${has(ctx.support.eraseCodeFlash)}${chk(tpl['Clear CodeFlash'])}> Clear CodeFlash</label>
+      <label><input type="checkbox" data-dlkey="disablePower"${has(ctx.support.eraseCodeFlash)}${chk(tpl['Disable Power Output'])}> Disable Power Output</label>
     </div>
   </fieldset>
 </div>
-<script nonce="${nonce}">const DL_CTX = ${jsonForScript(ctx)};</script>`;
+<script nonce="${nonce}">let DL_CTX = ${jsonForScript(ctx)};</script>`;
   }
 
   private fieldHtml(cp: Cproject, f: FieldDef, initial: Map<string, string>, tplData?: TemplateData): string {
@@ -1558,7 +1718,7 @@ export class ConfigView implements vscode.Disposable {
     if (f.get) {
       value = f.get(cp);
     } else {
-      value = f.type === 'bool' || f.type === 'enum' ? readEnum(cp, f) : '';
+      value = f.type === 'bool' ? (readBool(cp, f) ? 'true' : 'false') : f.type === 'enum' ? readEnum(cp, f) : '';
     }
     // diff baseline for Apply (bool normalized to the checkbox's 1/0)
     initial.set(f.key, f.type === 'bool' ? (value === 'true' ? '1' : '0') : value);
@@ -1694,6 +1854,8 @@ body { font-family: var(--vscode-font-family); font-size: 13px; color: var(--vsc
 #head #cfgmanage { flex: none; padding: 2px 8px; }
 #cfgmodal { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: center; justify-content: center; z-index: 11; }
 #cfgmodal[hidden] { display: none; }
+#confirmdlg { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: center; justify-content: center; z-index: 12; }
+#confirmdlg[hidden] { display: none; }
 #cfgmodal .mbox { width: 560px; }
 .cfglist { border: 1px solid var(--vscode-editorWidget-border); max-height: 260px; overflow: auto; margin: 8px 0; }
 .cfgnote { margin: 8px 0 0; padding: 6px 8px; border-left: 3px solid var(--vscode-editorWarning-foreground); background: var(--vscode-inputValidation-warningBackground); color: var(--vscode-foreground); font-size: 12px; line-height: 1.45; }
@@ -1822,6 +1984,13 @@ button.secondary { background: var(--vscode-button-secondaryBackground); color: 
     <div class="mbtns"><button type="button" id="cfgclose">Close</button></div>
   </div>
 </div>
+<div id="confirmdlg" hidden>
+  <div class="mbox">
+    <div class="mhead">Unsaved changes</div>
+    <div class="mrow" id="confirmdmsg"></div>
+    <div class="mbtns"><button type="button" id="confirmdok">Discard Changes</button><button type="button" id="confirmdcancel" class="secondary">Cancel</button></div>
+  </div>
+</div>
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 const PROJ_ROOT = ${jsonForScript(project.root)};
@@ -1890,7 +2059,37 @@ document.getElementById('apply').addEventListener('click', () => {
 // switch right after Apply never asks about edits that are already on disk.
 let pristine = JSON.stringify([collectFormValues(), collectDl()]);
 const pageDirty = () => JSON.stringify([collectFormValues(), collectDl()]) !== pristine;
-const confirmDiscard = (message) => !pageDirty() || confirm(message);
+// In-page promise confirmation for the dirty-page discard flow. VS Code
+// sandboxes webview iframes WITHOUT allow-modals, so the native confirm
+// never shows a dialog there and simply returns false — every switch/Manage
+// action silently died on a dirty page (round16 P2-7). This overlay resolves
+// true when the page is clean (nothing to lose) or the user confirms, false
+// on Cancel/Escape.
+let confirmResolve = null;
+const confirmDlg = document.getElementById('confirmdlg');
+const confirmMsgEl = document.getElementById('confirmdmsg');
+function confirmDiscard(message) {
+  if (!pageDirty()) return Promise.resolve(true);
+  if (confirmResolve) confirmResolve(false); // a newer request supersedes
+  return new Promise((resolve) => {
+    confirmResolve = resolve;
+    confirmMsgEl.textContent = message;
+    confirmDlg.hidden = false;
+    document.getElementById('confirmdok').focus();
+  });
+}
+function settleConfirm(ok) {
+  if (!confirmResolve) return;
+  const done = confirmResolve;
+  confirmResolve = null;
+  confirmDlg.hidden = true;
+  done(ok);
+}
+document.getElementById('confirmdok').addEventListener('click', () => settleConfirm(true));
+document.getElementById('confirmdcancel').addEventListener('click', () => settleConfirm(false));
+confirmDlg.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') settleConfirm(false);
+});
 const rebaseAndFlash = () => {
   pristine = JSON.stringify([collectFormValues(), collectDl()]);
   const s = document.getElementById('status');
@@ -1902,7 +2101,7 @@ const rebaseAndFlash = () => {
 // so a dirty page asks first
 const cfgSel = document.getElementById('cfgsel');
 if (cfgSel) {
-  cfgSel.addEventListener('change', () => {
+  cfgSel.addEventListener('change', async () => {
     const cur = cfgSel.dataset.cur;
     const next = cfgSel.value;
     // with duplicate names both options carry the same value — the option's
@@ -1910,7 +2109,7 @@ if (cfgSel) {
     // the message and the core resolves the row by index
     const nextIndex = cfgSel.selectedIndex;
     if (!next || (next === cur && nextIndex === 0)) return;
-    if (!confirmDiscard('Switch configuration? Unapplied changes on this page will be lost.')) {
+    if (!(await confirmDiscard('Switch configuration? Unapplied changes on this page will be lost.'))) {
       cfgSel.value = cur;
       return;
     }
@@ -1951,6 +2150,8 @@ if (cfgModal) {
     return false;
   };
   const selectedName = () => (selected === null ? undefined : rowAt(selected)?.dataset.name);
+  // every Manage action awaits the in-page confirmation overlay (a promise):
+  // the native confirm is a no-op in the sandboxed webview (round16 P2-7)
   const manageDiscardOk = () => confirmDiscard('Unapplied changes on this page will be lost. Continue?');
   document.getElementById('cfgmanage').addEventListener('click', () => {
     cfgErr.textContent = '';
@@ -1969,26 +2170,26 @@ if (cfgModal) {
   const rowFp = (i) => rowAt(i)?.dataset.fp;
   rows().forEach((row) => {
     row.addEventListener('click', () => selectIndex(Number(row.dataset.index)));
-    row.addEventListener('dblclick', () => {
+    row.addEventListener('dblclick', async () => {
       const i = Number(row.dataset.index);
       if (i === activeIndex()) return;
-      if (!manageDiscardOk()) return;
+      if (!(await manageDiscardOk())) return;
       vscode.postMessage({ command: 'switchConfig', name: row.dataset.name, index: i, fp: row.dataset.fp });
     });
   });
-  document.getElementById('cfgadd').addEventListener('click', () => {
+  document.getElementById('cfgadd').addEventListener('click', async () => {
     cfgErr.textContent = '';
     const name = cfgNameInput.value.trim();
     if (!name) {
       cfgErr.textContent = 'Name is required.';
       return;
     }
-    if (!manageDiscardOk()) return;
+    if (!(await manageDiscardOk())) return;
     // the copy source travels as an INDEX plus its fingerprint (same
     // duplicate-name / stale-reorder reason)
     vscode.postMessage({ command: 'addConfig', name, copyFromIndex: Number(cfgSource.value), copyFromFp: rowFp(Number(cfgSource.value)) });
   });
-  document.getElementById('cfgrename').addEventListener('click', () => {
+  document.getElementById('cfgrename').addEventListener('click', async () => {
     cfgErr.textContent = '';
     if (!needSelection()) return;
     const newName = cfgNameInput.value.trim();
@@ -1996,20 +2197,20 @@ if (cfgModal) {
       cfgErr.textContent = 'Name is required.';
       return;
     }
-    if (!manageDiscardOk()) return;
+    if (!(await manageDiscardOk())) return;
     vscode.postMessage({ command: 'renameConfig', name: selectedName(), index: selected, newName, fp: rowFp(selected) });
   });
-  document.getElementById('cfgdel').addEventListener('click', () => {
+  document.getElementById('cfgdel').addEventListener('click', async () => {
     cfgErr.textContent = '';
     if (!needSelection()) return;
-    if (!manageDiscardOk()) return;
+    if (!(await manageDiscardOk())) return;
     vscode.postMessage({ command: 'deleteConfig', name: selectedName(), index: selected, fp: rowFp(selected) });
   });
-  document.getElementById('cfgactive').addEventListener('click', () => {
+  document.getElementById('cfgactive').addEventListener('click', async () => {
     cfgErr.textContent = '';
     if (!needSelection()) return;
     if (selected === activeIndex()) return;
-    if (!manageDiscardOk()) return;
+    if (!(await manageDiscardOk())) return;
     vscode.postMessage({ command: 'switchConfig', name: selectedName(), index: selected, fp: rowFp(selected) });
   });
 }
@@ -2073,6 +2274,9 @@ window.addEventListener('message', (e) => {
   }
   if (e.data.command === 'dirTree') fillTreeLevel(e.data.path ?? '', e.data.dirs ?? [], e.data.files ?? []);
   if (e.data.command === 'pickedPath') document.getElementById('mpath').value = e.data.path;
+  // a chip-identity change was saved — refresh DL_CTX (buttons act on the
+  // new chip id + support mask) and the read-only MCU Type display
+  if (e.data.command === 'dlCtx' && e.data.ctx) applyDlCtx(e.data.ctx);
   if (e.data.command === 'dlLog') {
     dlLog(e.data.text);
     // Memory Assign: the DLL encodes group (tens, 1-6 -> A-F) and option
@@ -2087,12 +2291,17 @@ window.addEventListener('message', (e) => {
         sel.selectedIndex = idx < opts.length ? idx : 0;
       }
     }
-    // Linked MCU Type: the query result is an SDK series id — the extension
-    // resolves the flash.json type name (CH32V30x) and fills the field
-    // (MRS2 parity: the field shows the type, not the raw family id)
+    // Linked MCU Type: only a link-init-verified query result may be
+    // resolved to a chip-db family name; an unverified id (the link may
+    // answer its OWN id) is shown raw and marked as such (round16 P3-83)
     if (e.data.op === 'queryMcuId') {
       const f = document.getElementById('dl-mcuid');
-      if (f) f.value = e.data.mcuType ?? '';
+      if (f) {
+        const raw = e.data.result;
+        if (e.data.mcuType) f.value = e.data.mcuType;
+        else if (typeof raw === 'number' && raw > 0 && raw < 10000) f.value = String(raw) + (e.data.mcuVerified === true ? '' : ' (unverified)');
+        else f.value = '';
+      }
     }
   }
   if (e.data.command === 'pickedTarget') {
@@ -2111,6 +2320,33 @@ const MEM_GROUPS = {
   6: ['512 ROM + 200K RAM', '576 ROM + 136K RAM'],
 };
 function dlEl(id) { return document.getElementById(id); }
+// refresh the chip identity / support mask the hardware buttons captured at
+// render time — the host re-posts this after an Apply that changed Series /
+// MCU / Mcu Type (round16 P3-85)
+function applyDlCtx(ctx) {
+  DL_CTX = ctx;
+  const sup = ctx.support || {};
+  const dis = (sel, disabled) => document.querySelectorAll(sel).forEach((el) => { el.disabled = disabled; });
+  // read-protection operations need the chip's RPT option; Disable Debug is
+  // the inverse (only allowed while read protection is OFF)
+  dis('[data-dlop="queryRpt"], [data-dlop="enableRpt"], [data-dlop="disableRpt"]', !sup.readProtectOpts);
+  dis('[data-dlop="disableDbg"]', !!sup.readProtectOpts);
+  dis('[data-dlop="getMemType"], [data-dlop="setMemType"]', !sup.memoryAssign);
+  dis('[data-dlop="clearCodeFlash"]', !sup.eraseCodeFlash);
+  const chk = (key, disabled) => {
+    const el = document.querySelector('[data-dlkey="' + key + '"]');
+    if (el) el.disabled = disabled;
+  };
+  chk('sdiPrintf', !sup.spiPrintf);
+  chk('disableCodeProtect', !sup.readProtectOpts);
+  chk('clearCodeFlash', !sup.eraseCodeFlash);
+  chk('disablePower', !sup.eraseCodeFlash);
+  const typeEl = dlEl('dl-mcutype');
+  if (typeEl && typeof ctx.mcuType === 'string') typeEl.value = ctx.mcuType;
+  // a previous query result described the OLD chip identity
+  const idEl = dlEl('dl-mcuid');
+  if (idEl) idEl.value = '';
+}
 function dlLog(text) {
   const box = dlEl('dl-log');
   if (!box) return;
@@ -2119,9 +2355,12 @@ function dlLog(text) {
 }
 document.querySelectorAll('[data-dlop]').forEach((b) => b.addEventListener('click', () => {
   if (typeof DL_CTX === 'undefined' || !DL_CTX.sdkOk) { dlLog('MRS2 SDK component not found — WCH-Link operations unavailable.'); return; }
-  if (!DL_CTX.chipId) { dlLog('Unknown chip series — pick the chip in the Chip / Target page first.'); return; }
   const op = b.dataset.dlop;
   if (op === 'applyLinkType') { dlLog('Debugger target mode switching is handled by WCH-LinkUtility (it flashes a different link firmware).'); return; }
+  // queryMcuId is the ONE hardware op that needs no chip identity: it is how
+  // the user identifies the connected MCU while Series / MCU are still empty
+  // (the host's runWlinkOp skips SetTargetChip for it — round16 P3-86)
+  if (op !== 'queryMcuId' && !DL_CTX.chipId) { dlLog('Unknown chip series — pick the chip in the Chip / Target page first.'); return; }
   vscode.postMessage({
     command: 'dlOp', op,
     chipId: DL_CTX.chipId,
@@ -2253,8 +2492,18 @@ function resetTree() {
   mtree.innerHTML = nodeHtml(PROJ_NAME, '', true, 0);
   vscode.postMessage({ command: 'listDir', path: '', mode: treeMode });
 }
+function kidsOf(rel) {
+  // dataset comparison, not a CSS attribute selector: rels are POSIX paths
+  // and folder names may carry quotes/braces that would need selector
+  // escaping — a failed lookup silently stopped the tree at depth 2
+  // (round16 P3-84)
+  for (const k of mtree.querySelectorAll('.mtkids')) {
+    if (k.dataset.parent === rel) return k;
+  }
+  return null;
+}
 function fillTreeLevel(parent, dirs, files) {
-  const kids = mtree.querySelector('.mtkids[data-parent="' + parent + '"]');
+  const kids = kidsOf(parent);
   if (!kids) return;
   const depth = parent ? parent.split('/').length : 0;
   kids.innerHTML = dirs.map((d) => nodeHtml(d.name, d.rel, true, depth)).join('')
@@ -2264,7 +2513,7 @@ mtree.addEventListener('click', (e) => {
   const ar = e.target.closest('.tarrow');
   if (ar && !ar.classList.contains('tleaf')) {
     const rel = ar.dataset.rel;
-    const kids = mtree.querySelector('.mtkids[data-parent="' + rel + '"]');
+    const kids = kidsOf(rel);
     if (!kids) return;
     if (kids.hidden) {
       kids.hidden = false;
@@ -2346,7 +2595,10 @@ document.getElementById('mok').addEventListener('click', () => {
             v = '\${workspace_loc:/\${ProjName}/' + norm.slice(rootN.length + 1) + '}';
           }
         } else if (!v.startsWith('$')) {
-          v = '\${workspace_loc:/\${ProjName}/' + v.replace(/^[\\/]+/, '') + '}';
+          // project-relative pick: store CDT's POSIX spelling — a typed
+          // path with backslashes must not land in .cproject as a
+          // mixed-separator path (round16 P3-84)
+          v = '\${workspace_loc:/\${ProjName}/' + v.replace(/^[\\\\/]+/, '').replace(/[\\\\/]+/g, '/') + '}';
         }
       }
     }

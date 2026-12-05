@@ -19,6 +19,7 @@ import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 
 const require = createRequire(import.meta.url);
+const testEnv = require('./test-env.js');
 const here = path.dirname(fileURLToPath(import.meta.url));
 const outCore = path.join(here, '..', 'out', 'core');
 
@@ -26,18 +27,19 @@ const { Cproject } = require(path.join(outCore, 'cproject.js'));
 const { readProjectFile, linkedFolderMap } = require(path.join(outCore, 'projectFile.js'));
 const { generateMakefiles } = require(path.join(outCore, 'makefile.js'));
 
-// baseline root: the local .goldens/ tree already records which EVT the
-// goldens came from (ch587-* names); fall back to TEST copy then F: EVT
+// baseline root from the shared environment contract; explicit project args
+// still override it entirely (a machine with only a partial tree can run a
+// subset). Without either, the tool SKIPs.
 const GOLDENS = path.join(here, '..', '.goldens');
 const goldensMarker = fs.existsSync(GOLDENS) ? fs.readdirSync(GOLDENS).join(',') : '';
 
-const EVT = [
-  'E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM',
-  'F:/CH585/EVT/V1_2/EXAM',
-].find((r) => fs.existsSync(r)) ?? 'F:/CH585/EVT/V1_2/EXAM';
-const defaults = [path.join(EVT, 'FreeRTOS'), path.join(EVT, 'HarmonyOS'), path.join(EVT, 'NFCA', 'PCD', 'MifareClassic')];
-
+const EVT = testEnv.evtRoot('CH585');
 const argProjects = process.argv.slice(2).filter((a) => !a.startsWith('--'));
+if (!EVT && !argProjects.length) {
+  console.log('SKIP  golden-check: no CH585 EVT tree (set MRVC_TEST_EVT_ROOT or pass project paths)');
+  process.exit(0);
+}
+const defaults = EVT ? [path.join(EVT, 'FreeRTOS'), path.join(EVT, 'HarmonyOS'), path.join(EVT, 'NFCA', 'PCD', 'MifareClassic')] : [];
 const projects = argProjects.length ? argProjects : defaults;
 // NOTE: the scratch root must stay at .scratch itself — the golden bundle's
 // esbuild module-path labels embed this relative depth and the byte-equality
@@ -200,5 +202,10 @@ for (const proj of projects) {
   console.log(`${projPass ? 'OK  ' : 'FAIL'} ${name} (${res.sourceCount} sources)`);
 }
 
-console.log(`\n${identical} identical, ${moduloEol} identical-modulo-EOL, ${different} different  (total ${identical + moduloEol + different})`);
+const total = identical + moduloEol + different;
+console.log(`\n${identical} identical, ${moduloEol} identical-modulo-EOL, ${different} different  (total ${total})`);
+if (total === 0) {
+  console.error('no golden files compared — zero comparisons is NOT a pass');
+  process.exit(2);
+}
 process.exit(different ? 1 : 0);

@@ -10,6 +10,7 @@ import * as fs from 'fs';
 import { ProjectStore, MrsProject } from './projects';
 import { addLinkedFolder, removeLinkedFolder, changeLinkedFolderTarget, isSafeLinkName } from '../core/projectFile';
 import { Cproject, foldPathOnPlatform } from '../core/cproject';
+import { listConfigurations } from '../core/configSwitch';
 import { t } from '../core/i18n';
 import { XElement } from '../core/xml';
 
@@ -49,29 +50,45 @@ export async function addLinkedFolderCmd(store: ProjectStore, proj?: MrsProject)
     return;
   }
 
-  // integrate into the build: include paths + source entry
+  // integrate into the build: include paths + source entry. The include
+  // lists go into EVERY configuration (round16 P2 #10): Rebuild All
+  // Configurations generates each <cconfiguration> from its own option set,
+  // so wiring the link only into the active one failed every other
+  // configuration with missing headers. The C++ list is written too — C++
+  // compilation and IntelliSense read only cpp.compiler.include.paths
+  // (round16 P2 #9).
   try {
-    const cp = Cproject.load(project.root);
     const logic = '${workspace_loc:/${ProjName}/' + name + '}';
-    cp.addToListOption('c.compiler.include.paths', logic);
-    cp.addToListOption('assembler.include.paths', logic);
-    // sourceEntries: add entry for the new folder, exclude it from the root scan
-    const entries = cp.sourceEntries;
-    const rootEntry = entries.find((e) => e.name === '');
-    if (rootEntry) {
-      const excluding = new Set(rootEntry.excluding);
-      excluding.add(name);
-      rootEntry.element.setAttr('excluding', [...excluding].join('|'));
+    const count = Math.max(1, listConfigurations(project.root).length);
+    for (let i = 0; i < count; i++) {
+      // a per-configuration model, reloaded from disk each round so the
+      // previous save is part of the base of the next one
+      const cp = Cproject.loadConfigAt(project.root, i, { repairProject: false });
+      cp.addToListOption('c.compiler.include.paths', logic);
+      cp.addToListOption('assembler.include.paths', logic);
+      if (cp.isCpp) cp.addToListOption('cpp.compiler.include.paths', logic);
+      // sourceEntries/excluding stay on configuration 0: MRS reads the
+      // exclusion table from the ACTIVE configuration (entriesConfig)
+      if (i === 0) {
+        // sourceEntries: add entry for the new folder, exclude it from the root scan
+        const entries = cp.sourceEntries;
+        const rootEntry = entries.find((e) => e.name === '');
+        if (rootEntry) {
+          const excluding = new Set(rootEntry.excluding);
+          excluding.add(name);
+          rootEntry.element.setAttr('excluding', [...excluding].join('|'));
+        }
+        const sourceEntriesEl = cp.config.find((x) => x.name === 'sourceEntries');
+        if (sourceEntriesEl && !entries.some((e) => e.name === name)) {
+          const entry = new XElement('entry');
+          entry.setAttr('flags', 'VALUE_WORKSPACE_PATH|RESOLVED');
+          entry.setAttr('kind', 'sourcePath');
+          entry.setAttr('name', name);
+          sourceEntriesEl.append(entry);
+        }
+      }
+      cp.save();
     }
-    const sourceEntriesEl = cp.config.find((x) => x.name === 'sourceEntries');
-    if (sourceEntriesEl && !entries.some((e) => e.name === name)) {
-      const entry = new XElement('entry');
-      entry.setAttr('flags', 'VALUE_WORKSPACE_PATH|RESOLVED');
-      entry.setAttr('kind', 'sourcePath');
-      entry.setAttr('name', name);
-      sourceEntriesEl.append(entry);
-    }
-    cp.save();
   } catch (e) {
     vscode.window.showWarningMessage(t('linkedCpUpdateFailed', e instanceof Error ? e.message : String(e)));
   }
@@ -115,19 +132,39 @@ export async function changeLinkedFolderPathCmd(store: ProjectStore, node?: { li
   const newTarget = await vscode.window.showInputBox({
     prompt: t('linkedPrompt', name),
     value: link.location,
-    validateInput: (v) => (v && v.trim().length > 0 ? undefined : t('enterName')),
+    // an ABSOLUTE path only (round16 P3 #64): locationURI is written relative
+    // to the project/workspace, so a relative input is resolved against the
+    // extension host's cwd and lands as garbage like `file:/..SRCLd` — the
+    // link then silently breaks. The MCP tool enforces the same rule.
+    validateInput: (v) => {
+      const s = (v ?? '').trim();
+      if (!s) return t('enterName');
+      if (!path.isAbsolute(s)) {
+        return `Enter an absolute folder path (e.g. ${process.platform === 'win32' ? 'C:\\SRC\\Ld' : '/opt/src'})`;
+      }
+      return undefined;
+    },
   });
-  if (!newTarget || newTarget === link.location) return;
+  if (!newTarget) return;
+  const target = path.normalize(newTarget.trim());
+  // the validator above normally refuses this at input time; re-checked here
+  // so a value that bypassed validation can never reach makeLocationUri
+  // (a relative target resolves against the extension host's cwd there)
+  if (!path.isAbsolute(target)) {
+    vscode.window.showErrorMessage(`MRVC: linked folder target must be an ABSOLUTE path (got "${newTarget}")`);
+    return;
+  }
+  if (target === path.normalize(link.location)) return;
 
   try {
-    changeLinkedFolderTarget(project.root, name, newTarget);
+    changeLinkedFolderTarget(project.root, name, target);
   } catch (e) {
     vscode.window.showErrorMessage(`MRVC: ${e instanceof Error ? e.message : String(e)}`);
     return;
   }
 
   store.reloadProject(project);
-  vscode.window.showInformationMessage(t('linkedChanged', name, newTarget));
+  vscode.window.showInformationMessage(t('linkedChanged', name, target));
 }
 
 export async function removeLinkedFolderCmd(store: ProjectStore, node?: { linkedName?: string; project?: MrsProject }): Promise<void> {
@@ -166,21 +203,29 @@ export async function removeLinkedFolderCmd(store: ProjectStore, node?: { linked
     return;
   }
 
-  // clean .cproject references
+  // clean .cproject references — include lists in EVERY configuration
+  // (round16 P2 #10), C++ list included on a C++ project (round16 P2 #9);
+  // the sourceEntry/excluding table stays on configuration 0 only
   try {
-    const cp = Cproject.load(project.root);
     const logic = '${workspace_loc:/${ProjName}/' + name + '}';
-    cp.removeFromListOption('c.compiler.include.paths', logic);
-    cp.removeFromListOption('assembler.include.paths', logic);
-    for (const se of cp.sourceEntries) {
-      if (se.name === name) {
-        se.element.parent?.removeChild(se.element);
-      } else if (se.name === '') {
-        const excluding = se.excluding.filter((x) => x !== name);
-        se.element.setAttr('excluding', excluding.join('|'));
+    const count = Math.max(1, listConfigurations(project.root).length);
+    for (let i = 0; i < count; i++) {
+      const cp = Cproject.loadConfigAt(project.root, i, { repairProject: false });
+      cp.removeFromListOption('c.compiler.include.paths', logic);
+      cp.removeFromListOption('assembler.include.paths', logic);
+      if (cp.isCpp) cp.removeFromListOption('cpp.compiler.include.paths', logic);
+      if (i === 0) {
+        for (const se of cp.sourceEntries) {
+          if (se.name === name) {
+            se.element.parent?.removeChild(se.element);
+          } else if (se.name === '') {
+            const excluding = se.excluding.filter((x) => x !== name);
+            se.element.setAttr('excluding', excluding.join('|'));
+          }
+        }
       }
+      cp.save();
     }
-    cp.save();
   } catch {
     // .cproject may not reference the folder
   }

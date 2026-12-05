@@ -8,6 +8,7 @@
  * BuildManager with a task-API stub (no make, no VS Code host).
  */
 import path from 'path';
+import fs from 'fs';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 
@@ -27,6 +28,7 @@ const listeners = new Set();
 let executed = [];
 let messages = [];
 let cleanMode = 'success'; // success | fail | hang
+let lastExec = null; // the most recent task execution stub (release a hang)
 let tokenSeq = 0;
 
 function emitEnd(exec, exitCode) {
@@ -84,6 +86,10 @@ class EventEmitter {
     this.listeners = [];
   }
 }
+
+// the build entries probe the cross-process link lock (round16 P3 #17):
+// never let a real ~/.mrvc lock on this machine decide the test outcome
+process.env.MRVC_LINK_LOCK_PATH = path.join(here, '..', '.scratch', 'buildmanager-guard', 'link-op.lock');
 
 const settings = {
   'toolchain': 'auto',
@@ -143,8 +149,12 @@ const vscodeStub = {
           return Promise.resolve();
         },
       };
+      lastExec = exec;
       executed.push(task);
-      if (task.definition.type === 'mrvc-clean') {
+      // the batch-clean task type ("MRVC: Clean All", cleanOneInner) obeys the
+      // same fail/hang script as the per-project clean: the guard test needs a
+      // clean that stays in flight (round16 P2 #5)
+      if (task.definition.type === 'mrvc-clean' || task.definition.type === 'mrvc-clean-all') {
         if (cleanMode === 'fail') queueMicrotask(() => emitEnd(exec, 1));
         else if (cleanMode === 'hang') exec.pending = true;
         else queueMicrotask(() => emitEnd(exec, 0));
@@ -181,7 +191,9 @@ const taskWrapper = require_(path.join(DEVELOP_DIR, 'out', 'core', 'taskWrapper.
 taskWrapper.writeBuildTaskWrapper = () => '/tmp/mrvc-build.cmd';
 taskWrapper.writeCleanTaskWrapper = () => '/tmp/mrvc-clean.cmd';require_(path.join(DEVELOP_DIR, 'out', 'core', 'i18n.js')).setLanguage('en');
 
-const { BuildManager, sanitizeParallelJobs } = require_(path.join(DEVELOP_DIR, 'out', 'vscode', 'tasks.js'));
+const { BuildManager, sanitizeParallelJobs, anyBuildActive } = require_(path.join(DEVELOP_DIR, 'out', 'vscode', 'tasks.js'));
+const flash = require_(path.join(DEVELOP_DIR, 'out', 'vscode', 'flash.js'));
+const outputHistory = require_(path.join(DEVELOP_DIR, 'out', 'core', 'outputHistory.js'));
 
 // round37 P3: settings.json is user input — a string must never reach `-j`
 check('parallelJobs: non-number falls back to automatic', sanitizeParallelJobs('8;rm -rf x', 7) === 7);
@@ -208,6 +220,7 @@ const store = {
   resumeTreeRefresh() {},
   reloadActive() {},
   reloadActiveQuiet() {},
+  reloadProjectQuiet() {},
 };
 const manager = new BuildManager(store);
 
@@ -317,6 +330,201 @@ function cleanCount() {
   await manager.buildAll();
   check('buildAll after throw: the next Build All is not refused', !messages.some((m) => m.toLowerCase().includes('build all already running')));
   check('buildAll after throw: a build-all task starts', executed.length === 1 && executed[0].definition.type === 'mrvc-build-all');
+}
+
+// 5. Clean All holds the per-project guard for its whole run (round16 P2 #5):
+// a manual Build during the clean must be refused, not race `make` on obj/
+{
+  resetRunState();
+  fs.mkdirSync(project.buildDir, { recursive: true });
+  fs.writeFileSync(path.join(project.buildDir, 'makefile'), '# fixture\n');
+  cleanMode = 'hang';
+  const cleaning = manager.cleanAll();
+  await tick();
+  check(
+    'cleanAll guard: the clean task is in flight and holds the project',
+    executed.filter((t) => t.definition.type === 'mrvc-clean-all').length === 1 && manager.buildInFlightForTests(root) === true
+  );
+  check('cleanAll guard: the module-level registry reports the project active', anyBuildActive(root) === true);
+  await manager.run('build', project);
+  check('cleanAll guard: a manual Build during the clean is refused', hasAlreadyBuilding());
+  check('cleanAll guard: no build task was started', executed.every((t) => t.definition.type !== 'mrvc-build'));
+  emitEnd(lastExec, 0);
+  await cleaning;
+  check(
+    'cleanAll guard: released after the clean ends',
+    manager.buildInFlightForTests(root) === false && anyBuildActive(root) === false
+  );
+  fs.rmSync(project.buildDir, { recursive: true, force: true });
+}
+
+// 6. a clean-wrapper write failure inside Clean All settles as a per-project
+// failure, the batch summary still runs and the guard is released (round16 P3 #89)
+{
+  resetRunState();
+  fs.mkdirSync(project.buildDir, { recursive: true });
+  fs.writeFileSync(path.join(project.buildDir, 'makefile'), '# fixture\n');
+  taskWrapper.writeCleanTaskWrapper = () => {
+    throw new Error('clean wrapper write failed');
+  };
+  let threw = false;
+  try {
+    await manager.cleanAll();
+  } catch {
+    threw = true;
+  }
+  check('cleanAll wrapper throw: does not reject', threw === false);
+  check('cleanAll wrapper throw: the guard is released', manager.buildInFlightForTests(root) === false);
+  check('cleanAll wrapper throw: the failure is summarized', messages.some((m) => m.includes('0/1 OK')));
+  taskWrapper.writeCleanTaskWrapper = () => '/tmp/mrvc-clean.cmd';
+  fs.rmSync(project.buildDir, { recursive: true, force: true });
+}
+
+// 7. rebuild pins buildDir before clean/reload so an external config switch
+// mid-clean cannot split snapshot/record onto a different output dir (P3-1)
+{
+  resetRunState();
+  const objDir = path.join(root, 'obj');
+  const debugDir = path.join(root, 'Debug');
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.mkdirSync(objDir, { recursive: true });
+  fs.mkdirSync(debugDir, { recursive: true });
+  fs.writeFileSync(path.join(objDir, 'main.o'), 'before-obj');
+  fs.writeFileSync(path.join(debugDir, 'main.o'), 'before-debug');
+  const origBuildDir = project.buildDir;
+  const origGen = makefile.generateMakefiles;
+  const origReload = store.reloadProjectQuiet;
+  const origExec = vscodeStub.tasks.executeTask;
+  const origSnap = outputHistory.snapshotExistingOutputs;
+  let snapDir;
+  project.buildDir = objDir;
+  makefile.generateMakefiles = () => ({ outputs: ['main.o'] });
+  store.reloadProjectQuiet = (p) => {
+    // simulate external config switch discovered after the clean phase
+    p.buildDir = debugDir;
+  };
+  outputHistory.snapshotExistingOutputs = (dir, rels) => {
+    snapDir = dir;
+    return origSnap(dir, rels);
+  };
+  vscodeStub.tasks.executeTask = (task) => {
+    if (task.definition.type === 'mrvc-build') {
+      // make runs in the original objDir and updates its output there
+      fs.writeFileSync(path.join(objDir, 'main.o'), 'after-obj-rebuilt');
+    }
+    return origExec(task);
+  };
+  try {
+    await manager.run('rebuild', project);
+  } finally {
+    project.buildDir = origBuildDir;
+    makefile.generateMakefiles = origGen;
+    store.reloadProjectQuiet = origReload;
+    vscodeStub.tasks.executeTask = origExec;
+    outputHistory.snapshotExistingOutputs = origSnap;
+  }
+  const { loadDirHistory } = require_(path.join(DEVELOP_DIR, 'out', 'core', 'outputHistory.js'));
+  const objHist = loadDirHistory(root, fs.realpathSync.native(objDir));
+  const dbgHist = loadDirHistory(root, fs.realpathSync.native(debugDir));
+  check('rebuild pinned buildDir: snapshot uses the original build dir', snapDir === objDir);
+  check('rebuild pinned buildDir: records output under the original build dir', objHist.files.has('main.o'));
+  check('rebuild pinned buildDir: does not record under the post-reload dir', !dbgHist.files.has('main.o'));
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+// 8. Build All pins buildDir before the make await: an external config reload
+// during a member build must not move the task-end record to the new dir
+{
+  resetRunState();
+  const objDir = path.join(root, 'obj');
+  const debugDir = path.join(root, 'Debug');
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.mkdirSync(objDir, { recursive: true });
+  fs.mkdirSync(debugDir, { recursive: true });
+  fs.writeFileSync(path.join(objDir, 'main.o'), 'before-obj');
+  fs.writeFileSync(path.join(debugDir, 'main.o'), 'before-debug');
+  const origGen = makefile.generateMakefiles;
+  const origExec = vscodeStub.tasks.executeTask;
+  project.buildDir = objDir;
+  makefile.generateMakefiles = () => ({ outputs: ['main.o'] });
+  vscodeStub.tasks.executeTask = (task) => {
+    if (task.definition.type === 'mrvc-build-all') {
+      // make runs in objDir; an external config switch reloads the project
+      // before the end event reaches the manager
+      fs.writeFileSync(path.join(objDir, 'main.o'), 'after-obj-rebuilt');
+      project.buildDir = debugDir;
+    }
+    return origExec(task);
+  };
+  try {
+    await manager.buildAll();
+  } finally {
+    project.buildDir = objDir;
+    makefile.generateMakefiles = origGen;
+    vscodeStub.tasks.executeTask = origExec;
+  }
+  const { loadDirHistory } = require_(path.join(DEVELOP_DIR, 'out', 'core', 'outputHistory.js'));
+  const objHist = loadDirHistory(root, fs.realpathSync.native(objDir));
+  const dbgHist = loadDirHistory(root, fs.realpathSync.native(debugDir));
+  check('Build All pinned buildDir: records output under the original build dir', objHist.files.has('main.o'));
+  check('Build All pinned buildDir: does not record under the post-reload dir', !dbgHist.files.has('main.o'));
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+// 9. Build And Download pins the pre-build configuration/template state:
+// a config switch during make must not redirect the download to another dir
+{
+  resetRunState();
+  const objDir = path.join(root, 'obj');
+  const debugDir = path.join(root, 'Debug');
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.mkdirSync(objDir, { recursive: true });
+  fs.mkdirSync(debugDir, { recursive: true });
+  fs.writeFileSync(path.join(objDir, 'main.o'), 'before-obj');
+  fs.writeFileSync(path.join(debugDir, 'main.o'), 'before-debug');
+  const origGen = makefile.generateMakefiles;
+  const origExec = vscodeStub.tasks.executeTask;
+  const origReload = store.reloadProjectQuiet;
+  const origDownload = flash.downloadProject;
+  const origCp = project.cproject;
+  const origTemplate = project.template ?? { values: {} };
+  project.buildDir = objDir;
+  project.template = origTemplate;
+  let gotPin;
+  makefile.generateMakefiles = () => ({ outputs: ['main.o'] });
+  store.reloadProjectQuiet = (p) => {
+    // external config switch discovered mid-build
+    p.cproject = { switched: true };
+    p.template = { values: { switched: '1' } };
+    p.buildDir = debugDir;
+  };
+  vscodeStub.tasks.executeTask = (task) => {
+    if (task.definition.type === 'mrvc-build') fs.writeFileSync(path.join(objDir, 'main.o'), 'after-obj-rebuilt');
+    return origExec(task);
+  };
+  flash.downloadProject = async (_store, _project, _token, pin) => {
+    gotPin = pin;
+    return true;
+  };
+  try {
+    await manager.run('build', project, { andDownload: true });
+  } finally {
+    project.buildDir = objDir;
+    project.cproject = origCp;
+    project.template = origTemplate;
+    makefile.generateMakefiles = origGen;
+    store.reloadProjectQuiet = origReload;
+    vscodeStub.tasks.executeTask = origExec;
+    flash.downloadProject = origDownload;
+  }
+  check(
+    'Build And Download pins the pre-build cproject/template',
+    gotPin && gotPin.cproject === origCp && gotPin.template === origTemplate
+  );
+  const { loadDirHistory } = require_(path.join(DEVELOP_DIR, 'out', 'core', 'outputHistory.js'));
+  const objHist = loadDirHistory(root, fs.realpathSync.native(objDir));
+  check('Build And Download records output under the pinned build dir', objHist.files.has('main.o'));
+  fs.rmSync(root, { recursive: true, force: true });
 }
 
 // leave the stub factory in place (this test loads its own module cache);

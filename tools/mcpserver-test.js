@@ -30,6 +30,7 @@ const check = (name, cond, detail) => {
 
 const SERVER = path.join(__dirname, '..', 'mcp', 'mcp-server.js');
 const ROOT = path.join(__dirname, '..', '.scratch', 'mcp');
+const TEST_LOCK_PATH = path.join(ROOT, 'test-link-op.lock');
 
 /** recursive rm with a short backoff — Windows keeps the scratch dir busy
  *  for a moment after the server child (and its spawned grandchildren) exit,
@@ -130,10 +131,12 @@ const FAKE = makeFakeInstall('fake-mrs2');
 
 // ---- server harness ---------------------------------------------------------
 
-function startServer() {
-  // NOTE: no env option — the child inherits this process's environment, so
-  // the env-steering test simply sets MRVC_MRS_INSTALL_PATH here first
-  const child = spawn('node', [SERVER], { stdio: ['pipe', 'pipe', 'pipe'] });
+function startServer(extraEnv) {
+  // Inherit environment plus isolated MRVC_LINK_LOCK_PATH so tests never dirty ~/.mrvc/link-op.lock
+  const child = spawn('node', [SERVER], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, MRVC_LINK_LOCK_PATH: TEST_LOCK_PATH, ...(extraEnv || {}) },
+  });
   let buffer = '';
   const pending = new Map();
   const stray = [];
@@ -218,6 +221,21 @@ async function withServer(label, fn) {
       server.notify('notifications/initialized');
       const ping = await server.rpc('ping');
       check('main: ping answers {} and the notification stayed silent', JSON.stringify(ping.result) === '{}' && server.stray.length === 0, JSON.stringify(ping.result));
+
+      // round16 P3 #97: initialize answers with the SUPPORTED version — never
+      // an echo of an arbitrary client version
+      const initBadVersion = await server.rpc('initialize', { protocolVersion: '2099-12-31', capabilities: {}, clientInfo: { name: 't', version: '0' } });
+      check(
+        'round16 P3 #97: initialize answers with the supported protocol version (no echo)',
+        !!initBadVersion.result && initBadVersion.result.protocolVersion === '2024-11-05',
+        JSON.stringify(initBadVersion.result)
+      );
+      // round16 P3 #96: a message without id is a notification — ping stays
+      // silent and a tools/call without id is never executed
+      server.notify('ping');
+      server.notify('tools/call', { name: 'mrvc_discover_projects', arguments: { root: PROJ } });
+      await new Promise((r) => setTimeout(r, 250));
+      check('round16 P3 #96: id-less ping / tools/call get no response at all', server.stray.length === 0, JSON.stringify(server.stray));
 
       const list = await server.rpc('tools/list');
       const names = list.result.tools.map((t) => t.name);
@@ -309,9 +327,61 @@ async function withServer(label, fn) {
       const infoBadJson = resultJson(infoBad);
       check('main: a bogus install path is a structured error, not a crash', !!infoBadJson && infoBadJson.ok === false, JSON.stringify(infoBadJson));
 
+      // round16 P2 #4: a legal install root written with forward slashes, a
+      // trailing separator or a trailing "\\." resolves; the resources-layer
+      // path locateLayout climbs from is accepted too
+      for (const [spelling, variant] of [
+        ['forward slashes', FAKE.replace(/\\/g, '/')],
+        ['a trailing separator', FAKE + path.sep],
+        ['a trailing dot segment', FAKE + path.sep + '.'],
+      ]) {
+        const infoVar = resultJson(await server.rpc('tools/call', { name: 'mrvc_get_install_info', arguments: { mrsInstallPath: variant } }));
+        check(
+          `round16 P2 #4: an install root with ${spelling} resolves`,
+          !!infoVar && infoVar.ok === true && path.resolve(infoVar.root) === path.resolve(FAKE),
+          JSON.stringify(infoVar).slice(0, 200)
+        );
+      }
+      if (process.platform === 'win32') {
+        const layerPath = path.join(FAKE, 'resources', 'app', 'resources', 'win32');
+        const infoLayer = resultJson(await server.rpc('tools/call', { name: 'mrvc_get_install_info', arguments: { mrsInstallPath: layerPath } }));
+        check(
+          'round16 P2 #4: the resources-layer path resolves to the install root',
+          !!infoLayer && infoLayer.ok === true && path.resolve(infoLayer.root) === path.resolve(FAKE),
+          JSON.stringify(infoLayer).slice(0, 200)
+        );
+      }
+
       const audit = await server.rpc('tools/call', { name: 'mrvc_audit_project', arguments: { root: PROJ } });
       const auditJson = resultJson(audit);
       check('main: audit on the clean fixture reports zero findings', !!auditJson && auditJson.ok === true && auditJson.findingCount === 0, JSON.stringify(auditJson));
+
+      // round16 P3 #79: a .cproject that cannot even LOAD is a structured
+      // project-xml finding — not a bare isError that hides the damage
+      const projBroken = makeProject('projbroken');
+      fs.writeFileSync(
+        path.join(projBroken, '.cproject'),
+        '<?xml version="1.0" encoding="UTF-8"?><cproject><cconfiguration id="x" name="obj"></cconfiguration></cproject>'
+      );
+      const brokenAudit = await server.rpc('tools/call', { name: 'mrvc_audit_project', arguments: { root: projBroken } });
+      const brokenAuditJson = resultJson(brokenAudit);
+      check(
+        'round16 P3 #79: an unloadable .cproject yields a project-xml finding (not isError)',
+        brokenAudit.result.isError !== true && !!brokenAuditJson && Array.isArray(brokenAuditJson.findings) &&
+          brokenAuditJson.findings.some((f) => f.code === 'project-xml' && f.file === '.cproject'),
+        JSON.stringify(brokenAuditJson).slice(0, 260)
+      );
+      // round16 P3 #80: a report-only finding (folder name != display name)
+      // keeps ok:true, is listed separately and suggests no repair
+      const projMismatch = makeProject('projmismatch');
+      fs.writeFileSync(path.join(projMismatch, '.project'), '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>renamed</name></projectDescription>');
+      const mismatchAudit = resultJson(await server.rpc('tools/call', { name: 'mrvc_audit_project', arguments: { root: projMismatch } }));
+      check(
+        'round16 P3 #80: report-only findings keep ok:true and suggest no repair',
+        !!mismatchAudit && mismatchAudit.ok === true && mismatchAudit.fixableCount === 0 && Array.isArray(mismatchAudit.reportOnly) &&
+          mismatchAudit.reportOnly.some((f) => f.code === 'project-name') && !/mrvc_repair_project/.test(mismatchAudit.note || ''),
+        JSON.stringify(mismatchAudit).slice(0, 260)
+      );
 
       const log = await server.rpc('tools/call', { name: 'mrvc_get_build_log', arguments: { root: PROJ } });
       const logJson = resultJson(log);
@@ -498,6 +568,84 @@ async function withServer(label, fn) {
           JSON.stringify(cpInc.listOption('cpp.compiler.include.paths').values) === JSON.stringify(incExpected),
         JSON.stringify([cpInc.listOption('c.compiler.include.paths').values, cpInc.listOption('cpp.compiler.include.paths').values])
       );
+
+      // round16 follow-up: the LIST fields share the make-function /
+      // shell-substitution write guard with the path fields
+      for (const field of ['libSearchPaths', 'userObjects', 'linkedLibs']) {
+        const badFn = await server.rpc('tools/call', {
+          name: 'mrvc_set_config_option',
+          arguments: { root: projCfg, field, value: ['$(shell calc)'] },
+        });
+        check(
+          `round16 follow-up: ${field} rejects a make function`,
+          badFn.result.isError === true && (resultJson(badFn).error || '').includes('make function'),
+          JSON.stringify(resultJson(badFn)).slice(0, 200)
+        );
+        const badSub = await server.rpc('tools/call', {
+          name: 'mrvc_set_config_option',
+          arguments: { root: projCfg, field, value: ['$$(touch pwn)'] },
+        });
+        check(
+          `round16 follow-up: ${field} rejects a make-escaped shell substitution`,
+          badSub.result.isError === true && (resultJson(badSub).error || '').includes('command substitution'),
+          JSON.stringify(resultJson(badSub)).slice(0, 200)
+        );
+      }
+      const goodList = resultJson(
+        await server.rpc('tools/call', { name: 'mrvc_set_config_option', arguments: { root: projCfg, field: 'libSearchPaths', value: ['lib'] } })
+      );
+      check('round16 follow-up: a plain list value still writes', goodList.ok === true, JSON.stringify(goodList).slice(0, 200));
+
+      // round16 P3 #76: two writes in the same second must not share ONE
+      // backup directory — the second pre-write snapshot used to overwrite
+      // the first, so the earlier reported backupDir no longer undid that write
+      const bk1 = resultJson(await server.rpc('tools/call', { name: 'mrvc_set_config_option', arguments: { root: projCfg, field: 'defines', value: ['BK1'] } }));
+      const bk2 = resultJson(await server.rpc('tools/call', { name: 'mrvc_set_config_option', arguments: { root: projCfg, field: 'defines', value: ['BK2'] } }));
+      check(
+        'round16 P3 #76: back-to-back writes get distinct backup directories',
+        !!bk1 && !!bk2 && typeof bk1.backupDir === 'string' && typeof bk2.backupDir === 'string' &&
+          bk1.backupDir !== bk2.backupDir && fs.existsSync(bk1.backupDir) && fs.existsSync(bk2.backupDir),
+        JSON.stringify([bk1 && bk1.backupDir, bk2 && bk2.backupDir])
+      );
+
+      // round16 P3 #78: a project whose root IS a drive root must store
+      // include paths in the ${workspace_loc} spelling too. Exercised through
+      // a SUBST drive (SKIP where SUBST is unavailable).
+      if (process.platform === 'win32') {
+        const substRoot = path.join(ROOT, 'drive-root-fixture');
+        fs.mkdirSync(substRoot, { recursive: true });
+        const letter = 'V:';
+        const { spawnSync } = require('child_process');
+        const mounted = spawnSync('subst', [letter, substRoot], { windowsHide: true });
+        if (mounted.status === 0) {
+          try {
+            fs.writeFileSync(path.join(substRoot, 'drv.wvproj'), '<?xml version="1.0"?><project/>');
+            fs.writeFileSync(path.join(substRoot, '.project'), '<?xml version="1.0"?><projectDescription><name>drv</name></projectDescription>');
+            fs.writeFileSync(
+              path.join(substRoot, '.cproject'),
+              '<?xml version="1.0"?><cproject><cconfiguration id="c1" name="obj"><storageModule moduleId="cdtBuildSystem" version="4.0.0">' +
+                '<configuration id="c1" artifactName="drv" name="obj"><folderInfo><toolChain id="t"><sourceEntries>' +
+                '<entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></toolChain></folderInfo>' +
+                '</configuration></storageModule></cconfiguration></cproject>'
+            );
+            const drv = resultJson(
+              await server.rpc('tools/call', {
+                name: 'mrvc_set_config_option',
+                arguments: { root: letter + path.sep, field: 'includePaths', value: [letter + path.sep + 'inc'] },
+              })
+            );
+            check(
+              'round16 P3 #78: a drive-root project stores ${workspace_loc} include paths',
+              !!drv && drv.ok === true && JSON.stringify(drv.after) === JSON.stringify(['${workspace_loc:/${ProjName}/inc}']),
+              JSON.stringify(drv).slice(0, 220)
+            );
+          } finally {
+            spawnSync('subst', [letter, '/D'], { windowsHide: true });
+          }
+        } else {
+          console.log('SKIP  round16 P3 #78 drive-root fixture (SUBST unavailable)');
+        }
+      }
 
       // defines: raw macros, no path normalization, one surrounding quote pair
       // stripped (the extension list round-trip), c/cpp mirrored
@@ -810,6 +958,63 @@ async function withServer(label, fn) {
         JSON.stringify([lfRmJson, cpAfterRm.listOption('c.compiler.include.paths').values, seAfterRm.map((e) => ({ name: e.name, excluding: e.excluding }))])
       );
 
+      // round16 P2 #9: a C++ project also gets the cpp.compiler.include.paths
+      // entry — C++ -I flags and IntelliSense read only that list
+      const projCppLf = makeProject('projcpplf');
+      fs.writeFileSync(
+        path.join(projCppLf, '.project'),
+        '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>projcpplf</name>' +
+          '<natures><nature>org.eclipse.cdt.core.ccnature</nature></natures></projectDescription>'
+      );
+      const cppLfAdd = resultJson(await server.rpc('tools/call', { name: 'mrvc_add_linked_folder', arguments: { root: projCppLf, name: 'CppLib', location: linkedTarget } }));
+      const cppLfLogic = '${workspace_loc:/${ProjName}/CppLib}';
+      const cpCppLf = CprojectCore.load(projCppLf);
+      check(
+        'round16 P2 #9: a C++ project gets the cpp compiler include list on Add',
+        !!cppLfAdd && cppLfAdd.ok === true && cpCppLf.isCpp === true &&
+          cpCppLf.listOption('c.compiler.include.paths').values.includes(cppLfLogic) &&
+          cpCppLf.listOption('cpp.compiler.include.paths').values.includes(cppLfLogic),
+        JSON.stringify([cpCppLf.isCpp, cpCppLf.listOption('cpp.compiler.include.paths').values])
+      );
+      const cppLfRm = resultJson(await server.rpc('tools/call', { name: 'mrvc_remove_linked_folder', arguments: { root: projCppLf, name: 'CppLib' } }));
+      const cpCppLfAfter = CprojectCore.load(projCppLf);
+      check(
+        'round16 P2 #9: a C++ project drops the cpp compiler include list on Remove',
+        !!cppLfRm && cppLfRm.ok === true && !cpCppLfAfter.listOption('cpp.compiler.include.paths').values.includes(cppLfLogic),
+        JSON.stringify(cpCppLfAfter.listOption('cpp.compiler.include.paths').values)
+      );
+
+      // round16 P2 #10: the include integration covers EVERY configuration
+      // (Rebuild All Configurations builds each from its own option set)
+      const projMulti = makeProject('projmulti');
+      fs.writeFileSync(
+        path.join(projMulti, '.cproject'),
+        '<?xml version="1.0" encoding="UTF-8"?>' +
+          '<cproject>' +
+          '<cconfiguration id="m1" name="obj"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="m1" artifactName="projmulti" name="obj"><folderInfo><toolChain id="tc1" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release"><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></toolChain></folderInfo></configuration></storageModule></cconfiguration>' +
+          '<cconfiguration id="m2" name="dbg"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="m2" artifactName="projmulti" name="dbg"><folderInfo><toolChain id="tc2" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release"><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></toolChain></folderInfo></configuration></storageModule></cconfiguration>' +
+          '</cproject>'
+      );
+      const multiLogic = '${workspace_loc:/${ProjName}/MultiLib}';
+      const multiAdd = resultJson(await server.rpc('tools/call', { name: 'mrvc_add_linked_folder', arguments: { root: projMulti, name: 'MultiLib', location: linkedTarget } }));
+      const multiCfg1 = CprojectCore.loadConfigAt(projMulti, 1);
+      check(
+        'round16 P2 #10: add_linked_folder writes the include lists into EVERY configuration',
+        !!multiAdd && multiAdd.ok === true &&
+          multiCfg1.listOption('c.compiler.include.paths').values.includes(multiLogic) &&
+          multiCfg1.listOption('assembler.include.paths').values.includes(multiLogic),
+        JSON.stringify([multiCfg1.listOption('c.compiler.include.paths').values, multiCfg1.listOption('assembler.include.paths').values])
+      );
+      const multiRm = resultJson(await server.rpc('tools/call', { name: 'mrvc_remove_linked_folder', arguments: { root: projMulti, name: 'MultiLib' } }));
+      const multiCfg1After = CprojectCore.loadConfigAt(projMulti, 1);
+      check(
+        'round16 P2 #10: remove_linked_folder cleans the include lists of EVERY configuration',
+        !!multiRm && multiRm.ok === true &&
+          !multiCfg1After.listOption('c.compiler.include.paths').values.includes(multiLogic) &&
+          !multiCfg1After.listOption('assembler.include.paths').values.includes(multiLogic),
+        JSON.stringify([multiCfg1After.listOption('c.compiler.include.paths').values, multiCfg1After.listOption('assembler.include.paths').values])
+      );
+
       // round14 P3.1: a stale link must NOT be auto-repaired by read-only
       // tools — before the fix, the Cproject.load inside requireCproject
       // rewrote .project (stale absolute → PARENT-N form) on first open
@@ -1034,6 +1239,14 @@ async function withServer(label, fn) {
         'main: a deviating rail voltage is refused with the recorded plan quoted',
         powerDiff.result.isError === true && (pdJson.error || '').includes('differs from the verified') && (pdJson.error || '').includes('recorded plan') && (pdJson.error || '').includes('voltage=3v3'),
         (pdJson.error || '').slice(0, 240)
+      );
+      // round16 P3 #81: only the exact schema values are rails — "5V" must be
+      // a structured error, never a silent 3v3 fallback
+      const powerBadV = resultJson(await server.rpc('tools/call', { name: 'mrvc_power_off_reset', arguments: { root: PROJ, mrsInstallPath: FAKE, openocdCfg: cfgFile, voltage: '5V' } }));
+      check(
+        'round16 P3 #81: a non-exact voltage is a structured error (never silently 3v3)',
+        !!powerBadV && powerBadV.ok === false && /voltage must be exactly/.test(powerBadV.error || ''),
+        JSON.stringify(powerBadV).slice(0, 200)
       );
 
       // ---- v0.3.8 review H2: mrvc_set_power_output binds to the receipt's
@@ -1449,6 +1662,15 @@ async function withServer(label, fn) {
     check('ren: renaming to the SAME name is a no-op', !!renSame && renSame.ok === true && renSame.changed === false, JSON.stringify(renSame).slice(0, 160));
     const renDev = await server.rpc('tools/call', { name: 'mrvc_rename_project', arguments: { root: projRen, newName: 'CON' } });
     check('ren: a Windows device name is refused', renDev.result.isError === true && /single safe path segment/.test(resultJson(renDev).error || ''), JSON.stringify(resultJson(renDev)));
+    // round16 P2 #8: the project name feeds ${ProjName} (the EVT default
+    // artifactName) — make/shell metacharacters are refused at input instead
+    // of leaving a project whose makefile generation fails
+    const renMeta = await server.rpc('tools/call', { name: 'mrvc_rename_project', arguments: { root: projRen, newName: 'A&B' } });
+    check(
+      'round16 P2 #8: a make/shell metacharacter in a project name is refused',
+      renMeta.result.isError === true && /metacharacter/.test(resultJson(renMeta).error || ''),
+      JSON.stringify(resultJson(renMeta))
+    );
 
     // -- round27 P2-3: EVERY .launch migrates, non-project-named launches keep
     //    their filename --
@@ -1762,6 +1984,20 @@ async function withServer(label, fn) {
       JSON.stringify({ exclOutCheck, exclOutMut: resultJson(exclOutMut) })
     );
 
+    // round16 P2 #3: a case-variant logic path resolves to the DISK spelling
+    // (the make rules are spelled from the on-disk entries); the read-only
+    // check action echoes the canonical path without any make run
+    if (process.platform === 'win32') {
+      fs.mkdirSync(path.join(projCf, 'APP'), { recursive: true });
+      fs.writeFileSync(path.join(projCf, 'APP', 'main.c'), 'int app_main(void){return 0;}\n');
+      const caseChk = resultJson(await server.rpc('tools/call', { name: 'mrvc_set_build_exclusion', arguments: { root: projCf, path: 'app/main.c', action: 'check' } }));
+      check(
+        'round16 P2 #3: a case-variant logic path canonicalizes to the on-disk spelling',
+        !!caseChk && caseChk.ok === true && caseChk.path === 'APP/main.c',
+        JSON.stringify(caseChk).slice(0, 200)
+      );
+    }
+
     // -- mrvc_delete_output --
     const projDel = makeProject('projdel');
     fs.mkdirSync(path.join(projDel, 'obj', 'sub'), { recursive: true });
@@ -1838,17 +2074,129 @@ async function withServer(label, fn) {
     );
   });
 
-    // env steering: the var is set on THIS process; the child inherits it
-    process.env['MRVC_MRS_INSTALL_PATH'] = FAKE;
+    // env steering: the var is set on THIS process; the child inherits it.
+    // round16 P2 #4: the env value is a legal root in a different spelling
+    // (trailing dot segment) and must still resolve
+    process.env['MRVC_MRS_INSTALL_PATH'] = FAKE + path.sep + '.';
     await withServer('env', async (server) => {
       server.notify('notifications/initialized');
       const info = await server.rpc('tools/call', { name: 'mrvc_get_install_info', arguments: {} });
       const infoJson = resultJson(info);
       check(
-        'env: MRVC_MRS_INSTALL_PATH steers install resolution',
+        'env: MRVC_MRS_INSTALL_PATH steers install resolution (trailing dot spelling)',
         !!infoJson && infoJson.ok === true && path.resolve(infoJson.root) === path.resolve(FAKE),
         JSON.stringify(infoJson).slice(0, 160)
       );
+
+      // -- round13 regressions (#1, #2, #10, #11, #12) --
+      // #1: active+keepImages on folded-same-name configs preserves all siblings' hex/bin
+      const projFold = makeProject('projfold');
+      const sibName = process.platform === 'win32' ? 'Obj' : 'obj';
+      fs.writeFileSync(
+        path.join(projFold, '.cproject'),
+        `<?xml version="1.0" encoding="UTF-8"?><cproject>
+          <cconfiguration id="c1" name="obj"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="c1" artifactName="APP" name="obj"><folderInfo><toolChain superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release"><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></toolChain></folderInfo></configuration></storageModule></cconfiguration>
+          <cconfiguration id="c2" name="${sibName}"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="c2" artifactName="BOOT" name="${sibName}"><folderInfo><toolChain superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release"><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></toolChain></folderInfo></configuration></storageModule></cconfiguration>
+        </cproject>`
+      );
+      const foldObj = path.join(projFold, 'obj');
+      fs.mkdirSync(foldObj, { recursive: true });
+      fs.writeFileSync(path.join(foldObj, 'makefile'), '# Automatically-generated file. Do not edit!\nall: APP.elf\nAPP.elf: main.o\n');
+      for (const fn of ['sources.mk', 'APP.hex', 'APP.bin', 'BOOT.hex', 'BOOT.bin']) fs.writeFileSync(path.join(foldObj, fn), 'x');
+      require('../out/core/outputHistory.js').recordWrittenFiles(projFold, foldObj, ['makefile', 'sources.mk', 'APP.hex', 'APP.bin', 'BOOT.hex', 'BOOT.bin']);
+      const foldDel = resultJson(await server.rpc('tools/call', { name: 'mrvc_delete_output', arguments: { root: projFold, scope: 'active', keepImages: true } }));
+      check(
+        'round13 #1: mcp active keepImages preserves sibling hex/bin in shared folded dir',
+        !!foldDel && foldDel.ok === true && ['APP.hex', 'APP.bin', 'BOOT.hex', 'BOOT.bin'].every((f) => fs.existsSync(path.join(foldObj, f))) && !fs.existsSync(path.join(foldObj, 'sources.mk')),
+        JSON.stringify(foldDel)
+      );
+
+      // #2: mrvc_compile_file uses singleFileSpawnArg (unquoted argv for spawn)
+      const compiledToolsJs = fs.readFileSync(path.join(__dirname, '..', 'out', 'mcp', 'tools.js'), 'utf8');
+      check(
+        'round13 #2: mrvc_compile_file passes unquoted singleFileSpawnArg to spawn',
+        compiledToolsJs.includes('singleFileSpawnArg') && compiledToolsJs.includes(')(objTarget)') && !compiledToolsJs.includes('singleFileMakeArg')
+      );
+
+      // #10: mrvc_generate_intellisense_db refuses non-regular file/dir and leaves no *.tmp
+      const projDb = makeProject('projdb');
+      const dbRes = resultJson(await server.rpc('tools/call', { name: 'mrvc_generate_intellisense_db', arguments: { root: projDb, mrsInstallPath: FAKE } }));
+      const dbLeft = fs.readdirSync(path.join(projDb, '.vscode'));
+      check(
+        'round13 #10: generate_intellisense_db writes compile_commands.json atomically without *.tmp',
+        !!dbRes && dbRes.ok === true && fs.existsSync(path.join(projDb, '.vscode', 'compile_commands.json')) && !dbLeft.some((n) => n.endsWith('.tmp')),
+        JSON.stringify({ dbRes, dbLeft })
+      );
+      fs.rmSync(path.join(projDb, '.vscode', 'compile_commands.json'), { force: true });
+      fs.mkdirSync(path.join(projDb, '.vscode', 'compile_commands.json'), { recursive: true });
+      const dbDirErr = await server.rpc('tools/call', { name: 'mrvc_generate_intellisense_db', arguments: { root: projDb, mrsInstallPath: FAKE } });
+      check('round13 #10: generate_intellisense_db refuses non-regular target', dbDirErr.result.isError === true);
+
+      // #11: manage_configurations list is strictly read-only even with a resolvable stale link
+      const projRo = makeProject('projrolist');
+      fs.mkdirSync(path.join(ROOT, 'SharedRo'), { recursive: true });
+      const roProjXml = '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>projrolist</name><linkedResources><link><name>SharedRo</name><type>2</type><location>Z:/old/EXAM/SharedRo</location></link></linkedResources></projectDescription>';
+      fs.writeFileSync(path.join(projRo, '.project'), roProjXml);
+      const listRo = resultJson(await server.rpc('tools/call', { name: 'mrvc_manage_configurations', arguments: { root: projRo, action: 'list' } }));
+      check('round13 #11: manage_configurations list leaves resolvable stale .project untouched', !!listRo && listRo.ok === true && fs.readFileSync(path.join(projRo, '.project'), 'utf8') === roProjXml);
+
+      // #12: artifactName / outputPrefix rejects #, %, :
+      for (const badCh of ['fw#1', 'fw%1', 'fw:1']) {
+        const badId = await server.rpc('tools/call', { name: 'mrvc_set_config_option', arguments: { root: projDb, field: 'artifactName', value: badCh } });
+        check(`round13 #12: artifactName rejects ${badCh}`, badId.result.isError === true);
+      }
+      // round16 P3 #65: the canonical EVT default ${ProjName} is accepted —
+      // exactly as the properties page accepts it
+      const projNameMacro = await server.rpc('tools/call', { name: 'mrvc_set_config_option', arguments: { root: projDb, field: 'artifactName', value: '${ProjName}' } });
+      const projNameMacroJson = resultJson(projNameMacro);
+      check(
+        'round16 P3 #65: artifactName accepts the canonical ${ProjName} default',
+        projNameMacro.result.isError !== true && !!projNameMacroJson && projNameMacroJson.ok === true && !!projNameMacroJson.after && projNameMacroJson.after.artifactName === '${ProjName}',
+        JSON.stringify(projNameMacroJson).slice(0, 220)
+      );
+
+      // round14 #7: cross-process WCH-Link lock blocks HARDWARE_TOOLS while held and reclaims dead PIDs
+      {
+        const { tryAcquireLinkLock } = require('../out/core/linkLock.js');
+        const held = tryAcquireLinkLock({ lockPath: TEST_LOCK_PATH, owner: 'external-test' });
+        check('round14 #7: test process acquires cross-process link lock', held.acquired === true);
+        const blocked = await server.rpc('tools/call', { name: 'mrvc_check_wchlink_firmware', arguments: { root: projDb, mrsInstallPath: FAKE } });
+        const blockedBody = resultJson(blocked);
+        check(
+          'round14 #7: MCP hardware tool refuses while external process holds lock',
+          blocked.result.isError === true && /already in progress/.test(blockedBody?.error || ''),
+          JSON.stringify(blockedBody)
+        );
+        // round16 #43 (supersedes round15 #4): the build-side tools now PROBE
+        // the cross-process link lock read-only — deleting the firmware image
+        // under a running flash is exactly the race this closes
+        const delWhileHeld = await server.rpc('tools/call', { name: 'mrvc_delete_output', arguments: { root: projDb, scope: 'active' } });
+        const delBody = resultJson(delWhileHeld);
+        check(
+          'round16 #43: mrvc_delete_output refuses while another owner holds the WCH-Link lock',
+          delWhileHeld.result.isError === true && /already in progress/.test(delBody?.error || '') &&
+            !!delBody.linkOpBusyBy && delBody.linkOpBusyBy.owner === 'external-test' && typeof delBody.linkOpBusyBy.pid === 'number',
+          JSON.stringify(delBody)
+        );
+        held.handle.release();
+        check('round14 #7: lock file removed after release', !fs.existsSync(TEST_LOCK_PATH));
+        // round16 #17/#43: the WCH-LinkUtility owner is exempt — its GUI holds
+        // the lock but never writes the project output tree
+        const utilHeld = tryAcquireLinkLock({ lockPath: TEST_LOCK_PATH, owner: 'vscode:WCH-LinkUtility' });
+        const delUtility = await server.rpc('tools/call', { name: 'mrvc_delete_output', arguments: { root: projDb, scope: 'active' } });
+        const delUtilityBody = resultJson(delUtility);
+        check(
+          'round16 #43: the WCH-LinkUtility lock owner does not block build-side tools',
+          utilHeld.acquired === true && delUtility.result.isError !== true && !!delUtilityBody && delUtilityBody.ok === true,
+          JSON.stringify(delUtilityBody)
+        );
+        if (utilHeld.acquired) utilHeld.handle.release();
+        // dead PID stale lock reclaim
+        fs.writeFileSync(TEST_LOCK_PATH, JSON.stringify({ pid: 9999999, nonce: 'deadbeef', owner: 'dead-holder', createdAt: Date.now() }));
+        const reclaimed = tryAcquireLinkLock({ lockPath: TEST_LOCK_PATH, owner: 'reclaimer' });
+        check('round14 #7: stale dead-PID lock is reclaimed atomically', reclaimed.acquired === true);
+        if (reclaimed.acquired) reclaimed.handle.release();
+      }
     });
   } finally {
     if (hadEnv) {

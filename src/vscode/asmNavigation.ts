@@ -20,6 +20,7 @@ import {
   findLocalAsmDefinitions,
   findLinkerScriptSymbol,
   isInBlockComment,
+  resolveIncludeDir,
   resolveIncludeFile,
   rankWorkspaceSymbolCandidates,
   WorkspaceSymbolCandidate,
@@ -93,8 +94,16 @@ function projectIncludeDirs(proj: MrsProject): string[] {
   const kinds = proj.cproject.isCpp ? (['asm', 'cpp', 'c'] as const) : (['asm', 'c'] as const);
   for (const kind of kinds) {
     for (const a of intellisenseArgs(proj.cproject, kind)) {
-      if (a.startsWith('-I') && a.length > 2) dirs.add(a.slice(2));
-      else if (a.startsWith('-isystem') && a.length > 8) dirs.add(a.slice(8));
+      let dir = '';
+      if (a.startsWith('-I') && a.length > 2) dir = a.slice(2);
+      else if (a.startsWith('-isystem') && a.length > 8) dir = a.slice(8);
+      if (dir) {
+        // resolve against the BUILD directory the makefile runs in; the
+        // helper also handles Windows drive-/root-relative spellings, which
+        // path.resolve/plain isAbsolute would anchor on the host cwd or the
+        // host's current drive (round16 #53)
+        dirs.add(resolveIncludeDir(dir, proj.buildDir));
+      }
     }
   }
   return [...dirs];

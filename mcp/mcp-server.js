@@ -3814,17 +3814,17 @@ var require_lib = __commonJS({
 });
 
 // src/mcp/server.ts
-var fs22 = __toESM(require("fs"));
-var path23 = __toESM(require("path"));
+var fs24 = __toESM(require("fs"));
+var path25 = __toESM(require("path"));
 
 // src/core/mcpExport.ts
-var fs5 = __toESM(require("fs"));
-var path6 = __toESM(require("path"));
+var fs7 = __toESM(require("fs"));
+var path8 = __toESM(require("path"));
 
 // src/core/cproject.ts
-var fs3 = __toESM(require("fs"));
-var path4 = __toESM(require("path"));
-var import_crypto = require("crypto");
+var fs4 = __toESM(require("fs"));
+var path5 = __toESM(require("path"));
+var import_crypto2 = require("crypto");
 
 // src/core/xml.ts
 var XElement = class {
@@ -4121,19 +4121,46 @@ function linkedFor(linkedFolders, name) {
   }
   return void 0;
 }
+var MAX_PARENT_LEVELS = 64;
+function fileUriToNative(body) {
+  const win = process.platform === "win32";
+  if (body.startsWith("//")) {
+    const after = body.slice(2);
+    const slash = after.indexOf("/");
+    const authority = slash < 0 ? after : after.slice(0, slash);
+    const pathPart = slash < 0 ? "/" : after.slice(slash);
+    if (authority && authority.toLowerCase() !== "localhost") {
+      return win ? path.win32.normalize("\\\\" + authority + pathPart.replace(/\//g, "\\")) : path.posix.normalize("//" + authority + pathPart);
+    }
+    return fileUriLocalPath(pathPart);
+  }
+  return fileUriLocalPath("/" + body.replace(/^\/+/, ""));
+}
+function fileUriLocalPath(p) {
+  if (process.platform === "win32") {
+    if (/^\/?[A-Za-z]:([\\/]|$)/.test(p)) {
+      return path.win32.normalize(p.replace(/^\//, "").replace(/\//g, "\\"));
+    }
+    const rootless = p.replace(/^\/+/, "");
+    return rootless ? path.win32.normalize("\\\\" + rootless.replace(/\//g, "\\")) : path.win32.normalize("\\");
+  }
+  return path.posix.normalize(p);
+}
 function resolveLocationUri(projectRoot, uri) {
   const u = uri.replace(/\\/g, "/").trim();
-  const fileMatch = u.match(/^file:\/(.*)$/i);
+  const fileMatch = u.match(/^file:(.*)$/i);
   if (fileMatch) {
-    return path.normalize(fileMatch[1].replace(/^\/+/, ""));
+    return fileUriToNative(fileMatch[1]);
   }
   const parentMatch = u.match(/^PARENT-(\d+)-PROJECT_LOC(?:(\/.*))?$/);
   if (parentMatch) {
-    const levels = Number(parentMatch[1]);
+    const levels = Math.min(Number(parentMatch[1]), MAX_PARENT_LEVELS);
     const rest = parentMatch[2] ?? "";
     let base = projectRoot;
     for (let i = 0; i < levels; i++) {
-      base = path.dirname(base);
+      const parent = path.dirname(base);
+      if (parent === base) break;
+      base = parent;
     }
     return path.normalize(base + rest.replace(/\//g, path.sep));
   }
@@ -4149,6 +4176,9 @@ function resolveLocationUri(projectRoot, uri) {
 function makeLocationUri(projectRoot, target) {
   const rel = path.relative(projectRoot, target);
   if (path.isAbsolute(rel)) {
+    if (process.platform === "win32" && /^[\\/]{2}[^\\/]/.test(target)) {
+      return "file://" + toPosix(target).replace(/^\/+/, "");
+    }
     return "file:/" + toPosix(target).replace(/^\/+/, "");
   }
   if (!isOutsideRelPath(rel)) {
@@ -4173,15 +4203,22 @@ function makeLocationUri(projectRoot, target) {
 function convertLogicToFullPath(projectRoot, projectName, logicPath, linkedFolders) {
   if (!logicPath) return null;
   let p = logicPath.trim().replace(/^"(.*)"$/, "$1");
-  if (/^\$\{workspace_loc:\/?\$\{ProjName\}\/?\}$/.test(p) || p === "${workspace_loc:/}") {
+  if (/^\$\{workspace_loc:[\\/]?(\$\{ProjName\}[\\/]?)?\}$/.test(p) || p === "${workspace_loc:\\}") {
     return projectRoot;
   }
-  const wsMacro = p.match(/^\$\{workspace_loc:\/?\$\{ProjName\}\/(.+)\}$/) || p.match(/^\$\{workspace_loc:\/(.+)\}$/);
+  const wsMacro = p.match(/^\$\{workspace_loc:[\\/]?(\$\{ProjName\})[\\/](.+)\}$/) || p.match(/^\$\{workspace_loc:[\\/](.+)\}$/);
   if (wsMacro) {
-    return resolveSegs(projectRoot, projectName, wsMacro[1], linkedFolders);
+    const rel = wsMacro[2] ?? wsMacro[1];
+    return resolveSegs(projectRoot, projectName, toPosix(rel), linkedFolders);
   }
-  if (/^\$\{project\}(\/|$)/.test(p)) {
-    return resolveSegs(projectRoot, projectName, p.replace(/^\$\{project\}\//, ""), linkedFolders);
+  if (p === "${project}" || p === "${project}/" || process.platform === "win32" && p === "${project}\\") {
+    return projectRoot;
+  }
+  if (p.startsWith("${project}/")) {
+    return resolveSegs(projectRoot, projectName, p.slice("${project}/".length), linkedFolders);
+  }
+  if (process.platform === "win32" && p.startsWith("${project}\\")) {
+    return resolveSegs(projectRoot, projectName, toPosix(p.slice("${project}\\".length)), linkedFolders);
   }
   if (p.includes("${ProjName}")) {
     return resolveSegs(projectRoot, projectName, p.split("${ProjName}").join(projectName), linkedFolders);
@@ -4199,6 +4236,7 @@ function convertLogicToFullPath(projectRoot, projectName, logicPath, linkedFolde
 }
 function resolveSegs(projectRoot, projectName, relPosix, linkedFolders) {
   const segs = toPosix(relPosix).split("/").filter((s) => s.length && s !== ".");
+  if (!segs.length) return path.normalize(projectRoot);
   const linked = linkedFor(linkedFolders, segs[0]);
   if (linked) {
     return path.normalize(path.join(linked, segs.slice(1).join("/")));
@@ -4503,10 +4541,10 @@ function renameProject(projectRoot, newName, opts = {}) {
       if (key === "org.eclipse.cdt.launch.PROGRAM_NAME") {
         const v = attr.attr("value");
         if (v) {
-          const sep11 = Math.max(v.lastIndexOf("\\"), v.lastIndexOf("/"));
-          const base = v.slice(sep11 + 1);
+          const sep12 = Math.max(v.lastIndexOf("\\"), v.lastIndexOf("/"));
+          const base = v.slice(sep12 + 1);
           const dot = base.lastIndexOf(".");
-          if (dot > 0) attr.setAttr("value", (sep11 >= 0 ? v.slice(0, sep11 + 1) : "") + newName + base.slice(dot));
+          if (dot > 0) attr.setAttr("value", (sep12 >= 0 ? v.slice(0, sep12 + 1) : "") + newName + base.slice(dot));
         }
       } else if (key === "org.eclipse.cdt.launch.PROJECT_ATTR") {
         attr.setAttr("value", newName);
@@ -4604,11 +4642,18 @@ function unscannableLinkedTarget(location) {
     return true;
   }
   if (!st.isDirectory()) return true;
+  let dir;
   try {
-    fs2.readdirSync(location);
+    dir = fs2.opendirSync(location);
+    dir.readSync();
     return false;
   } catch {
     return true;
+  } finally {
+    try {
+      dir == null ? void 0 : dir.closeSync();
+    } catch {
+    }
   }
 }
 function staleLinkedFolders(projectRoot) {
@@ -4630,9 +4675,540 @@ function toPosixParts(p) {
   return p.split("\\").join("/").split("/").filter((s) => s.length > 0 && !/^[A-Za-z]:$/.test(s) && s !== ".");
 }
 
+// src/core/outputHistory.ts
+var fs3 = __toESM(require("fs"));
+var path4 = __toESM(require("path"));
+var import_crypto = require("crypto");
+var CASE_FOLD = process.platform === "win32";
+var fold = (s) => CASE_FOLD ? s.toLowerCase() : s;
+var toPosix2 = (s) => s.split(path4.sep).join("/");
+function updateHistory(previous, writes) {
+  const next = new Map(previous);
+  for (const { rel, sha256 } of writes) {
+    next.set(fold(rel), sha256);
+  }
+  return next;
+}
+function mayReclaim(rel, currentSha, history) {
+  return history.get(fold(rel)) === currentSha;
+}
+function sha256File(absPath) {
+  try {
+    const st = fs3.lstatSync(absPath);
+    if (st.isSymbolicLink() || !st.isFile()) return void 0;
+    return (0, import_crypto.createHash)("sha256").update(fs3.readFileSync(absPath)).digest("hex");
+  } catch {
+    return void 0;
+  }
+}
+function resolveSafeChildDir(parentReal, childName, create) {
+  const target = path4.join(parentReal, childName);
+  let st;
+  for (let attempt = 0; attempt < 5 && !st; attempt++) {
+    try {
+      st = fs3.lstatSync(target);
+    } catch (e) {
+      if ((e == null ? void 0 : e.code) !== "ENOENT") throw e;
+      if (!create) return void 0;
+      try {
+        fs3.mkdirSync(target);
+      } catch (mkErr) {
+        const code = mkErr == null ? void 0 : mkErr.code;
+        if (code !== "EEXIST") throw mkErr;
+      }
+    }
+  }
+  if (!st) throw new Error(`metadata path keeps vanishing: ${target}`);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`refusing to use linked or non-directory metadata path: ${target}`);
+  }
+  const realTarget = fs3.realpathSync.native(target);
+  const parentPrefix = parentReal.endsWith(path4.sep) ? parentReal : parentReal + path4.sep;
+  if (fold(realTarget) === fold(parentReal) || !fold(realTarget).startsWith(fold(parentPrefix))) {
+    throw new Error(`refusing to use metadata path outside project root: ${target} -> ${realTarget}`);
+  }
+  return realTarget;
+}
+function resolveContainedMetaDir(root, segments, create) {
+  const absRoot = path4.resolve(root);
+  let curReal;
+  try {
+    curReal = fs3.realpathSync.native(absRoot);
+  } catch (e) {
+    if ((e == null ? void 0 : e.code) === "ENOENT") {
+      if (!create) return void 0;
+      fs3.mkdirSync(absRoot, { recursive: true });
+      curReal = fs3.realpathSync.native(absRoot);
+    } else {
+      throw e;
+    }
+  }
+  for (const seg of segments) {
+    const next = resolveSafeChildDir(curReal, seg, create);
+    if (!next) return void 0;
+    curReal = next;
+  }
+  return curReal;
+}
+function assertContainedMetaFile(realDir, fileName, allowMissing = true) {
+  const p = path4.join(realDir, fileName);
+  let st;
+  try {
+    st = fs3.lstatSync(p);
+  } catch (e) {
+    if ((e == null ? void 0 : e.code) === "ENOENT" && allowMissing) {
+      return { path: p, exists: false };
+    }
+    throw e;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`refusing to access linked or non-regular metadata file: ${p}`);
+  }
+  const realFile = fs3.realpathSync.native(p);
+  const dirPrefix = realDir.endsWith(path4.sep) ? realDir : realDir + path4.sep;
+  if (!fold(realFile).startsWith(fold(dirPrefix))) {
+    throw new Error(`refusing to access metadata file outside history directory: ${p} -> ${realFile}`);
+  }
+  return { path: p, exists: true };
+}
+function resolveSafeHistoryDir(projectRoot, create) {
+  return resolveContainedMetaDir(projectRoot, [".vscode", "mrvc"], create);
+}
+var HISTORY_LOCK_NAME = "output-history.lock";
+var HISTORY_LOCK_STALE_MS = 15e3;
+var HISTORY_IGNORE_ENTRIES = ["output-history.json", HISTORY_LOCK_NAME, `${HISTORY_LOCK_NAME}.stale.*`];
+var LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+function sleepSync(ms) {
+  Atomics.wait(LOCK_SLEEP_BUF, 0, 0, ms);
+}
+function lockContentionCode(code) {
+  return code === "EEXIST" || code === "EPERM" || code === "EACCES" || code === "EBUSY";
+}
+function isOwnerTokenText(text) {
+  return /^\d+:\d+:[0-9a-f]+$/.test(text.trim());
+}
+function withHistoryLock(realMrvcDir, fn, timeoutMs = 1e3) {
+  const lockPath = path4.join(realMrvcDir, HISTORY_LOCK_NAME);
+  const ownerToken = `${process.pid}:${Date.now()}:${(0, import_crypto.randomBytes)(8).toString("hex")}`;
+  const deadline = Date.now() + timeoutMs;
+  for (; ; ) {
+    try {
+      const fd = fs3.openSync(lockPath, "wx");
+      try {
+        fs3.writeFileSync(fd, `${ownerToken}
+`, "utf-8");
+      } finally {
+        fs3.closeSync(fd);
+      }
+      break;
+    } catch (e) {
+      if (!lockContentionCode(e == null ? void 0 : e.code)) throw e;
+      try {
+        const st = fs3.lstatSync(lockPath);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw new Error(`refusing linked or non-regular lock file: ${lockPath}`);
+        }
+        if (Date.now() - st.mtimeMs > HISTORY_LOCK_STALE_MS) {
+          const claimPath = path4.join(realMrvcDir, `${HISTORY_LOCK_NAME}.stale.${process.pid}.${(0, import_crypto.randomBytes)(4).toString("hex")}`);
+          let claimed = false;
+          try {
+            fs3.renameSync(lockPath, claimPath);
+            claimed = true;
+          } catch (renErr) {
+            const code = renErr == null ? void 0 : renErr.code;
+            if (code !== "ENOENT" && code !== "EACCES" && code !== "EPERM" && code !== "EBUSY") throw renErr;
+          }
+          if (claimed) {
+            let keepClaim = false;
+            try {
+              const claimSt = fs3.lstatSync(claimPath);
+              if (!claimSt.isSymbolicLink() && claimSt.isFile() && Date.now() - claimSt.mtimeMs > HISTORY_LOCK_STALE_MS) {
+                fs3.unlinkSync(claimPath);
+                continue;
+              }
+              if (!claimSt.isSymbolicLink() && claimSt.isFile()) {
+                let claimText;
+                try {
+                  claimText = fs3.readFileSync(claimPath, "utf-8");
+                } catch {
+                  claimText = void 0;
+                }
+                if (claimText === void 0 || !isOwnerTokenText(claimText)) {
+                  keepClaim = true;
+                } else {
+                  try {
+                    fs3.copyFileSync(claimPath, lockPath, fs3.constants.COPYFILE_EXCL);
+                  } catch (copyErr) {
+                    const code = copyErr == null ? void 0 : copyErr.code;
+                    if (code !== "EEXIST" && code !== "ENOENT") keepClaim = true;
+                  }
+                }
+              }
+            } finally {
+              if (!keepClaim) {
+                try {
+                  fs3.unlinkSync(claimPath);
+                } catch {
+                }
+              }
+            }
+            if (keepClaim) {
+              throw new Error(`output-history lock claim could not be restored without overwriting: ${claimPath}`);
+            }
+          }
+        }
+      } catch (statErr) {
+        const code = statErr == null ? void 0 : statErr.code;
+        if (code !== "ENOENT" && !lockContentionCode(code)) throw statErr;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`timed out waiting for output-history lock: ${lockPath}`);
+      }
+      sleepSync(15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      const info = assertContainedMetaFile(realMrvcDir, HISTORY_LOCK_NAME, true);
+      if (info.exists && fs3.readFileSync(info.path, "utf-8").trim() === ownerToken) {
+        fs3.unlinkSync(info.path);
+      }
+    } catch {
+    }
+  }
+}
+function validateHistoryStore(raw, file) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`corrupted output history "${file}": expected a JSON object \u2014 inspect or remove it and rebuild`);
+  }
+  const obj = raw;
+  if (obj.version !== 1) {
+    throw new Error(`unsupported output history version in "${file}": ${String(obj.version)} \u2014 inspect or remove it and rebuild`);
+  }
+  if (!obj.dirs || typeof obj.dirs !== "object" || Array.isArray(obj.dirs)) {
+    throw new Error(`corrupted output history "${file}": missing "dirs" object \u2014 inspect or remove it and rebuild`);
+  }
+  const dirs = {};
+  for (const [k, v] of Object.entries(obj.dirs)) {
+    if (!v || typeof v !== "object" || Array.isArray(v)) {
+      throw new Error(`corrupted output history "${file}": invalid directory entry for "${k}"`);
+    }
+    const entry = v;
+    if (!entry.files || typeof entry.files !== "object" || Array.isArray(entry.files)) {
+      throw new Error(`corrupted output history "${file}": invalid files map for "${k}"`);
+    }
+    if (entry.encoding !== void 0 && typeof entry.encoding !== "string") {
+      throw new Error(`corrupted output history "${file}": invalid encoding for "${k}"`);
+    }
+    if (entry.owned !== void 0 && typeof entry.owned !== "boolean") {
+      throw new Error(`corrupted output history "${file}": invalid ownership flag for "${k}"`);
+    }
+    const cleanFiles = {};
+    for (const [fk, fv] of Object.entries(entry.files)) {
+      if (typeof fv !== "string" || !fv) {
+        throw new Error(`corrupted output history "${file}": invalid hash entry "${fk}" for "${k}"`);
+      }
+      cleanFiles[fk] = fv;
+    }
+    dirs[k] = {
+      files: cleanFiles,
+      ...typeof entry.encoding === "string" ? { encoding: entry.encoding } : {},
+      ...entry.owned === true ? { owned: true } : {}
+    };
+  }
+  return { version: 1, dirs };
+}
+function readHistoryStoreWithMeta(projectRoot) {
+  const realMrvcDir = resolveSafeHistoryDir(projectRoot, false);
+  if (!realMrvcDir) return { store: { version: 1, dirs: {} } };
+  const fileInfo = assertContainedMetaFile(realMrvcDir, "output-history.json", true);
+  if (!fileInfo.exists) return { store: { version: 1, dirs: {} } };
+  let parsed;
+  let rawBuf;
+  let st;
+  try {
+    st = fs3.lstatSync(fileInfo.path);
+    rawBuf = fs3.readFileSync(fileInfo.path);
+    parsed = JSON.parse(rawBuf.toString("utf-8"));
+  } catch (e) {
+    throw new Error(
+      `unreadable or corrupted output history "${fileInfo.path}" (${e instanceof Error ? e.message : String(e)}) \u2014 refusing unverified deletion; inspect or remove the file and rebuild`
+    );
+  }
+  return {
+    store: validateHistoryStore(parsed, fileInfo.path),
+    filePath: fileInfo.path,
+    size: rawBuf.length,
+    mtimeMs: st.mtimeMs
+  };
+}
+function readHistoryStore(projectRoot) {
+  return readHistoryStoreWithMeta(projectRoot).store;
+}
+function historyFileStillIntact(meta) {
+  if (!meta.filePath || meta.size === void 0 || meta.mtimeMs === void 0) return false;
+  try {
+    const st = fs3.lstatSync(meta.filePath, { throwIfNoEntry: false });
+    return Boolean(st && !st.isSymbolicLink() && st.isFile() && st.size === meta.size && st.mtimeMs === meta.mtimeMs);
+  } catch {
+    return false;
+  }
+}
+function appendGitignoreEntriesUnlocked(realMrvcDir, entries) {
+  const info = assertContainedMetaFile(realMrvcDir, ".gitignore", true);
+  if (!info.exists) {
+    fs3.writeFileSync(info.path, entries.join("\n") + "\n", { encoding: "utf-8", flag: "wx" });
+    return;
+  }
+  const raw = fs3.readFileSync(info.path, "utf-8");
+  const lines = raw.split(/\r?\n/);
+  const existing = new Set(lines.map((l) => l.trim()).filter((l) => l.length > 0));
+  const missing = entries.filter((e) => !existing.has(e) && !existing.has("/" + e));
+  if (!missing.length) return;
+  const prefix = raw.length === 0 || raw.endsWith("\n") ? "" : "\n";
+  fs3.appendFileSync(info.path, `${prefix}${missing.join("\n")}
+`, "utf-8");
+}
+function ensureMrvcGitignoreEntries(mrvcDir, entries, opts) {
+  try {
+    if (!entries.length) return true;
+    const realMrvcDir = fs3.realpathSync.native(mrvcDir);
+    if (opts == null ? void 0 : opts.alreadyLocked) {
+      appendGitignoreEntriesUnlocked(realMrvcDir, entries);
+    } else {
+      withHistoryLock(realMrvcDir, () => appendGitignoreEntriesUnlocked(realMrvcDir, entries));
+    }
+    const info = assertContainedMetaFile(realMrvcDir, ".gitignore", true);
+    if (!info.exists) return false;
+    const lines = fs3.readFileSync(info.path, "utf-8").split(/\r?\n/).map((l) => l.trim());
+    return entries.every((e) => lines.includes(e) || lines.includes("/" + e));
+  } catch {
+    return false;
+  }
+}
+function ensureHistoryIgnore(realMrvcDir) {
+  return ensureMrvcGitignoreEntries(realMrvcDir, HISTORY_IGNORE_ENTRIES, { alreadyLocked: true });
+}
+function writeHistoryStore(projectRoot, store) {
+  const realMrvcDir = resolveSafeHistoryDir(projectRoot, true);
+  const fileInfo = assertContainedMetaFile(realMrvcDir, "output-history.json", true);
+  if (!ensureHistoryIgnore(realMrvcDir)) {
+    throw new Error("refusing to write output-history.json: .gitignore entries could not be confirmed");
+  }
+  const tmp = path4.join(realMrvcDir, `output-history.json.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
+  try {
+    fs3.writeFileSync(tmp, JSON.stringify(store) + "\n", { encoding: "utf-8", flag: "wx" });
+    assertContainedMetaFile(realMrvcDir, "output-history.json", true);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs3.renameSync(tmp, fileInfo.path);
+        break;
+      } catch (e) {
+        const code = e == null ? void 0 : e.code;
+        if (attempt < 4 && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+          sleepSync(10);
+          continue;
+        }
+        throw e;
+      }
+    }
+  } catch (e) {
+    try {
+      fs3.unlinkSync(tmp);
+    } catch {
+    }
+    throw e;
+  }
+}
+function resolveContainedRealDir(projectRoot, buildDir) {
+  const root = path4.resolve(projectRoot);
+  const d = path4.resolve(root, buildDir);
+  try {
+    const lst = fs3.lstatSync(d);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return void 0;
+    const realR = fs3.realpathSync.native(root);
+    const realD = fs3.realpathSync.native(d);
+    const realPrefix = realR.endsWith(path4.sep) ? realR : realR + path4.sep;
+    if (fold(realD) === fold(realR) || !fold(realD).startsWith(fold(realPrefix))) return void 0;
+    return realD;
+  } catch {
+    return void 0;
+  }
+}
+function safeChildPath(realDir, rel) {
+  const normRel = toPosix2(rel).replace(/^\/+/, "");
+  if (!normRel || normRel === "." || normRel === ".." || normRel.startsWith("../")) return void 0;
+  const abs = path4.resolve(realDir, normRel);
+  const prefix = realDir.endsWith(path4.sep) ? realDir : realDir + path4.sep;
+  if (!fold(abs).startsWith(fold(prefix))) return void 0;
+  return { normRel, abs };
+}
+function loadDirHistory(projectRoot, realDir) {
+  const store = readHistoryStore(projectRoot);
+  const entry = store.dirs[fold(realDir)];
+  if (!entry) return { files: /* @__PURE__ */ new Map(), owned: false };
+  return {
+    files: new Map(Object.entries(entry.files)),
+    encoding: entry.encoding,
+    owned: entry.owned === true
+  };
+}
+function recordWrittenFilesWithHashes(projectRoot, buildDir, hashes, encoding) {
+  try {
+    const realD = resolveContainedRealDir(projectRoot, buildDir);
+    if (!realD) return;
+    const writes = [];
+    for (const [rel, sha256] of hashes) {
+      const target = safeChildPath(realD, rel);
+      if (!target || !sha256) continue;
+      const st = fs3.lstatSync(target.abs, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+      writes.push({ rel: target.normRel, sha256 });
+    }
+    commitWrittenFiles(projectRoot, realD, writes, encoding);
+  } catch {
+  }
+}
+function mapsEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) if (b.get(k) !== v) return false;
+  return true;
+}
+function commitWrittenFiles(projectRoot, realD, writes, encoding) {
+  if (!writes.length && !encoding) return;
+  const realMrvcDir = resolveSafeHistoryDir(projectRoot, true);
+  withHistoryLock(realMrvcDir, () => {
+    const readMeta = readHistoryStoreWithMeta(projectRoot);
+    const store = readMeta.store;
+    const dirKey = fold(realD);
+    const prevEntry = store.dirs[dirKey];
+    const prevMap = new Map(prevEntry ? Object.entries(prevEntry.files) : []);
+    const nextMap = updateHistory(prevMap, writes);
+    const nextEncoding = encoding ?? (prevEntry == null ? void 0 : prevEntry.encoding);
+    const filesObj = {};
+    for (const [k, v] of nextMap) filesObj[k] = v;
+    if ((prevEntry == null ? void 0 : prevEntry.owned) === true && prevEntry.encoding === nextEncoding && mapsEqual(prevMap, nextMap) && historyFileStillIntact(readMeta)) {
+      if (!ensureHistoryIgnore(realMrvcDir)) {
+        throw new Error("refusing to leave output-history.json unignored");
+      }
+      return;
+    }
+    store.dirs[dirKey] = {
+      files: filesObj,
+      encoding: nextEncoding,
+      // a recorded write proves this directory is build output (round16 P3 #31)
+      owned: true
+    };
+    writeHistoryStore(projectRoot, store);
+  });
+}
+function recordDirOwned(projectRoot, buildDir) {
+  try {
+    const realD = resolveContainedRealDir(projectRoot, buildDir);
+    if (!realD) return;
+    const realMrvcDir = resolveSafeHistoryDir(projectRoot, true);
+    withHistoryLock(realMrvcDir, () => {
+      const readMeta = readHistoryStoreWithMeta(projectRoot);
+      const store = readMeta.store;
+      const dirKey = fold(realD);
+      const prevEntry = store.dirs[dirKey];
+      if ((prevEntry == null ? void 0 : prevEntry.owned) && historyFileStillIntact(readMeta)) {
+        if (!ensureHistoryIgnore(realMrvcDir)) {
+          throw new Error("refusing to leave output-history.json unignored");
+        }
+        return;
+      }
+      store.dirs[dirKey] = {
+        files: (prevEntry == null ? void 0 : prevEntry.files) ?? {},
+        ...(prevEntry == null ? void 0 : prevEntry.encoding) ? { encoding: prevEntry.encoding } : {},
+        owned: true
+      };
+      writeHistoryStore(projectRoot, store);
+    });
+  } catch {
+  }
+}
+function snapshotExistingOutputs(buildDir, relPaths) {
+  const snap = /* @__PURE__ */ new Map();
+  try {
+    const lstDir = fs3.lstatSync(buildDir);
+    if (lstDir.isSymbolicLink() || !lstDir.isDirectory()) return snap;
+    const realD = fs3.realpathSync.native(buildDir);
+    for (const rawRel of relPaths) {
+      const target = safeChildPath(realD, rawRel);
+      if (!target) continue;
+      try {
+        const st = fs3.lstatSync(target.abs, { throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+        const sha256 = (0, import_crypto.createHash)("sha256").update(fs3.readFileSync(target.abs)).digest("hex");
+        snap.set(fold(target.normRel), { mtimeMs: st.mtimeMs, size: st.size, sha256 });
+      } catch {
+      }
+    }
+  } catch {
+  }
+  return snap;
+}
+function recordBuildOutputs(projectRoot, buildDir, relPaths, before) {
+  try {
+    const realD = resolveContainedRealDir(projectRoot, buildDir);
+    if (!realD) return;
+    const writes = [];
+    for (const rawRel of relPaths) {
+      const target = safeChildPath(realD, rawRel);
+      if (!target) continue;
+      try {
+        const st = fs3.lstatSync(target.abs, { throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+        const prev = before.get(fold(target.normRel));
+        if (!prev || st.mtimeMs !== prev.mtimeMs || st.size !== prev.size) {
+          const sha2 = (0, import_crypto.createHash)("sha256").update(fs3.readFileSync(target.abs)).digest("hex");
+          writes.push({ rel: target.normRel, sha256: sha2 });
+          continue;
+        }
+        const sha = (0, import_crypto.createHash)("sha256").update(fs3.readFileSync(target.abs)).digest("hex");
+        if (sha !== prev.sha256) writes.push({ rel: target.normRel, sha256: sha });
+      } catch {
+      }
+    }
+    if (writes.length) commitWrittenFiles(projectRoot, realD, writes);
+  } catch {
+  }
+}
+function pruneDeletedHistory(projectRoot, realDir, deletedRels) {
+  if (!deletedRels.length) return;
+  try {
+    const realMrvcDir = resolveSafeHistoryDir(projectRoot, false);
+    if (!realMrvcDir) return;
+    withHistoryLock(realMrvcDir, () => {
+      const store = readHistoryStore(projectRoot);
+      const dirKey = fold(realDir);
+      const entry = store.dirs[dirKey];
+      if (!entry) return;
+      let changed = false;
+      for (const rel of deletedRels) {
+        const k = fold(rel);
+        if (k in entry.files) {
+          delete entry.files[k];
+          changed = true;
+        }
+      }
+      if (!changed) return;
+      if (Object.keys(entry.files).length === 0 && entry.owned !== true) {
+        delete store.dirs[dirKey];
+      }
+      writeHistoryStore(projectRoot, store);
+    });
+  } catch {
+  }
+}
+
 // src/core/cproject.ts
 var OPT_BASE = "ilg.gnumcueclipse.managedbuild.cross.riscv.option.";
 var TOOL_BASE = "ilg.gnumcueclipse.managedbuild.cross.riscv.tool.";
+var REMOVED_ENTRY_MAX = 50;
 function foldPathOnPlatform(s) {
   return process.platform === "win32" ? s.toLowerCase() : s;
 }
@@ -4684,8 +5260,15 @@ var Cproject = class _Cproject {
     /** .project display name — MRS2's ${ProjName} (may differ from the dir) */
     this.projectDisplayName = "";
     this.suffixIndex = /* @__PURE__ */ new Map();
+    /** Named sourceEntries removed by excludeResource carry an excluding list
+     *  that belongs to the folder's build state (EVT Startup keeps one of two
+     *  startup_*.S files this way). The Exclude and Include commands load the
+     *  project independently, so the instance map alone cannot bridge them —
+     *  the list is also kept in a small sidecar under .vscode/mrvc/
+     *  (round16 P3-19). */
+    this.removedEntryExcluding = /* @__PURE__ */ new Map();
     this.file = file;
-    this.projectRoot = path4.dirname(file);
+    this.projectRoot = path5.dirname(file);
     try {
       const proj = readProjectFile(this.projectRoot, { repair: opts == null ? void 0 : opts.repairProject });
       this.projectDisplayName = proj.name ?? "";
@@ -4693,7 +5276,7 @@ var Cproject = class _Cproject {
       this.cppProject = proj.natures.includes("org.eclipse.cdt.core.ccnature") || proj.natures.includes("org.eclipse.cdt.core.cxxnature");
     } catch {
     }
-    const raw = fs3.readFileSync(file, "utf-8");
+    const raw = fs4.readFileSync(file, "utf-8");
     this.root = parseXml(raw);
     const cconfigs = this.root.findAll((e) => e.name === "cconfiguration");
     const cfg = cconfigs[configIndex] ?? cconfigs[0] ?? this.root.find((e) => e.name === "configuration");
@@ -4728,21 +5311,21 @@ var Cproject = class _Cproject {
     for (const entry of this.sourceEntries) {
       const name = entry.name;
       if (!name || [...this.linkedFolders.keys()].some((k) => foldName2(k) === foldName2(name))) continue;
-      if (fs3.existsSync(path4.join(this.projectRoot, name))) continue;
+      if (fs4.existsSync(path5.join(this.projectRoot, name))) continue;
       let resolved = null;
       for (const t of this.linkedFolders.values()) {
-        const cand = path4.join(path4.dirname(t), name);
-        if (fs3.existsSync(cand)) {
+        const cand = path5.join(path5.dirname(t), name);
+        if (fs4.existsSync(cand)) {
           resolved = cand;
           break;
         }
       }
       for (let level = 0; level <= 6 && !resolved; level++) {
         let base = this.projectRoot;
-        for (let i = 0; i < level; i++) base = path4.dirname(base);
-        for (const cand of [path4.join(base, name), path4.join(base, "SRC", name)]) {
-          if (fs3.existsSync(cand)) {
-            resolved = path4.normalize(cand);
+        for (let i = 0; i < level; i++) base = path5.dirname(base);
+        for (const cand of [path5.join(base, name), path5.join(base, "SRC", name)]) {
+          if (fs4.existsSync(cand)) {
+            resolved = path5.normalize(cand);
             break;
           }
         }
@@ -4753,7 +5336,20 @@ var Cproject = class _Cproject {
     }
   }
   static load(projectRoot, opts) {
-    return new _Cproject(path4.join(projectRoot, ".cproject"), 0, opts);
+    return new _Cproject(path5.join(projectRoot, ".cproject"), 0, opts);
+  }
+  /** Configuration names from raw .cproject TEXT, without loading the .project
+   *  or resolving implicit links — the linked-folder output-dir check only
+   *  needs the names list (round16 perf P1). Same parser, <toolChain> gate and
+   *  name rule as the instance model (final review P3-1). */
+  static configurationNamesFromSource(raw) {
+    const root = parseXml(raw);
+    const cconfigs = root.findAll((e) => e.name === "cconfiguration");
+    const active = cconfigs[0] ?? root.find((e) => e.name === "configuration");
+    if (!active || !active.find((e) => e.name === "toolChain")) {
+      throw new Error(".cproject: no <toolChain> found");
+    }
+    return cconfigs.map((el) => configurationName(el));
   }
   /** a configuration-scoped model: index 0 is the ACTIVE configuration (the
    * default); 1..n are the remaining ones, used only for read-only builds
@@ -4761,7 +5357,7 @@ var Cproject = class _Cproject {
    * follow the chosen configuration; the exclusion table still comes from
    * index 0 (MRS parity — see entriesConfig). */
   static loadConfigAt(projectRoot, index, opts) {
-    return new _Cproject(path4.join(projectRoot, ".cproject"), index, opts);
+    return new _Cproject(path5.join(projectRoot, ".cproject"), index, opts);
   }
   get isCpp() {
     return this.cppProject;
@@ -4769,11 +5365,13 @@ var Cproject = class _Cproject {
   /** every <cconfiguration> in file order — index 0 is the ACTIVE one
    * (MRS2 stores "active" as array position, never as a flag) */
   get configurationElements() {
-    return this.root.findAll((e) => e.name === "cconfiguration");
+    this.configElementsCache ??= this.root.findAll((e) => e.name === "cconfiguration");
+    return this.configElementsCache.slice();
   }
   /** configuration names in file order (same strings as MRS2's list) */
   get configurationNames() {
-    return this.configurationElements.map((el) => configurationName(el));
+    this.configNamesCache ??= this.configurationElements.map((el) => configurationName(el));
+    return this.configNamesCache.slice();
   }
   /** stable identity of the ACTIVE configuration — the cconfiguration
    *  element's id attribute. An EXTERNAL switch (MRS / MCP) reorders the
@@ -4798,13 +5396,13 @@ var Cproject = class _Cproject {
    * the same config, so a swap between them is undetectable AND harmless.
    */
   activeConfigurationFingerprint() {
-    return (0, import_crypto.createHash)("sha256").update(canonicalShape(this.configurationElements[0])).digest("hex");
+    return (0, import_crypto2.createHash)("sha256").update(canonicalShape(this.configurationElements[0])).digest("hex");
   }
   /** content fingerprints of EVERY configuration, in file order — the
    *  Manage-dialog staleness resolver matches a rendered row against this
    *  list (see configView resolveRowIndex). */
   configurationFingerprints() {
-    return this.configurationElements.map((el) => (0, import_crypto.createHash)("sha256").update(canonicalShape(el)).digest("hex"));
+    return this.configurationElements.map((el) => (0, import_crypto2.createHash)("sha256").update(canonicalShape(el)).digest("hex"));
   }
   /** configuration names used by more than one configuration — each once,
    * first-seen order; empty when unique. Duplicate names SHARE one output
@@ -4817,7 +5415,7 @@ var Cproject = class _Cproject {
     return cfgAttr === "${ProjName}" ? this.projectName : cfgAttr;
   }
   get projectName() {
-    return this.projectDisplayName || path4.basename(this.projectRoot);
+    return this.projectDisplayName || path5.basename(this.projectRoot);
   }
   /**
    * The inner <configuration> element carrying the build identity
@@ -4953,10 +5551,29 @@ var Cproject = class _Cproject {
     if (v === void 0) return fallback;
     return v === "true";
   }
-  /** enumerated value reduced to its last path segment: "...arch.rv32i" -> "rv32i" */
+  /**
+   * Enumerated choice id with its option-id prefix stripped.
+   *
+   * CDT/MRS store the choice as its FULL plugin id
+   * ("...option.c.compiler.std.gnu99"), so taking the last '.' segment is
+   * only correct for single-segment choices. Dotted choices exist —
+   * "iso9899.1994090" (C89/AMD1) became "1994090" and every consumer fell
+   * back to the gnu11 default (round16 P3-77). Strip the option's own
+   * superClass prefix (plus the CDT "option.base." infix form) instead, and
+   * keep the last-segment reduce only for values that name ANOTHER option's
+   * id (e.g. target.isa.base stores "...option.target.arch.rv32i").
+   */
   optionEnum(suffix) {
-    const v = this.optionValue(suffix);
+    const opt = this.option(suffix);
+    if (!opt) return void 0;
+    const v = opt.attr("value");
     if (v === void 0) return void 0;
+    const sc = opt.attr("superClass");
+    if (sc) {
+      if (v.startsWith(sc + ".")) return v.slice(sc.length + 1);
+      const baseForm = sc.replace(".option.", ".option.base.");
+      if (baseForm !== sc && v.startsWith(baseForm + ".")) return v.slice(baseForm.length + 1);
+    }
     const segs = v.split(".");
     return segs[segs.length - 1];
   }
@@ -4994,12 +5611,15 @@ var Cproject = class _Cproject {
     return this.optionBool("addtools.printsize", false);
   }
   get sourceEntries() {
-    const entries = this.entriesConfig.findAll((e) => e.name === "entry" && e.attr("kind") === "sourcePath");
-    return entries.map((element) => ({
-      name: element.attr("name") ?? "",
-      excluding: (element.attr("excluding") ?? "").split("|").map((s) => s.trim()).filter((s) => s.length > 0),
-      element
-    }));
+    if (!this.sourceEntriesRaw) {
+      const entries = this.entriesConfig.findAll((e) => e.name === "entry" && e.attr("kind") === "sourcePath");
+      this.sourceEntriesRaw = entries.map((element) => ({
+        name: element.attr("name") ?? "",
+        excluding: (element.attr("excluding") ?? "").split("|").map((s) => s.trim()).filter((s) => s.length > 0),
+        element
+      }));
+    }
+    return this.sourceEntriesRaw.map((e) => ({ name: e.name, excluding: [...e.excluding], element: e.element }));
   }
   /** ---- write accessors ---- */
   /**
@@ -5018,9 +5638,11 @@ var Cproject = class _Cproject {
    */
   excludeResource(logicPath) {
     var _a;
+    this.sourceEntriesRaw = void 0;
     if (!logicPath.includes("/")) {
       const named = this.namedEntryEl(logicPath);
       if (named) {
+        this.rememberRemovedEntryExcluding(logicPath, splitExcluding(named));
         (_a = named.parent) == null ? void 0 : _a.removeChild(named);
         const root = this.rootEntryEl(true);
         const cur2 = splitExcluding(root);
@@ -5045,31 +5667,175 @@ var Cproject = class _Cproject {
    * excludeResource removed gets that entry BACK — MRS2 files pair such
    * folders with their own sourceEntry, and without it the leftover root
    * token would keep reading as a real exclusion.
+   *
+   * The root entry is PROJECT-root relative: only the full logic path may
+   * match there. The folder-relative spelling belongs to the named entry —
+   * applying it to the root entry stripped a DIFFERENT root file's token
+   * when the folder and the project root carried the same file name
+   * (round16 P3-18).
    */
   includeResource(logicPath) {
+    this.sourceEntriesRaw = void 0;
     const top = logicPath.includes("/") ? logicPath.slice(0, logicPath.indexOf("/")) : "";
     const rel = logicPath.includes("/") ? logicPath.slice(logicPath.indexOf("/") + 1) : logicPath;
-    const variants = new Set([logicPath, logicPath + "/", rel, rel + "/"].map(foldName2));
-    const isVariant = (t) => variants.has(foldName2(t));
+    const fullVariants = new Set([logicPath, logicPath + "/"].map(foldName2));
+    const relVariants = new Set([logicPath, logicPath + "/", rel, rel + "/"].map(foldName2));
+    const isVariant = (t, variants) => variants.has(foldName2(t));
     const rootEl = this.rootEntryEl(false);
     const wasTopExcluded = !top && !!rootEl && splitExcluding(rootEl).some((tk) => foldName2(tk) === foldName2(logicPath) || foldName2(tk) === foldName2(logicPath + "/"));
-    const targets = [this.namedEntryEl(top), rootEl];
-    for (const entry of targets) {
+    const targets = [
+      [this.namedEntryEl(top), relVariants],
+      [rootEl, fullVariants]
+    ];
+    for (const [entry, variants] of targets) {
       if (!entry) continue;
       const cur = splitExcluding(entry);
-      const next = cur.filter((t) => !isVariant(t));
+      const next = cur.filter((t) => !isVariant(t, variants));
       if (next.length !== cur.length) {
         setExcludingAttr(entry, next.join("|"));
       }
     }
-    if (wasTopExcluded && !this.namedEntryEl(logicPath)) {
+    if (wasTopExcluded && !this.namedEntryEl(logicPath) && this.logicPathIsDirectory(logicPath)) {
       const wrap = this.sourceEntriesWrap(true);
       const el = new XElement("entry");
       el.setAttr("flags", "VALUE_WORKSPACE_PATH|RESOLVED");
       el.setAttr("kind", "sourcePath");
       el.setAttr("name", logicPath);
+      const preserved = this.takeRemovedEntryExcluding(logicPath);
+      if (preserved == null ? void 0 : preserved.length) setExcludingAttr(el, preserved.join("|"));
       wrap.append(el);
     }
+  }
+  /** true when the logic path names a linked folder or an existing real
+   *  directory — used to decide whether includeResource may synthesize a
+   *  sourceEntry (never for a plain file; round16 P2-1) */
+  logicPathIsDirectory(logicPath) {
+    for (const k of this.linkedFolders.keys()) {
+      if (foldName2(k) === foldName2(logicPath)) return true;
+    }
+    try {
+      return fs4.statSync(path5.join(this.projectRoot, logicPath)).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+  removedEntriesFile() {
+    return path5.join(this.projectRoot, ".vscode", "mrvc", "excluded-entries.json");
+  }
+  /** The sidecar path, only when the .vscode/mrvc chain is REAL directories
+   *  inside the project (round16 follow-up): a junction/symlink there would
+   *  make Exclude From Build write outside the project (the same containment
+   *  rule outputHistory/flashAck enforce). Undefined = skip the sidecar; the
+   *  instance map still bridges this session. */
+  safeRemovedEntriesPath(create) {
+    const root = path5.resolve(this.projectRoot);
+    let rootReal;
+    try {
+      rootReal = fs4.realpathSync.native(root);
+    } catch {
+      return void 0;
+    }
+    const rootPrefix = rootReal.endsWith(path5.sep) ? rootReal : rootReal + path5.sep;
+    let cur = root;
+    for (const seg of [".vscode", "mrvc"]) {
+      const next = path5.join(cur, seg);
+      let st;
+      try {
+        st = fs4.lstatSync(next);
+      } catch (e) {
+        if (e.code !== "ENOENT" || !create) return void 0;
+        try {
+          fs4.mkdirSync(next);
+        } catch (me) {
+          if (me.code !== "EEXIST") return void 0;
+        }
+        try {
+          st = fs4.lstatSync(next);
+        } catch {
+          return void 0;
+        }
+      }
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) return void 0;
+      try {
+        const real = fs4.realpathSync.native(next);
+        if (foldName2(real) !== foldName2(rootReal) && !foldName2(real).startsWith(foldName2(rootPrefix))) return void 0;
+      } catch {
+        return void 0;
+      }
+      cur = next;
+    }
+    const file = path5.join(cur, "excluded-entries.json");
+    try {
+      const st = fs4.lstatSync(file);
+      if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) return void 0;
+      const realFile = fs4.realpathSync.native(file);
+      const realDir = fs4.realpathSync.native(cur);
+      const dirPrefix = realDir.endsWith(path5.sep) ? realDir : realDir + path5.sep;
+      if (!foldName2(realFile).startsWith(foldName2(dirPrefix))) return void 0;
+    } catch (e) {
+      if (e.code !== "ENOENT") return void 0;
+    }
+    return file;
+  }
+  /** tolerant sidecar read: absent/corrupt data must never block the edit —
+   *  the worst case is a recreated entry without its old excluding list */
+  readRemovedEntries() {
+    const out = {};
+    const file = this.safeRemovedEntriesPath(false);
+    if (!file) return out;
+    try {
+      const doc = JSON.parse(fs4.readFileSync(file, "utf-8"));
+      const entries = doc == null ? void 0 : doc.entries;
+      if (!entries || typeof entries !== "object" || Array.isArray(entries)) return out;
+      for (const [k, v] of Object.entries(entries)) {
+        if (!k || !Array.isArray(v)) continue;
+        const tokens = v.filter((t) => typeof t === "string" && t.length > 0);
+        if (tokens.length) out[k] = tokens;
+      }
+    } catch {
+    }
+    return out;
+  }
+  writeRemovedEntries(entries) {
+    const file = this.safeRemovedEntriesPath(true);
+    if (!file) return;
+    try {
+      ensureMrvcGitignoreEntries(fs4.realpathSync.native(path5.dirname(file)), ["excluded-entries.json"]);
+    } catch {
+    }
+    try {
+      const keys = Object.keys(entries);
+      for (const k of keys.slice(0, Math.max(0, keys.length - REMOVED_ENTRY_MAX))) delete entries[k];
+      fs4.writeFileSync(file, JSON.stringify({ version: 1, entries }, null, "	"), "utf-8");
+    } catch {
+    }
+  }
+  rememberRemovedEntryExcluding(logicPath, excluding) {
+    if (!excluding.length) return;
+    this.removedEntryExcluding.set(foldName2(logicPath), excluding);
+    const entries = this.readRemovedEntries();
+    for (const k of Object.keys(entries)) {
+      if (foldName2(k) === foldName2(logicPath)) delete entries[k];
+    }
+    entries[logicPath] = excluding;
+    this.writeRemovedEntries(entries);
+  }
+  takeRemovedEntryExcluding(logicPath) {
+    const key = foldName2(logicPath);
+    const fromMemory = this.removedEntryExcluding.get(key);
+    this.removedEntryExcluding.delete(key);
+    const entries = this.readRemovedEntries();
+    let fromDisk;
+    let changed = false;
+    for (const k of Object.keys(entries)) {
+      if (foldName2(k) === key) {
+        fromDisk = entries[k];
+        delete entries[k];
+        changed = true;
+      }
+    }
+    if (changed) this.writeRemovedEntries(entries);
+    return fromMemory ?? fromDisk;
   }
   /** named sourceEntry of the top-level folder, else the root entry */
   exclusionTarget(logicPath) {
@@ -5335,7 +6101,10 @@ var Cproject = class _Cproject {
     return this.toolChain;
   }
   save() {
-    fs3.writeFileSync(this.file, serializeXml(this.root), "utf-8");
+    this.sourceEntriesRaw = void 0;
+    this.configElementsCache = void 0;
+    this.configNamesCache = void 0;
+    fs4.writeFileSync(this.file, serializeXml(this.root), "utf-8");
   }
 };
 function canonicalShape(el) {
@@ -5380,10 +6149,846 @@ function guessValueType(suffix) {
   }
   return "boolean";
 }
+function validateBuildIdentityField(field, value, options) {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return (options == null ? void 0 : options.allowEmpty) ? void 0 : `${field} must be a plain name segment \u2014 cannot be empty`;
+  }
+  if (field === "artifactName" && (options == null ? void 0 : options.allowProjNameMacro) && trimmed === "${ProjName}") {
+    return void 0;
+  }
+  if (/[\\/\r\n\0`$;&|'"<>#:%=\s]/.test(trimmed)) {
+    return `${field} must be a plain name segment \u2014 no path separators, whitespace or make/shell metacharacters (got "${trimmed}")`;
+  }
+  return void 0;
+}
+
+// src/core/linkLock.ts
+var fs5 = __toESM(require("fs"));
+var os = __toESM(require("os"));
+var path6 = __toESM(require("path"));
+var crypto = __toESM(require("crypto"));
+var import_child_process = require("child_process");
+var PLACEHOLDER_PREFIX = "MRVC-LOCK-PLACEHOLDER ";
+var PARKED_INFIX = ".stale.";
+var DEFAULT_STALE_MS = 30 * 60 * 1e3;
+var MAX_ROUNDS = 6;
+var MAX_MALFORMED_GRACE_MS = 5e3;
+var HARD_MAX_AGE_MS = 6 * 60 * 60 * 1e3;
+var START_CLOCK_TOLERANCE_MS = 3e3;
+var CREATOR_WINDOW_MS = 50;
+var CREATOR_SPIN_MS = 5;
+var IO_WAIT_MS = 50;
+var IO_SPIN_MS = 4;
+var TRANSIENT_CODES = /* @__PURE__ */ new Set(["EPERM", "EBUSY", "EACCES"]);
+var PLACEHOLDER_WAIT_MS = 1e3;
+var PARKED_MIN_AGE_MS = 2e3;
+var EXPIRED_MS = 12 * 60 * 60 * 1e3;
+function defaultLinkLockPath() {
+  var _a;
+  const override = (_a = process.env.MRVC_LINK_LOCK_PATH) == null ? void 0 : _a.trim();
+  if (override) return path6.resolve(override);
+  return path6.join(os.homedir(), ".mrvc", "link-op.lock");
+}
+var LINK_UTILITY_OWNER = "vscode:WCH-LinkUtility";
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = err.code;
+    return code !== "ESRCH";
+  }
+}
+function fileIdentity(st) {
+  return st.ino === 0n ? void 0 : `${st.dev}:${st.ino}`;
+}
+function isRegular(st) {
+  return !st.isSymbolicLink() && st.isFile();
+}
+function namesALink(file) {
+  try {
+    fs5.readlinkSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function nonRegular(lockPath) {
+  return Object.assign(new Error(`Refusing non-regular lock file: ${lockPath}`), { code: "MRVC_SYMLINK" });
+}
+function placeholderPid(marker) {
+  const m = /^MRVC-LOCK-PLACEHOLDER (\d+) /.exec(marker);
+  return m ? Number(m[1]) : void 0;
+}
+function readLockInfo(file) {
+  let st;
+  try {
+    st = fs5.lstatSync(file, { bigint: true });
+  } catch {
+    return void 0;
+  }
+  for (let look = 0; st.isSymbolicLink() && !namesALink(file) && look < 2; look++) {
+    try {
+      st = fs5.lstatSync(file, { bigint: true });
+    } catch {
+      return void 0;
+    }
+  }
+  if (!isRegular(st)) throw nonRegular(file);
+  const id = fileIdentity(st);
+  const mtimeMs = Number(st.mtimeNs) / 1e6;
+  const size = Number(st.size);
+  if (st.size === 0n) return { createdAtKnown: false, mtimeMs, size, id };
+  const raw = fs5.readFileSync(file, "utf8");
+  if (raw.startsWith(PLACEHOLDER_PREFIX)) {
+    return { createdAtKnown: false, mtimeMs, size, id, marker: raw, markerPid: placeholderPid(raw) };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+  }
+  if (parsed && typeof parsed.pid === "number" && typeof parsed.nonce === "string") {
+    const recorded = parsed.createdAt;
+    const createdAtKnown = typeof recorded === "number" && Number.isFinite(recorded);
+    return {
+      payload: {
+        pid: parsed.pid,
+        nonce: parsed.nonce,
+        owner: typeof parsed.owner === "string" ? parsed.owner : "unknown",
+        createdAt: createdAtKnown ? recorded : mtimeMs,
+        renews: parsed.renews === true,
+        lease: typeof parsed.lease === "number" && Number.isFinite(parsed.lease) && parsed.lease > 0 ? parsed.lease : void 0
+      },
+      createdAtKnown,
+      mtimeMs,
+      size,
+      id
+    };
+  }
+  return { createdAtKnown: false, mtimeMs, size, id };
+}
+function readLock(file) {
+  try {
+    return readLockInfo(file);
+  } catch (err) {
+    if (err.code === "ENOENT") return void 0;
+    throw err;
+  }
+}
+function sameLockFile(a, b) {
+  var _a, _b, _c, _d;
+  return a.id === b.id && a.mtimeMs === b.mtimeMs && a.size === b.size && a.marker === b.marker && ((_a = a.payload) == null ? void 0 : _a.pid) === ((_b = b.payload) == null ? void 0 : _b.pid) && ((_c = a.payload) == null ? void 0 : _c.nonce) === ((_d = b.payload) == null ? void 0 : _d.nonce);
+}
+function processStartMs(pid) {
+  var _a;
+  if (!Number.isInteger(pid) || pid <= 0) return void 0;
+  if (process.platform === "win32") {
+    const exe = path6.join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const r2 = (0, import_child_process.spawnSync)(
+      fs5.existsSync(exe) ? exe : "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        `$ErrorActionPreference='Stop'; ([DateTimeOffset]([System.Diagnostics.Process]::GetProcessById(${pid})).StartTime).ToUnixTimeMilliseconds()`
+      ],
+      { encoding: "utf8", timeout: 8e3, windowsHide: true }
+    );
+    const ms = Number((r2.stdout ?? "").trim());
+    return r2.status === 0 && Number.isFinite(ms) && ms > 0 ? ms : void 0;
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = fs5.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const startTicks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+      const btime = Number((_a = /^btime (\d+)$/m.exec(fs5.readFileSync("/proc/stat", "utf8"))) == null ? void 0 : _a[1]);
+      if (!Number.isFinite(startTicks) || !Number.isFinite(btime)) return void 0;
+      return btime * 1e3 + startTicks * 10;
+    } catch {
+      return void 0;
+    }
+  }
+  const r = (0, import_child_process.spawnSync)("ps", ["-o", "etime=", "-p", String(pid)], { encoding: "utf8", timeout: 8e3 });
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec((r.stdout ?? "").trim());
+  if (r.status !== 0 || !m) return void 0;
+  const seconds = Number(m[1] || 0) * 86400 + Number(m[2] || 0) * 3600 + Number(m[3] || 0) * 60 + Number(m[4] || 0);
+  return Date.now() - seconds * 1e3;
+}
+var heldNonces = /* @__PURE__ */ new Set();
+var nonceKey = (lockPath, nonce) => `${lockPath}\0${nonce}`;
+function leaseMs(staleMs) {
+  return typeof staleMs === "number" && Number.isFinite(staleMs) && staleMs > 0 ? staleMs : DEFAULT_STALE_MS;
+}
+function renewalIntervalMs(staleMs) {
+  return Math.min(6e4, Math.max(20, Math.floor(leaseMs(staleMs) / 5)));
+}
+function lockAgeMs(info, now) {
+  return now - Math.min(info.mtimeMs, now);
+}
+function isReclaimable(info, lockPath, staleMs, malformedGraceMs, hardMaxMs, now) {
+  if (info.markerPid !== void 0 && (info.markerPid === process.pid || !isPidAlive(info.markerPid))) {
+    return true;
+  }
+  const p = info.payload;
+  if (!p) {
+    return lockAgeMs(info, now) > malformedGraceMs;
+  }
+  if (p.pid === process.pid) {
+    return !heldNonces.has(nonceKey(lockPath, p.nonce));
+  }
+  if (!isPidAlive(p.pid)) return true;
+  if (lockAgeMs(info, now) <= Math.max(staleMs, p.lease ?? 0)) return false;
+  if (p.renews) {
+    return true;
+  }
+  if (lockAgeMs(info, now) > hardMaxMs) return true;
+  if (!info.createdAtKnown) return false;
+  const startedAt = processStartMs(p.pid);
+  if (startedAt === void 0) return true;
+  return startedAt > p.createdAt + START_CLOCK_TOLERANCE_MS;
+}
+function sleep(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+    }
+  }
+}
+function makeIoWait() {
+  let deadline;
+  let spinUntil = 0;
+  const more = () => {
+    if (deadline === void 0) {
+      deadline = Date.now() + IO_WAIT_MS;
+      spinUntil = Date.now() + IO_SPIN_MS;
+    }
+    return Date.now() < deadline;
+  };
+  const pause = () => {
+    if (Date.now() >= spinUntil) sleep(1);
+  };
+  const transient = (err) => TRANSIENT_CODES.has(err.code ?? "");
+  return {
+    more,
+    pause,
+    read: (file) => {
+      for (; ; ) {
+        try {
+          return readLock(file);
+        } catch (err) {
+          if (!transient(err) || !more()) throw err;
+          pause();
+        }
+      }
+    },
+    stat: (file) => {
+      for (; ; ) {
+        try {
+          return fs5.lstatSync(file, { bigint: true });
+        } catch (err) {
+          if (!transient(err) || !more()) return void 0;
+          pause();
+        }
+      }
+    }
+  };
+}
+function parkedName(lockPath) {
+  return `${lockPath}${PARKED_INFIX}${process.pid}.${Date.now()}.${process.hrtime.bigint()}`;
+}
+function parkedBy(name) {
+  const digits = (s) => s !== void 0 && /^\d+$/.test(s) ? Number(s) : void 0;
+  const [pid, at] = name.split(".");
+  return { pid: digits(pid), at: digits(at) };
+}
+function removeOrExpire(lockPath, id) {
+  try {
+    fs5.unlinkSync(lockPath);
+    return;
+  } catch {
+  }
+  if (id === void 0) return;
+  try {
+    if (fileIdentity(fs5.lstatSync(lockPath, { bigint: true })) !== id) return;
+    const past = new Date(Date.now() - EXPIRED_MS);
+    fs5.utimesSync(lockPath, past, past);
+  } catch {
+  }
+}
+function drop(file) {
+  try {
+    fs5.unlinkSync(file);
+  } catch {
+  }
+}
+function creditParkTime(file, mtimeMs, takenAt) {
+  const parkedFor = Date.now() - takenAt;
+  if (parkedFor < 50) return;
+  try {
+    const at = new Date(mtimeMs + parkedFor);
+    fs5.utimesSync(file, at, at);
+  } catch {
+  }
+}
+function holds(lockPath, mine) {
+  try {
+    if (mine.id !== void 0) return fileIdentity(fs5.lstatSync(lockPath, { bigint: true })) === mine.id;
+    return fs5.readFileSync(lockPath, "utf8") === mine.text;
+  } catch {
+    return false;
+  }
+}
+function removePlaceholder(lockPath, mine) {
+  try {
+    if (holds(lockPath, mine)) removeOrExpire(lockPath, mine.id);
+  } catch {
+  }
+}
+function stands(file) {
+  try {
+    fs5.lstatSync(file);
+    return true;
+  } catch (err) {
+    return err.code !== "ENOENT";
+  }
+}
+function putBack(parked, lockPath, mine, io, live, keep) {
+  let back = false;
+  if (live) {
+    back = swapOverOwnPlaceholder(parked, lockPath, mine, io);
+    if (!back) back = linkIntoFreeName(parked, lockPath, io);
+  }
+  if (!back && !keep) drop(parked);
+  if (mine) removePlaceholder(lockPath, mine);
+}
+function swapOverOwnPlaceholder(parked, lockPath, mine, io) {
+  for (; ; ) {
+    if (!mine || !holds(lockPath, mine)) return false;
+    try {
+      fs5.renameSync(parked, lockPath);
+      return true;
+    } catch {
+    }
+    if (!io.more()) break;
+    io.pause();
+  }
+  removePlaceholder(lockPath, mine);
+  return false;
+}
+function linkIntoFreeName(parked, lockPath, io) {
+  for (; ; ) {
+    try {
+      fs5.linkSync(parked, lockPath);
+      drop(parked);
+      return true;
+    } catch {
+    }
+    if (stands(lockPath)) return false;
+    try {
+      fs5.renameSync(parked, lockPath);
+      return true;
+    } catch {
+    }
+    if (!io.more()) return false;
+    io.pause();
+  }
+}
+function takeStaleLock(lockPath, judged, reclaimable, io) {
+  var _a;
+  let current;
+  try {
+    current = io.read(lockPath);
+  } catch {
+    return;
+  }
+  if (!current || !sameLockFile(current, judged)) return;
+  const parked = parkedName(lockPath);
+  let takenAt = 0;
+  try {
+    fs5.renameSync(lockPath, parked);
+    takenAt = Date.now();
+  } catch {
+    return;
+  }
+  const mine = { text: `${PLACEHOLDER_PREFIX}${process.pid} ${process.hrtime.bigint()}
+` };
+  let opened = false;
+  try {
+    const fd = fs5.openSync(lockPath, "wx", 384);
+    opened = true;
+    try {
+      mine.id = fileIdentity(fs5.fstatSync(fd, { bigint: true }));
+      fs5.writeFileSync(fd, mine.text);
+    } finally {
+      fs5.closeSync(fd);
+    }
+  } catch {
+    if (opened) removePlaceholder(lockPath, mine);
+  }
+  let caught;
+  try {
+    caught = io.read(parked);
+  } catch {
+    putBack(parked, lockPath, mine, io, true, true);
+    return;
+  }
+  if (caught === void 0) {
+  } else if (caught.marker === void 0 && !sameLockFile(caught, judged) && !reclaimable(caught, takenAt)) {
+    if (caught.payload !== void 0) creditParkTime(parked, caught.mtimeMs, takenAt);
+    putBack(parked, lockPath, mine, io, true, ((_a = caught.payload) == null ? void 0 : _a.renews) === true);
+    return;
+  } else {
+    drop(parked);
+  }
+  if (mine.id !== void 0) removePlaceholder(lockPath, mine);
+}
+function sweepParked(lockPath, reclaimable, io) {
+  const dir = path6.dirname(lockPath);
+  const prefix = path6.basename(lockPath) + PARKED_INFIX;
+  let names;
+  try {
+    names = fs5.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    const parked = parkedBy(name.slice(prefix.length));
+    if (parked.pid !== void 0 && isPidAlive(parked.pid) && parked.at !== void 0 && Date.now() - parked.at < PARKED_MIN_AGE_MS) continue;
+    const file = path6.join(dir, name);
+    let info;
+    try {
+      info = io.read(file);
+    } catch {
+      continue;
+    }
+    if (!info) continue;
+    const parkedAt = parked.at ?? Date.now();
+    if (info.marker === void 0 && !reclaimable(info, parkedAt)) {
+      creditParkTime(file, info.mtimeMs, parkedAt);
+      putBack(file, lockPath, void 0, io, true, true);
+    } else {
+      drop(file);
+    }
+  }
+}
+function removeAbandonedCreate(lockPath, nonce, id, io) {
+  if (id !== void 0) {
+    const st = io.stat(lockPath);
+    if (st && fileIdentity(st) === id) removeOrExpire(lockPath, id);
+    return;
+  }
+  try {
+    const left = io.read(lockPath);
+    if (left && left.marker === void 0 && (!left.payload || left.payload.pid === process.pid && left.payload.nonce === nonce)) removeOrExpire(lockPath);
+  } catch {
+  }
+}
+function dropOwnParked(lockPath, id, nonce) {
+  const dir = path6.dirname(lockPath);
+  const prefix = path6.basename(lockPath) + PARKED_INFIX;
+  let names;
+  try {
+    names = fs5.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    const file = path6.join(dir, name);
+    try {
+      if (id !== void 0) {
+        const st = fs5.lstatSync(file, { bigint: true });
+        if (fileIdentity(st) === id) {
+          fs5.unlinkSync(file);
+          return;
+        }
+      } else {
+        const parsed = JSON.parse(fs5.readFileSync(file, "utf8"));
+        if (parsed.pid === process.pid && parsed.nonce === nonce) {
+          fs5.unlinkSync(file);
+          return;
+        }
+      }
+    } catch {
+    }
+  }
+}
+function makeHandle(lockPath, nonce, staleMs, id) {
+  const key = nonceKey(lockPath, nonce);
+  heldNonces.add(key);
+  let released = false;
+  let timer;
+  const identityAt = (file) => {
+    try {
+      return fileIdentity(fs5.lstatSync(file, { bigint: true }));
+    } catch {
+      return void 0;
+    }
+  };
+  const isThisFile = (file) => id !== void 0 && identityAt(file) === id;
+  const isZombieOfOurs = (file) => {
+    try {
+      const parsed = JSON.parse(fs5.readFileSync(file, "utf8"));
+      return parsed.pid === process.pid && typeof parsed.nonce === "string" && !heldNonces.has(nonceKey(lockPath, parsed.nonce));
+    } catch {
+      return false;
+    }
+  };
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (timer) clearInterval(timer);
+    process.removeListener("exit", release);
+    heldNonces.delete(key);
+    const io = makeIoWait();
+    if (!isThisFile(lockPath) && !isZombieOfOurs(lockPath)) {
+      dropOwnParked(lockPath, id, nonce);
+      return;
+    }
+    const parked = parkedName(lockPath);
+    let takenAt = 0;
+    try {
+      fs5.renameSync(lockPath, parked);
+      takenAt = Date.now();
+    } catch {
+      if (isThisFile(lockPath)) removeOrExpire(lockPath, id);
+      else if (isZombieOfOurs(lockPath)) removeOrExpire(lockPath);
+      else dropOwnParked(lockPath, id, nonce);
+      return;
+    }
+    if (isThisFile(parked)) {
+      removeOrExpire(parked, id);
+      return;
+    }
+    if (isZombieOfOurs(parked)) {
+      removeOrExpire(parked);
+      return;
+    }
+    let viable = false;
+    let caught;
+    try {
+      caught = readLock(parked);
+      viable = (caught == null ? void 0 : caught.payload) !== void 0;
+    } catch {
+      viable = true;
+    }
+    if ((caught == null ? void 0 : caught.payload) !== void 0) creditParkTime(parked, caught.mtimeMs, takenAt);
+    putBack(parked, lockPath, void 0, io, true, viable);
+    dropOwnParked(lockPath, id, nonce);
+  };
+  const renew = () => {
+    if (released) return;
+    try {
+      const st = fs5.lstatSync(lockPath, { bigint: true });
+      if (!isRegular(st)) return;
+      if (id !== void 0 ? fileIdentity(st) !== id : !saysOurs(lockPath, nonce)) {
+        return;
+      }
+      const now = /* @__PURE__ */ new Date();
+      fs5.utimesSync(lockPath, now, now);
+    } catch {
+    }
+  };
+  timer = setInterval(renew, renewalIntervalMs(staleMs));
+  timer.unref();
+  process.once("exit", release);
+  return { lockPath, release, renew };
+}
+function saysOurs(file, nonce) {
+  var _a;
+  try {
+    const info = readLockInfo(file);
+    return ((_a = info == null ? void 0 : info.payload) == null ? void 0 : _a.pid) === process.pid && info.payload.nonce === nonce;
+  } catch {
+    return false;
+  }
+}
+function looksLikeCreator(info, now) {
+  return info.payload === void 0 && lockAgeMs(info, now) < CREATOR_WINDOW_MS;
+}
+function tryAcquireLinkLock(options) {
+  const lockPath = (options == null ? void 0 : options.lockPath) ? path6.resolve(options.lockPath) : defaultLinkLockPath();
+  const staleMs = leaseMs(options == null ? void 0 : options.staleMs);
+  const malformedGraceMs = Math.min(MAX_MALFORMED_GRACE_MS, staleMs);
+  const hardMaxMs = Math.max(HARD_MAX_AGE_MS, staleMs * 2);
+  const owner = (options == null ? void 0 : options.owner) || "wchlink";
+  const dir = path6.dirname(lockPath);
+  const io = makeIoWait();
+  const refused = (err) => ({
+    acquired: false,
+    lockPath,
+    reason: err.code === "MRVC_SYMLINK" ? "symlink" : "io_error",
+    error: err.message
+  });
+  const heldBy = (info) => {
+    var _a, _b;
+    return {
+      acquired: false,
+      lockPath,
+      owner: (_a = info == null ? void 0 : info.payload) == null ? void 0 : _a.owner,
+      pid: (_b = info == null ? void 0 : info.payload) == null ? void 0 : _b.pid,
+      reason: "held"
+    };
+  };
+  try {
+    if (fs5.existsSync(dir)) {
+      if (namesALink(dir)) {
+        return {
+          acquired: false,
+          lockPath,
+          reason: "symlink",
+          error: `Refusing symlink lock directory: ${dir}`
+        };
+      }
+    } else {
+      fs5.mkdirSync(dir, { recursive: true });
+    }
+  } catch (err) {
+    return refused(err);
+  }
+  const rules = (info, at) => isReclaimable(info, lockPath, staleMs, malformedGraceMs, hardMaxMs, at);
+  const lost = /* @__PURE__ */ new Set();
+  const forgetParked = () => {
+    if (lost.size === 0) return;
+    const mine = new Set(lost);
+    lost.clear();
+    const prefix = path6.basename(lockPath) + PARKED_INFIX;
+    let names;
+    try {
+      names = fs5.readdirSync(dir);
+    } catch {
+      names = [];
+    }
+    for (const name of names) {
+      if (!name.startsWith(prefix)) continue;
+      const file = path6.join(dir, name);
+      try {
+        const parsed = JSON.parse(fs5.readFileSync(file, "utf8"));
+        if (parsed.pid === process.pid && typeof parsed.nonce === "string" && mine.has(parsed.nonce)) fs5.unlinkSync(file);
+      } catch {
+      }
+    }
+    try {
+      const parsed = JSON.parse(fs5.readFileSync(lockPath, "utf8"));
+      if (parsed.pid === process.pid && typeof parsed.nonce === "string" && mine.has(parsed.nonce) && !heldNonces.has(nonceKey(lockPath, parsed.nonce))) {
+        removeOrExpire(lockPath);
+      }
+    } catch {
+    }
+  };
+  let waitedOut = false;
+  const createLock = (nonce) => {
+    var _a;
+    let created = false;
+    let id;
+    let writtenAt = 0;
+    try {
+      const fd = fs5.openSync(lockPath, "wx", 384);
+      created = true;
+      try {
+        id = fileIdentity(fs5.fstatSync(fd, { bigint: true }));
+        writtenAt = Date.now();
+        const payload = {
+          pid: process.pid,
+          nonce,
+          owner,
+          createdAt: writtenAt,
+          renews: true,
+          lease: staleMs
+        };
+        fs5.writeFileSync(fd, JSON.stringify(payload), "utf8");
+      } finally {
+        fs5.closeSync(fd);
+      }
+    } catch (err) {
+      if (created) removeAbandonedCreate(lockPath, nonce, id, io);
+      const code = err.code;
+      if (code === "EEXIST") return void 0;
+      if (code && TRANSIENT_CODES.has(code)) {
+        if (io.more()) {
+          io.pause();
+          waitedOut = true;
+          return void 0;
+        }
+      }
+      return refused(err);
+    }
+    const stillAtName = () => {
+      var _a2;
+      const now = io.stat(lockPath);
+      if (!now || !isRegular(now) || id !== void 0 && fileIdentity(now) !== id) {
+        lost.add(nonce);
+        return void 0;
+      }
+      if (id === void 0) {
+        let mine;
+        try {
+          mine = io.read(lockPath);
+        } catch (err) {
+          return refused(err);
+        }
+        if (((_a2 = mine == null ? void 0 : mine.payload) == null ? void 0 : _a2.pid) !== process.pid || mine.payload.nonce !== nonce) {
+          lost.add(nonce);
+          return void 0;
+        }
+      }
+      if (Date.now() - writtenAt >= staleMs / 2) {
+        removeAbandonedCreate(lockPath, nonce, id, io);
+        lost.add(nonce);
+        return void 0;
+      }
+      return true;
+    };
+    const firstCheck = stillAtName();
+    if (firstCheck !== true) return firstCheck;
+    const prefix = path6.basename(lockPath) + PARKED_INFIX;
+    let parkedNames;
+    try {
+      parkedNames = fs5.readdirSync(dir);
+    } catch {
+      parkedNames = void 0;
+    }
+    let sawParked = false;
+    if (parkedNames) {
+      for (const name of parkedNames) {
+        if (!name.startsWith(prefix)) continue;
+        sawParked = true;
+        const file = path6.join(dir, name);
+        let pInfo;
+        let unreadable = false;
+        try {
+          pInfo = io.read(file);
+        } catch {
+          unreadable = true;
+        }
+        if (!unreadable && !pInfo) continue;
+        if (pInfo && (id !== void 0 && pInfo.id === id || ((_a = pInfo.payload) == null ? void 0 : _a.pid) === process.pid && pInfo.payload.nonce === nonce)) {
+          drop(file);
+          lost.add(nonce);
+          return void 0;
+        }
+        if (pInfo && (pInfo.marker !== void 0 || pInfo.payload === void 0)) continue;
+        const parkedAt = parkedBy(name.slice(prefix.length)).at ?? Date.now();
+        if (unreadable || pInfo && !rules(pInfo, parkedAt)) {
+          removeAbandonedCreate(lockPath, nonce, id, io);
+          lost.add(nonce);
+          if ((pInfo == null ? void 0 : pInfo.payload) !== void 0) {
+            creditParkTime(file, pInfo.mtimeMs, parkedAt);
+            linkIntoFreeName(file, lockPath, io);
+          }
+          return heldBy(pInfo);
+        }
+      }
+    }
+    if (sawParked) {
+      const secondCheck = stillAtName();
+      if (secondCheck !== true) return secondCheck;
+    }
+    return { acquired: true, lockPath, handle: makeHandle(lockPath, nonce, staleMs, id) };
+  };
+  try {
+    let rounds = 0;
+    let afterWait = false;
+    for (; ; ) {
+      if (!afterWait && rounds++ >= MAX_ROUNDS) break;
+      afterWait = false;
+      const made = createLock(crypto.randomBytes(8).toString("hex"));
+      if (made) return made;
+      if (waitedOut) {
+        afterWait = true;
+        continue;
+      }
+      let info;
+      try {
+        info = io.read(lockPath);
+      } catch (err) {
+        return refused(err);
+      }
+      if (!info) continue;
+      const until = Date.now() + CREATOR_SPIN_MS;
+      while (!info.payload && looksLikeCreator(info, Date.now()) && Date.now() < until) {
+        try {
+          info = io.read(lockPath);
+        } catch (err) {
+          return refused(err);
+        }
+        if (!info) break;
+      }
+      if (!info) continue;
+      if (info.marker !== void 0) {
+        if (info.markerPid === process.pid) {
+          removePlaceholder(lockPath, { text: info.marker });
+          continue;
+        }
+        const lookFrom = Date.now();
+        for (; ; ) {
+          if (Date.now() - lookFrom > IO_SPIN_MS) sleep(1);
+          try {
+            info = io.read(lockPath);
+          } catch (err) {
+            return refused(err);
+          }
+          if (!info || info.marker === void 0 || info.markerPid === process.pid || rules(info, Date.now())) break;
+          if (Date.now() - lookFrom >= PLACEHOLDER_WAIT_MS) break;
+        }
+        if (!info) continue;
+        if (info.marker !== void 0 && info.markerPid === process.pid) {
+          removePlaceholder(lockPath, { text: info.marker });
+          continue;
+        }
+        if (info.marker !== void 0 && !rules(info, Date.now())) {
+          forgetParked();
+          return heldBy(info);
+        }
+      }
+      if (!rules(info, Date.now())) return heldBy(info);
+      sweepParked(lockPath, rules, io);
+      takeStaleLock(lockPath, info, rules, io);
+    }
+    let last;
+    try {
+      last = io.read(lockPath);
+    } catch (err) {
+      return refused(err);
+    }
+    return last ? heldBy(last) : createLock(crypto.randomBytes(8).toString("hex")) ?? heldBy(void 0);
+  } finally {
+    forgetParked();
+  }
+}
+function probeLinkLock(options) {
+  var _a, _b;
+  const lockPath = (options == null ? void 0 : options.lockPath) ? path6.resolve(options.lockPath) : defaultLinkLockPath();
+  const staleMs = leaseMs(options == null ? void 0 : options.staleMs);
+  const malformedGraceMs = Math.min(MAX_MALFORMED_GRACE_MS, staleMs);
+  const hardMaxMs = Math.max(HARD_MAX_AGE_MS, staleMs * 2);
+  let info;
+  try {
+    info = readLock(lockPath);
+  } catch (err) {
+    const e = err;
+    return { held: true, lockPath, reason: e.code === "MRVC_SYMLINK" ? "symlink" : "io_error", error: e.message };
+  }
+  if (!info) return { held: false, lockPath };
+  if (info.marker !== void 0) {
+    const alive = info.markerPid !== void 0 && info.markerPid !== process.pid && isPidAlive(info.markerPid);
+    return alive ? { held: true, lockPath, pid: info.markerPid, reason: "held" } : { held: false, lockPath };
+  }
+  if (isReclaimable(info, lockPath, staleMs, malformedGraceMs, hardMaxMs, Date.now())) return { held: false, lockPath };
+  return { held: true, lockPath, owner: (_a = info.payload) == null ? void 0 : _a.owner, pid: (_b = info.payload) == null ? void 0 : _b.pid, reason: "held" };
+}
 
 // src/core/toolchain.ts
-var fs4 = __toESM(require("fs"));
-var path5 = __toESM(require("path"));
+var fs6 = __toESM(require("fs"));
+var path7 = __toESM(require("path"));
 var hostPlatform = process.platform;
 function host() {
   return hostPlatform;
@@ -5417,8 +7022,8 @@ function flavorLabel(flavor) {
 }
 function normalizeMacAppRoot(root) {
   if (root.toLowerCase().endsWith(".app")) return root;
-  const parent = path5.dirname(root);
-  if (path5.basename(root).toLowerCase() === "contents" && parent.toLowerCase().endsWith(".app")) return parent;
+  const parent = path7.dirname(root);
+  if (path7.basename(root).toLowerCase() === "contents" && parent.toLowerCase().endsWith(".app")) return parent;
   return null;
 }
 function locateLayout(inputRoot) {
@@ -5428,16 +7033,16 @@ function locateLayout(inputRoot) {
     if (!normalized) return null;
     root = normalized;
   }
-  const appDir = host() === "darwin" ? path5.join(root, "Contents", "Resources", "app") : path5.join(root, "resources", "app");
-  const res = path5.join(appDir, "resources", platformLayerName());
-  if (fs4.existsSync(path5.join(res, "components", "WCH", "manifest.json"))) {
+  const appDir = host() === "darwin" ? path7.join(root, "Contents", "Resources", "app") : path7.join(root, "resources", "app");
+  const res = path7.join(appDir, "resources", platformLayerName());
+  if (fs6.existsSync(path7.join(res, "components", "WCH", "manifest.json"))) {
     return { root, res, appDir };
   }
-  if (fs4.existsSync(path5.join(root, "components", "WCH", "manifest.json"))) {
-    const up = path5.dirname(path5.dirname(path5.dirname(path5.dirname(root))));
-    const upAppDir = host() === "darwin" ? path5.join(up, "Contents", "Resources", "app") : path5.join(up, "resources", "app");
-    const upRes = path5.join(upAppDir, "resources", platformLayerName());
-    if (fs4.existsSync(path5.join(upRes, "components", "WCH", "manifest.json"))) {
+  if (fs6.existsSync(path7.join(root, "components", "WCH", "manifest.json"))) {
+    const up = path7.dirname(path7.dirname(path7.dirname(path7.dirname(root))));
+    const upAppDir = host() === "darwin" ? path7.join(up, "Contents", "Resources", "app") : path7.join(up, "resources", "app");
+    const upRes = path7.join(upAppDir, "resources", platformLayerName());
+    if (fs6.existsSync(path7.join(upRes, "components", "WCH", "manifest.json"))) {
       const upRoot = host() === "darwin" ? normalizeMacAppRoot(up) : up;
       if (upRoot) return { root: upRoot, res: upRes, appDir: upAppDir };
     }
@@ -5446,26 +7051,26 @@ function locateLayout(inputRoot) {
 }
 function readRootNames(root) {
   try {
-    return fs4.readdirSync(root);
+    return fs6.readdirSync(root);
   } catch {
     return null;
   }
 }
 function launcherFileNames(gen) {
-  if (host() === "darwin") return [path5.join("Contents", "MacOS", "Electron")];
+  if (host() === "darwin") return [path7.join("Contents", "MacOS", "Electron")];
   if (host() === "win32") return [gen === "mrs3" ? "MounRiver Studio 3.exe" : "MounRiver Studio 2.exe"];
   const n = gen === "mrs3" ? "3" : "2";
-  return [`mounriver-studio ${n}`, path5.join("bin", `mounriver-studio ${n}`)];
+  return [`mounriver-studio ${n}`, path7.join("bin", `mounriver-studio ${n}`)];
 }
 function hasLauncher(root, gen) {
   const wanted = launcherFileNames(gen);
   if (host() === "darwin") {
-    return wanted.every((rel) => fs4.existsSync(path5.join(root, rel)));
+    return wanted.every((rel) => fs6.existsSync(path7.join(root, rel)));
   }
   const names = readRootNames(root);
   const rootHit = (n) => !!names && names.some((f) => f.toLowerCase() === n.toLowerCase());
   if (wanted.some(rootHit)) return true;
-  const binNames = readRootNames(path5.join(root, "bin"));
+  const binNames = readRootNames(path7.join(root, "bin"));
   const binBase = wanted[0];
   return !!binNames && binNames.some((f) => f.toLowerCase() === binBase.toLowerCase());
 }
@@ -5473,9 +7078,9 @@ function detectFlavor(root) {
   let label = "";
   try {
     const layout = locateLayout(root);
-    const pj = layout ? path5.join(layout.appDir, "product.json") : "";
-    if (pj && fs4.existsSync(pj)) {
-      const j = JSON.parse(fs4.readFileSync(pj, "utf-8"));
+    const pj = layout ? path7.join(layout.appDir, "product.json") : "";
+    if (pj && fs6.existsSync(pj)) {
+      const j = JSON.parse(fs6.readFileSync(pj, "utf-8"));
       label = (j.nameShort ?? "").trim();
       const verText = (j.mrsVersion ?? "").trim();
       const dot = verText.indexOf(".");
@@ -5513,13 +7118,13 @@ function checkBinaryArch(file) {
   else return { verdict: "unknown" };
   let head;
   try {
-    const fd = fs4.openSync(file, "r");
+    const fd = fs6.openSync(file, "r");
     try {
       head = Buffer.alloc(24);
-      const read = fs4.readSync(fd, head, 0, 24, 0);
+      const read = fs6.readSync(fd, head, 0, 24, 0);
       if (read < 20) return { verdict: "unknown" };
     } finally {
-      fs4.closeSync(fd);
+      fs6.closeSync(fd);
     }
   } catch {
     return { verdict: "unknown" };
@@ -5549,11 +7154,11 @@ function checkBinaryArch(file) {
 }
 function toolFileExists(p) {
   const s = platformSuffix();
-  return fs4.existsSync(s === "" ? p : p + s);
+  return fs6.existsSync(s === "" ? p : p + s);
 }
 function withRealSuffix(p) {
   const s = platformSuffix();
-  return s === "" ? p : fs4.existsSync(p + s) ? p + s : p;
+  return s === "" ? p : fs6.existsSync(p + s) ? p + s : p;
 }
 function archGate(install) {
   if (host() === "win32") return null;
@@ -5573,7 +7178,7 @@ function archGate(install) {
 }
 function checkInstallPath(configured, expect) {
   const root = configured.trim();
-  if (!fs4.existsSync(root)) return { path: root, ok: false, problem: "missing" };
+  if (!fs6.existsSync(root)) return { path: root, ok: false, problem: "missing" };
   const layout = locateLayout(root);
   if (!layout) return { path: root, ok: false, problem: "not-install" };
   const { flavor } = detectFlavor(layout.root);
@@ -5590,7 +7195,7 @@ function checkInstallPath(configured, expect) {
 }
 function checkToolchainPath(configured) {
   const root = configured.trim();
-  if (!fs4.existsSync(root)) return { path: root, ok: false, problem: "missing" };
+  if (!fs6.existsSync(root)) return { path: root, ok: false, problem: "missing" };
   const install = buildStandaloneInstall(root);
   if (!install) return { path: root, ok: false, problem: "not-toolchain" };
   const arch = archGate(install);
@@ -5602,7 +7207,7 @@ function locateInstall(configured, opts = {}) {
   const defaults = opts.defaults ?? [...conventionalInstalls().mrs2, ...conventionalInstalls().mrs3];
   const seen = /* @__PURE__ */ new Set();
   for (const root of [...configuredList, ...defaults]) {
-    const key = foldPathOnPlatform(path5.resolve(root));
+    const key = foldPathOnPlatform(path7.resolve(root));
     if (seen.has(key)) continue;
     seen.add(key);
     const layout = locateLayout(root);
@@ -5611,9 +7216,9 @@ function locateInstall(configured, opts = {}) {
   return null;
 }
 function buildInstall(root, res) {
-  const components = path5.join(res, "components", "WCH");
-  const makeBin = path5.join(res, "others", "Build_Tools", "Make", "bin");
-  const openocdBin = path5.join(components, "OpenOCD", "OpenOCD", "bin");
+  const components = path7.join(res, "components", "WCH");
+  const makeBin = path7.join(res, "others", "Build_Tools", "Make", "bin");
+  const openocdBin = path7.join(components, "OpenOCD", "OpenOCD", "bin");
   const { flavor, label } = detectFlavor(root);
   return {
     root,
@@ -5621,30 +7226,30 @@ function buildInstall(root, res) {
     kind: "ide",
     components,
     makeBin,
-    openocdExe: path5.join(openocdBin, "openocd" + platformSuffix()),
-    openocdCfg: path5.join(openocdBin, "wch-riscv.cfg"),
+    openocdExe: path7.join(openocdBin, "openocd" + platformSuffix()),
+    openocdCfg: path7.join(openocdBin, "wch-riscv.cfg"),
     // the WCH-LinkUtility GUI ships only in the Windows installs; POSIX
     // flashing goes through OpenOCD, so there is no utility to point at
-    linkUtilityExe: host() === "win32" ? path5.join(components, "Others", "SWDTool", "default", "WCH-LinkUtility.exe") : "",
+    linkUtilityExe: host() === "win32" ? path7.join(components, "Others", "SWDTool", "default", "WCH-LinkUtility.exe") : "",
     toolchains: loadToolchains(components),
     flavor,
     label
   };
 }
 function buildStandaloneInstall(root) {
-  if (!fs4.existsSync(path5.join(root, "Toolchain", "sub_manifest.json"))) return null;
-  if (!fs4.existsSync(path5.join(root, "OpenOCD"))) return null;
+  if (!fs6.existsSync(path7.join(root, "Toolchain", "sub_manifest.json"))) return null;
+  if (!fs6.existsSync(path7.join(root, "OpenOCD"))) return null;
   const toolchains = loadToolchains(root);
   if (!toolchains.some((t) => toolFileExists(t.compilerC))) return null;
-  const openocdBin = path5.join(root, "OpenOCD", "OpenOCD", "bin");
+  const openocdBin = path7.join(root, "OpenOCD", "OpenOCD", "bin");
   return {
     root,
     resourcesDir: root,
     kind: "toolchain",
     components: root,
     makeBin: "",
-    openocdExe: path5.join(openocdBin, "openocd" + platformSuffix()),
-    openocdCfg: path5.join(openocdBin, "wch-riscv.cfg"),
+    openocdExe: path7.join(openocdBin, "openocd" + platformSuffix()),
+    openocdCfg: path7.join(openocdBin, "wch-riscv.cfg"),
     linkUtilityExe: "",
     toolchains,
     flavor: "mrs2",
@@ -5653,17 +7258,17 @@ function buildStandaloneInstall(root) {
   };
 }
 function loadToolchains(componentsDir) {
-  const manifest = path5.join(componentsDir, "Toolchain", "sub_manifest.json");
+  const manifest = path7.join(componentsDir, "Toolchain", "sub_manifest.json");
   const out = [];
-  if (!fs4.existsSync(manifest)) return out;
+  if (!fs6.existsSync(manifest)) return out;
   try {
-    const data = JSON.parse(fs4.readFileSync(manifest, "utf-8"));
+    const data = JSON.parse(fs6.readFileSync(manifest, "utf-8"));
     for (const d of data.details ?? []) {
       if (d.type !== "RISC-V") continue;
-      const dir = path5.resolve(componentsDir, "Toolchain", d.path.replace(/^\.\//, ""));
+      const dir = path7.resolve(componentsDir, "Toolchain", d.path.replace(/^\.\//, ""));
       const prefix = d.other_tool_prefix ?? "";
-      const toolDir = path5.join(dir, d.other_tool_dir ?? "bin");
-      const bin = (sub, fallback = "") => sub ? path5.join(dir, sub.folder.replace(/^\.\//, ""), sub.name) : path5.join(toolDir, fallback);
+      const toolDir = path7.join(dir, d.other_tool_dir ?? "bin");
+      const bin = (sub, fallback = "") => sub ? path7.join(dir, sub.folder.replace(/^\.\//, ""), sub.name) : path7.join(toolDir, fallback);
       out.push({
         name: d.name,
         dir,
@@ -5672,9 +7277,9 @@ function loadToolchains(componentsDir) {
         linkerC: bin(d.linker_c_executable, prefix + "gcc"),
         linkerCpp: bin(d.linker_cpp_executable, prefix + "g++"),
         debugger: bin(d.debugger_executable, prefix + "gdb"),
-        objcopy: path5.join(toolDir, prefix + "objcopy"),
+        objcopy: path7.join(toolDir, prefix + "objcopy"),
         objdump: bin(d.objdump_executable, prefix + "objdump"),
-        size: path5.join(toolDir, prefix + "size"),
+        size: path7.join(toolDir, prefix + "size"),
         prefix
       });
     }
@@ -5684,14 +7289,14 @@ function loadToolchains(componentsDir) {
 }
 function resolveMakeExe(install) {
   if (install == null ? void 0 : install.makeBin) {
-    const bundled = path5.join(install.makeBin, "make" + platformSuffix());
-    if (fs4.existsSync(bundled)) return bundled;
+    const bundled = path7.join(install.makeBin, "make" + platformSuffix());
+    if (fs6.existsSync(bundled)) return bundled;
   }
-  for (const dir of (process.env["PATH"] ?? "").split(path5.delimiter)) {
+  for (const dir of (process.env["PATH"] ?? "").split(path7.delimiter)) {
     if (!dir) continue;
-    const candidate = path5.join(dir, "make" + platformSuffix());
+    const candidate = path7.join(dir, "make" + platformSuffix());
     try {
-      if (fs4.existsSync(candidate)) return candidate;
+      if (fs6.existsSync(candidate)) return candidate;
     } catch {
     }
   }
@@ -5746,12 +7351,19 @@ function selectInstall(opts, defaults = {}) {
   } else {
     install = v3 ?? v2 ?? vt;
   }
-  const detected = install ? null : locateInstall(void 0, {
-    defaults: [
-      ...defaults.mrs2 ?? conventionalInstalls().mrs2,
-      ...defaults.mrs3 ?? conventionalInstalls().mrs3
-    ]
-  });
+  const detected = install ? null : (() => {
+    const lists = [
+      ["mrs2", defaults.mrs2 ?? conventionalInstalls().mrs2],
+      ["mrs3", defaults.mrs3 ?? conventionalInstalls().mrs3]
+    ];
+    for (const [gen, list] of lists) {
+      for (const p of list) {
+        const c = checkInstallPath(p, gen);
+        if (c.ok) return c.install;
+      }
+    }
+    return null;
+  })();
   return {
     install,
     requested,
@@ -5773,7 +7385,7 @@ function selectInstall(opts, defaults = {}) {
 function selectToolchain(install, request, rvGccVersion, storedPrefix) {
   if (!install || !install.toolchains.length) return null;
   const byName = new Map(install.toolchains.map((t) => [t.name.toLowerCase(), t]));
-  const firstInstalled = () => install.toolchains.find((t) => fs4.existsSync(path5.join(t.dir, "bin"))) ?? install.toolchains[0];
+  const firstInstalled = () => install.toolchains.find((t) => fs6.existsSync(path7.join(t.dir, "bin"))) ?? install.toolchains[0];
   if (request && request !== "auto" && byName.has(request.toLowerCase())) {
     return byName.get(request.toLowerCase());
   }
@@ -5788,9 +7400,10 @@ function selectToolchain(install, request, rvGccVersion, storedPrefix) {
 
 // src/core/mcpExport.ts
 var MCP_EXPORT_PACKAGE_NAME = "mrvc-mcp-server";
+var EXPORT_LOCK_LEASE_MS = 30 * 60 * 1e3;
 function readMarker(dir) {
   try {
-    const pkg = JSON.parse(fs5.readFileSync(path6.join(dir, "package.json"), "utf8"));
+    const pkg = JSON.parse(fs7.readFileSync(path8.join(dir, "package.json"), "utf8"));
     if (!pkg || pkg.name !== MCP_EXPORT_PACKAGE_NAME) return void 0;
     return { ...pkg, version: typeof pkg.version === "string" ? pkg.version : void 0 };
   } catch {
@@ -5822,40 +7435,75 @@ function installFromRecord(rec) {
 }
 
 // src/mcp/tools.ts
-var fs21 = __toESM(require("fs"));
-var path22 = __toESM(require("path"));
-var import_child_process2 = require("child_process");
+var fs23 = __toESM(require("fs"));
+var path24 = __toESM(require("path"));
+var import_child_process3 = require("child_process");
+var import_async_hooks = require("async_hooks");
 
 // src/core/discover.ts
-var fs6 = __toESM(require("fs"));
-var path7 = __toESM(require("path"));
+var fs8 = __toESM(require("fs"));
+var path9 = __toESM(require("path"));
 var DEFAULT_DISCOVERY_DEPTH = 8;
+function entryIsDirectory(dir, e) {
+  if (e.isDirectory()) return true;
+  if (e.isFile()) return false;
+  try {
+    return fs8.statSync(path9.join(dir, e.name)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+function entryIsFile(dir, e) {
+  if (e.isFile()) return true;
+  if (e.isDirectory()) return false;
+  try {
+    return fs8.statSync(path9.join(dir, e.name)).isFile();
+  } catch {
+    return false;
+  }
+}
+function realKey(dir) {
+  let real;
+  try {
+    real = fs8.realpathSync(dir);
+  } catch {
+    real = path9.resolve(dir);
+  }
+  return process.platform === "win32" ? real.toLowerCase() : real;
+}
 function findProjectRoots(dir, depth = DEFAULT_DISCOVERY_DEPTH) {
+  return findProjectRootsInner(dir, depth, /* @__PURE__ */ new Set());
+}
+function findProjectRootsInner(dir, depth, visited) {
+  if (typeof dir !== "string" || !dir.trim()) return [];
+  const key = realKey(dir);
+  if (visited.has(key)) return [];
+  visited.add(key);
   const out = [];
   let entries;
   try {
-    entries = fs6.readdirSync(dir, { withFileTypes: true });
+    entries = fs8.readdirSync(dir, { withFileTypes: true });
   } catch {
     return out;
   }
-  if (isProjectRoot(entries)) {
+  if (entriesAreLegalProject(dir, entries)) {
     out.push(dir);
     return out;
   }
   if (depth <= 0) return out;
   for (const e of entries) {
-    if (e.isDirectory() && !e.name.startsWith(".") && e.name !== "obj") {
-      out.push(...findProjectRoots(path7.join(dir, e.name), depth - 1));
+    if (entryIsDirectory(dir, e) && !e.name.startsWith(".") && e.name !== "obj") {
+      out.push(...findProjectRootsInner(path9.join(dir, e.name), depth - 1, visited));
     }
   }
   return out;
 }
-function entriesAreLegalProject(entries) {
+function entriesAreLegalProject(dir, entries) {
   let marker = false;
   let project = false;
   let cproject = false;
   for (const e of entries) {
-    if (!e.isFile()) continue;
+    if (!entryIsFile(dir, e)) continue;
     const n = e.name.toLowerCase();
     if (n.endsWith(".wvproj")) marker = true;
     else if (e.name === ".project") project = true;
@@ -5865,18 +7513,16 @@ function entriesAreLegalProject(entries) {
 }
 function isLegalProjectRoot(root) {
   try {
-    return entriesAreLegalProject(fs6.readdirSync(root, { withFileTypes: true }));
+    return entriesAreLegalProject(root, fs8.readdirSync(root, { withFileTypes: true }));
   } catch {
     return false;
   }
 }
-function isProjectRoot(entries) {
-  return entriesAreLegalProject(entries);
-}
 
 // src/core/makefile.ts
-var fs10 = __toESM(require("fs"));
-var path11 = __toESM(require("path"));
+var fs11 = __toESM(require("fs"));
+var path12 = __toESM(require("path"));
+var import_crypto4 = require("crypto");
 
 // src/core/platformEncoding.ts
 var cp = __toESM(require("child_process"));
@@ -5924,437 +7570,6 @@ function encodeArtifact(text) {
 }
 function decodeArtifact(bytes, enc = ansiArtifactEncoding()) {
   return enc === "utf-8" ? bytes.toString("utf8") : iconv.decode(bytes, enc);
-}
-
-// src/core/outputHistory.ts
-var fs7 = __toESM(require("fs"));
-var path8 = __toESM(require("path"));
-var import_crypto2 = require("crypto");
-var CASE_FOLD = process.platform === "win32";
-var fold = (s) => CASE_FOLD ? s.toLowerCase() : s;
-var toPosix2 = (s) => s.split(path8.sep).join("/");
-function updateHistory(previous, writes) {
-  const next = new Map(previous);
-  for (const { rel, sha256 } of writes) {
-    next.set(fold(rel), sha256);
-  }
-  return next;
-}
-function mayReclaim(rel, currentSha, history) {
-  return history.get(fold(rel)) === currentSha;
-}
-function sha256File(absPath) {
-  try {
-    const st = fs7.lstatSync(absPath);
-    if (st.isSymbolicLink() || !st.isFile()) return void 0;
-    return (0, import_crypto2.createHash)("sha256").update(fs7.readFileSync(absPath)).digest("hex");
-  } catch {
-    return void 0;
-  }
-}
-function resolveSafeChildDir(parentReal, childName, create) {
-  const target = path8.join(parentReal, childName);
-  let st;
-  try {
-    st = fs7.lstatSync(target);
-  } catch (e) {
-    if ((e == null ? void 0 : e.code) === "ENOENT") {
-      if (!create) return void 0;
-      fs7.mkdirSync(target);
-      st = fs7.lstatSync(target);
-    } else {
-      throw e;
-    }
-  }
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Error(`refusing to use linked or non-directory metadata path: ${target}`);
-  }
-  const realTarget = fs7.realpathSync.native(target);
-  const parentPrefix = parentReal.endsWith(path8.sep) ? parentReal : parentReal + path8.sep;
-  if (fold(realTarget) === fold(parentReal) || !fold(realTarget).startsWith(fold(parentPrefix))) {
-    throw new Error(`refusing to use metadata path outside project root: ${target} -> ${realTarget}`);
-  }
-  return realTarget;
-}
-function resolveContainedMetaDir(root, segments, create) {
-  const absRoot = path8.resolve(root);
-  let curReal;
-  try {
-    curReal = fs7.realpathSync.native(absRoot);
-  } catch (e) {
-    if ((e == null ? void 0 : e.code) === "ENOENT") {
-      if (!create) return void 0;
-      fs7.mkdirSync(absRoot, { recursive: true });
-      curReal = fs7.realpathSync.native(absRoot);
-    } else {
-      throw e;
-    }
-  }
-  for (const seg of segments) {
-    const next = resolveSafeChildDir(curReal, seg, create);
-    if (!next) return void 0;
-    curReal = next;
-  }
-  return curReal;
-}
-function assertContainedMetaFile(realDir, fileName, allowMissing = true) {
-  const p = path8.join(realDir, fileName);
-  let st;
-  try {
-    st = fs7.lstatSync(p);
-  } catch (e) {
-    if ((e == null ? void 0 : e.code) === "ENOENT" && allowMissing) {
-      return { path: p, exists: false };
-    }
-    throw e;
-  }
-  if (st.isSymbolicLink() || !st.isFile()) {
-    throw new Error(`refusing to access linked or non-regular metadata file: ${p}`);
-  }
-  const realFile = fs7.realpathSync.native(p);
-  const dirPrefix = realDir.endsWith(path8.sep) ? realDir : realDir + path8.sep;
-  if (!fold(realFile).startsWith(fold(dirPrefix))) {
-    throw new Error(`refusing to access metadata file outside history directory: ${p} -> ${realFile}`);
-  }
-  return { path: p, exists: true };
-}
-function resolveSafeHistoryDir(projectRoot, create) {
-  return resolveContainedMetaDir(projectRoot, [".vscode", "mrvc"], create);
-}
-var HISTORY_LOCK_NAME = "output-history.lock";
-var HISTORY_LOCK_STALE_MS = 15e3;
-var HISTORY_IGNORE_ENTRIES = ["output-history.json", HISTORY_LOCK_NAME, `${HISTORY_LOCK_NAME}.stale.*`];
-var LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-function sleepSync(ms) {
-  Atomics.wait(LOCK_SLEEP_BUF, 0, 0, ms);
-}
-function withHistoryLock(realMrvcDir, fn, timeoutMs = 1e3) {
-  const lockPath = path8.join(realMrvcDir, HISTORY_LOCK_NAME);
-  const ownerToken = `${process.pid}:${Date.now()}:${(0, import_crypto2.randomBytes)(8).toString("hex")}`;
-  const deadline = Date.now() + timeoutMs;
-  for (; ; ) {
-    try {
-      const fd = fs7.openSync(lockPath, "wx");
-      try {
-        fs7.writeFileSync(fd, `${ownerToken}
-`, "utf-8");
-      } finally {
-        fs7.closeSync(fd);
-      }
-      break;
-    } catch (e) {
-      if ((e == null ? void 0 : e.code) !== "EEXIST") throw e;
-      try {
-        const st = fs7.lstatSync(lockPath);
-        if (st.isSymbolicLink() || !st.isFile()) {
-          throw new Error(`refusing linked or non-regular lock file: ${lockPath}`);
-        }
-        if (Date.now() - st.mtimeMs > HISTORY_LOCK_STALE_MS) {
-          const claimPath = path8.join(realMrvcDir, `${HISTORY_LOCK_NAME}.stale.${process.pid}.${(0, import_crypto2.randomBytes)(4).toString("hex")}`);
-          let claimed = false;
-          try {
-            fs7.renameSync(lockPath, claimPath);
-            claimed = true;
-          } catch (renErr) {
-            const code = renErr == null ? void 0 : renErr.code;
-            if (code === "ENOENT") continue;
-            if (code !== "EACCES" && code !== "EPERM" && code !== "EBUSY") throw renErr;
-          }
-          if (claimed) {
-            try {
-              const claimSt = fs7.lstatSync(claimPath);
-              if (!claimSt.isSymbolicLink() && claimSt.isFile() && Date.now() - claimSt.mtimeMs > HISTORY_LOCK_STALE_MS) {
-                fs7.unlinkSync(claimPath);
-                continue;
-              }
-              try {
-                fs7.linkSync(claimPath, lockPath);
-              } catch {
-              }
-            } finally {
-              try {
-                fs7.unlinkSync(claimPath);
-              } catch {
-              }
-            }
-          }
-        }
-      } catch (statErr) {
-        if ((statErr == null ? void 0 : statErr.code) === "ENOENT") continue;
-        throw statErr;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`timed out waiting for output-history lock: ${lockPath}`);
-      }
-      sleepSync(15);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      const info = assertContainedMetaFile(realMrvcDir, HISTORY_LOCK_NAME, true);
-      if (info.exists && fs7.readFileSync(info.path, "utf-8").trim() === ownerToken) {
-        fs7.unlinkSync(info.path);
-      }
-    } catch {
-    }
-  }
-}
-function validateHistoryStore(raw, file) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error(`corrupted output history "${file}": expected a JSON object \u2014 inspect or remove it and rebuild`);
-  }
-  const obj = raw;
-  if (obj.version !== 1) {
-    throw new Error(`unsupported output history version in "${file}": ${String(obj.version)} \u2014 inspect or remove it and rebuild`);
-  }
-  if (!obj.dirs || typeof obj.dirs !== "object" || Array.isArray(obj.dirs)) {
-    throw new Error(`corrupted output history "${file}": missing "dirs" object \u2014 inspect or remove it and rebuild`);
-  }
-  const dirs = {};
-  for (const [k, v] of Object.entries(obj.dirs)) {
-    if (!v || typeof v !== "object" || Array.isArray(v)) {
-      throw new Error(`corrupted output history "${file}": invalid directory entry for "${k}"`);
-    }
-    const entry = v;
-    if (!entry.files || typeof entry.files !== "object" || Array.isArray(entry.files)) {
-      throw new Error(`corrupted output history "${file}": invalid files map for "${k}"`);
-    }
-    if (entry.encoding !== void 0 && typeof entry.encoding !== "string") {
-      throw new Error(`corrupted output history "${file}": invalid encoding for "${k}"`);
-    }
-    const cleanFiles = {};
-    for (const [fk, fv] of Object.entries(entry.files)) {
-      if (typeof fv !== "string" || !fv) {
-        throw new Error(`corrupted output history "${file}": invalid hash entry "${fk}" for "${k}"`);
-      }
-      cleanFiles[fk] = fv;
-    }
-    dirs[k] = {
-      files: cleanFiles,
-      ...typeof entry.encoding === "string" ? { encoding: entry.encoding } : {}
-    };
-  }
-  return { version: 1, dirs };
-}
-function readHistoryStore(projectRoot) {
-  const realMrvcDir = resolveSafeHistoryDir(projectRoot, false);
-  if (!realMrvcDir) return { version: 1, dirs: {} };
-  const fileInfo = assertContainedMetaFile(realMrvcDir, "output-history.json", true);
-  if (!fileInfo.exists) return { version: 1, dirs: {} };
-  let parsed;
-  try {
-    parsed = JSON.parse(fs7.readFileSync(fileInfo.path, "utf-8"));
-  } catch (e) {
-    throw new Error(
-      `unreadable or corrupted output history "${fileInfo.path}" (${e instanceof Error ? e.message : String(e)}) \u2014 refusing unverified deletion; inspect or remove the file and rebuild`
-    );
-  }
-  return validateHistoryStore(parsed, fileInfo.path);
-}
-function appendGitignoreEntriesUnlocked(realMrvcDir, entries) {
-  const info = assertContainedMetaFile(realMrvcDir, ".gitignore", true);
-  if (!info.exists) {
-    fs7.writeFileSync(info.path, entries.join("\n") + "\n", { encoding: "utf-8", flag: "wx" });
-    return;
-  }
-  const raw = fs7.readFileSync(info.path, "utf-8");
-  const lines = raw.split(/\r?\n/);
-  const existing = new Set(lines.map((l) => l.trim()).filter((l) => l.length > 0));
-  const missing = entries.filter((e) => !existing.has(e) && !existing.has("/" + e));
-  if (!missing.length) return;
-  const prefix = raw.length === 0 || raw.endsWith("\n") ? "" : "\n";
-  fs7.appendFileSync(info.path, `${prefix}${missing.join("\n")}
-`, "utf-8");
-}
-function ensureMrvcGitignoreEntries(mrvcDir, entries, opts) {
-  try {
-    if (!entries.length) return true;
-    const realMrvcDir = fs7.realpathSync.native(mrvcDir);
-    if (opts == null ? void 0 : opts.alreadyLocked) {
-      appendGitignoreEntriesUnlocked(realMrvcDir, entries);
-    } else {
-      withHistoryLock(realMrvcDir, () => appendGitignoreEntriesUnlocked(realMrvcDir, entries));
-    }
-    const info = assertContainedMetaFile(realMrvcDir, ".gitignore", true);
-    if (!info.exists) return false;
-    const lines = fs7.readFileSync(info.path, "utf-8").split(/\r?\n/).map((l) => l.trim());
-    return entries.every((e) => lines.includes(e) || lines.includes("/" + e));
-  } catch {
-    return false;
-  }
-}
-function ensureHistoryIgnore(realMrvcDir) {
-  return ensureMrvcGitignoreEntries(realMrvcDir, HISTORY_IGNORE_ENTRIES, { alreadyLocked: true });
-}
-function writeHistoryStore(projectRoot, store) {
-  const realMrvcDir = resolveSafeHistoryDir(projectRoot, true);
-  const fileInfo = assertContainedMetaFile(realMrvcDir, "output-history.json", true);
-  if (!ensureHistoryIgnore(realMrvcDir)) {
-    throw new Error("refusing to write output-history.json: .gitignore entries could not be confirmed");
-  }
-  const tmp = path8.join(realMrvcDir, `output-history.json.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
-  try {
-    fs7.writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n", { encoding: "utf-8", flag: "wx" });
-    assertContainedMetaFile(realMrvcDir, "output-history.json", true);
-    for (let attempt = 0; ; attempt++) {
-      try {
-        fs7.renameSync(tmp, fileInfo.path);
-        break;
-      } catch (e) {
-        const code = e == null ? void 0 : e.code;
-        if (attempt < 4 && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
-          sleepSync(10);
-          continue;
-        }
-        throw e;
-      }
-    }
-  } catch (e) {
-    try {
-      fs7.unlinkSync(tmp);
-    } catch {
-    }
-    throw e;
-  }
-}
-function resolveContainedRealDir(projectRoot, buildDir) {
-  const root = path8.resolve(projectRoot);
-  const d = path8.resolve(root, buildDir);
-  try {
-    const lst = fs7.lstatSync(d);
-    if (lst.isSymbolicLink() || !lst.isDirectory()) return void 0;
-    const realR = fs7.realpathSync.native(root);
-    const realD = fs7.realpathSync.native(d);
-    const realPrefix = realR.endsWith(path8.sep) ? realR : realR + path8.sep;
-    if (fold(realD) === fold(realR) || !fold(realD).startsWith(fold(realPrefix))) return void 0;
-    return realD;
-  } catch {
-    return void 0;
-  }
-}
-function safeChildPath(realDir, rel) {
-  const normRel = toPosix2(rel).replace(/^\/+/, "");
-  if (!normRel || normRel === "." || normRel === ".." || normRel.startsWith("../")) return void 0;
-  const abs = path8.resolve(realDir, normRel);
-  const prefix = realDir.endsWith(path8.sep) ? realDir : realDir + path8.sep;
-  if (!fold(abs).startsWith(fold(prefix))) return void 0;
-  return { normRel, abs };
-}
-function loadDirHistory(projectRoot, realDir) {
-  const store = readHistoryStore(projectRoot);
-  const entry = store.dirs[fold(realDir)];
-  if (!entry) return { files: /* @__PURE__ */ new Map() };
-  return {
-    files: new Map(Object.entries(entry.files)),
-    encoding: entry.encoding
-  };
-}
-function recordWrittenFiles(projectRoot, buildDir, relPaths, encoding) {
-  try {
-    const realD = resolveContainedRealDir(projectRoot, buildDir);
-    if (!realD) return;
-    const writes = [];
-    for (const rawRel of relPaths) {
-      const target = safeChildPath(realD, rawRel);
-      if (!target) continue;
-      const sha256 = sha256File(target.abs);
-      if (sha256) writes.push({ rel: target.normRel, sha256 });
-    }
-    if (!writes.length && !encoding) return;
-    const realMrvcDir = resolveSafeHistoryDir(projectRoot, true);
-    withHistoryLock(realMrvcDir, () => {
-      const store = readHistoryStore(projectRoot);
-      const dirKey = fold(realD);
-      const prevEntry = store.dirs[dirKey];
-      const prevMap = new Map(prevEntry ? Object.entries(prevEntry.files) : []);
-      const nextMap = updateHistory(prevMap, writes);
-      const filesObj = {};
-      for (const [k, v] of nextMap) filesObj[k] = v;
-      store.dirs[dirKey] = {
-        files: filesObj,
-        encoding: encoding ?? (prevEntry == null ? void 0 : prevEntry.encoding)
-      };
-      writeHistoryStore(projectRoot, store);
-    });
-  } catch {
-  }
-}
-function snapshotExistingOutputs(buildDir, relPaths) {
-  const snap = /* @__PURE__ */ new Map();
-  try {
-    const lstDir = fs7.lstatSync(buildDir);
-    if (lstDir.isSymbolicLink() || !lstDir.isDirectory()) return snap;
-    const realD = fs7.realpathSync.native(buildDir);
-    for (const rawRel of relPaths) {
-      const target = safeChildPath(realD, rawRel);
-      if (!target) continue;
-      try {
-        const st = fs7.lstatSync(target.abs);
-        if (st.isSymbolicLink() || !st.isFile()) continue;
-        const sha256 = (0, import_crypto2.createHash)("sha256").update(fs7.readFileSync(target.abs)).digest("hex");
-        snap.set(fold(target.normRel), { mtimeMs: st.mtimeMs, size: st.size, sha256 });
-      } catch {
-      }
-    }
-  } catch {
-  }
-  return snap;
-}
-function recordBuildOutputs(projectRoot, buildDir, relPaths, before) {
-  try {
-    const realD = resolveContainedRealDir(projectRoot, buildDir);
-    if (!realD) return;
-    const touched = [];
-    for (const rawRel of relPaths) {
-      const target = safeChildPath(realD, rawRel);
-      if (!target) continue;
-      try {
-        const st = fs7.lstatSync(target.abs);
-        if (st.isSymbolicLink() || !st.isFile()) continue;
-        const prev = before.get(fold(target.normRel));
-        if (!prev) {
-          touched.push(target.normRel);
-          continue;
-        }
-        const sha = (0, import_crypto2.createHash)("sha256").update(fs7.readFileSync(target.abs)).digest("hex");
-        if (st.mtimeMs !== prev.mtimeMs || st.size !== prev.size || sha !== prev.sha256) {
-          touched.push(target.normRel);
-        }
-      } catch {
-      }
-    }
-    if (touched.length) recordWrittenFiles(projectRoot, buildDir, touched);
-  } catch {
-  }
-}
-function pruneDeletedHistory(projectRoot, realDir, deletedRels) {
-  if (!deletedRels.length) return;
-  try {
-    const realMrvcDir = resolveSafeHistoryDir(projectRoot, false);
-    if (!realMrvcDir) return;
-    withHistoryLock(realMrvcDir, () => {
-      const store = readHistoryStore(projectRoot);
-      const dirKey = fold(realDir);
-      const entry = store.dirs[dirKey];
-      if (!entry) return;
-      let changed = false;
-      for (const rel of deletedRels) {
-        const k = fold(rel);
-        if (k in entry.files) {
-          delete entry.files[k];
-          changed = true;
-        }
-      }
-      if (!changed) return;
-      if (Object.keys(entry.files).length === 0) {
-        delete store.dirs[dirKey];
-      }
-      writeHistoryStore(projectRoot, store);
-    });
-  } catch {
-  }
 }
 
 // src/core/analysis.ts
@@ -6414,27 +7629,75 @@ function unquote(s) {
 function isExpandDump(name) {
   return /\.\d+r\.expand$/.test(name);
 }
-function parseDumpCalls(dump) {
+function parseDumpCalls(dump, seen = /* @__PURE__ */ new Set(), names) {
   const calls = [];
+  const functionNames = names ?? (() => {
+    const m = /* @__PURE__ */ new Map();
+    collectFunctionNames(dump, m);
+    return m;
+  })();
   let caller = "";
-  const seen = /* @__PURE__ */ new Set();
   for (const line of dump.split(/\r?\n/)) {
     if (line.startsWith(FUNC_HEADER_MARK)) {
-      const header = line.slice(FUNC_HEADER_MARK.length).match(/^\s*([^\s(]+)/);
-      caller = header ? header[1] : "";
+      caller = parseDumpCaller(line.slice(FUNC_HEADER_MARK.length));
       continue;
     }
     if (!caller) continue;
     if (!hasWord(line, CALL_WORD)) continue;
-    const first = line.indexOf(QUOTE);
-    if (first === -1) continue;
-    const last = line.indexOf(QUOTE, first + 1);
-    if (last === -1) continue;
-    const callee = unquote(line.slice(first, last + 1));
+    const callee = calleeFromLine(line, functionNames);
+    if (!callee) continue;
     const key = caller + "\0" + callee;
     if (seen.has(key)) continue;
     seen.add(key);
     calls.push({ caller, callee });
+  }
+  return calls;
+}
+function headerParts(header) {
+  const bookkeeping = /,\s*(?:funcdef_no|funcdef|funcid)=\d+/.exec(header);
+  if (!bookkeeping) return { demangled: header.trim() };
+  const before = header.slice(0, bookkeeping.index);
+  const open = before.lastIndexOf(" (");
+  if (open <= 0) return { demangled: before.trim() };
+  const mangled = before.slice(open + 2).trim().replace(/\)$/, "");
+  return { demangled: before.slice(0, open).trim(), ...mangled ? { mangled } : {} };
+}
+function parseDumpCaller(header) {
+  return headerParts(header).demangled;
+}
+function collectFunctionNames(dump, into) {
+  for (const line of dump.split(/\r?\n/)) {
+    if (!line.startsWith(FUNC_HEADER_MARK)) continue;
+    const { demangled, mangled } = headerParts(line.slice(FUNC_HEADER_MARK.length));
+    if (mangled) into.set(mangled, demangled);
+  }
+}
+var FUNCTION_DECL_RE = /<function_decl\s+\S+\s+([^<>]+?)\s*>/;
+function calleeFromLine(line, functionNames) {
+  const first = line.indexOf(QUOTE);
+  let quoted;
+  if (first !== -1) {
+    const last = line.indexOf(QUOTE, first + 1);
+    if (last !== -1) quoted = unquote(line.slice(first, last + 1));
+  }
+  if (quoted !== void 0 && functionNames) {
+    const qualified = functionNames.get(quoted);
+    if (qualified) return qualified;
+  }
+  const decl = FUNCTION_DECL_RE.exec(line);
+  if (decl) {
+    const name = decl[1].trim();
+    if (name) return name;
+  }
+  return quoted;
+}
+function mergeDumpCalls(dumps) {
+  const seen = /* @__PURE__ */ new Set();
+  const names = /* @__PURE__ */ new Map();
+  for (const dump of dumps) collectFunctionNames(dump, names);
+  const calls = [];
+  for (const dump of dumps) {
+    for (const edge of parseDumpCalls(dump, seen, names)) calls.push(edge);
   }
   return calls;
 }
@@ -6443,8 +7706,9 @@ function analysisFlags() {
 }
 
 // src/core/scan.ts
-var fs8 = __toESM(require("fs"));
-var path9 = __toESM(require("path"));
+var fs9 = __toESM(require("fs"));
+var path10 = __toESM(require("path"));
+var import_crypto3 = require("crypto");
 var C_SOURCE_EXTS = ["c", "s", "S"];
 var CPP_SOURCE_EXTS = ["c", "s", "S", "cpp", "C", "cc", "cxx"];
 var SOURCE_WATCHER_GLOB = `**/*.{${[
@@ -6461,7 +7725,7 @@ var SOURCE_WATCHER_GLOB = `**/*.{${[
 ].join(",")}}`;
 var SKIP_DIRS = /* @__PURE__ */ new Set([".settings", ".vscode", ".mrs", "CMakeFiles"]);
 function classifySourceExt(name) {
-  const base = path9.posix.basename(name);
+  const base = path10.posix.basename(name);
   const dot = base.lastIndexOf(".");
   const ext = dot < 0 ? "" : base.slice(dot + 1);
   if (!ext) return void 0;
@@ -6492,7 +7756,7 @@ function assertScannableLinkedFolders(cp2) {
   } catch {
     rawLinks = [];
   }
-  const normLoc = (s) => fold2(path9.resolve(s));
+  const normLoc = (s) => fold2(path10.resolve(s));
   const rawSeenNames = /* @__PURE__ */ new Map();
   const seenRealTargets = /* @__PURE__ */ new Map();
   for (const l of rawLinks) {
@@ -6508,7 +7772,7 @@ function assertScannableLinkedFolders(cp2) {
     if (!prev) rawSeenNames.set(k, { name: l.name, location: l.location });
     if (unscannableLinkedTarget(l.location)) continue;
     try {
-      const real = normLoc(fs8.realpathSync.native(l.location));
+      const real = normLoc(fs9.realpathSync.native(l.location));
       const first = seenRealTargets.get(real);
       if (first !== void 0 && fold2(first) !== fold2(l.name)) {
         problems.push(`"${first}" and "${l.name}" point at the same directory (${l.location}) \u2014 one physical tree scanned under two logic names`);
@@ -6539,7 +7803,7 @@ function danglingSourceEntries(cp2) {
     if (entry.name === "") continue;
     if (linked.has(fold2(entry.name))) continue;
     if (removedFolders.has(fold2(entry.name))) continue;
-    const dir = path9.join(cp2.projectRoot, entry.name);
+    const dir = path10.join(cp2.projectRoot, entry.name);
     if (unscannableLinkedTarget(dir)) out.push({ name: entry.name, dir });
   }
   return out;
@@ -6574,22 +7838,21 @@ function scanSources(cp2, opts) {
     return false;
   };
   const seenPhysical = /* @__PURE__ */ new Map();
+  const seenNames = /* @__PURE__ */ new Map();
   let inLinkedWalk = false;
-  const physicalKey = (fullpath) => {
-    try {
-      return fold2(fs8.realpathSync.native(fullpath));
-    } catch {
-      return fold2(toPosix(fullpath));
-    }
+  const isRemovedFile = (logicName) => {
+    const f = fold2(toPosix(logicName));
+    return removedExact.has(f) || removedDirPrefixes.has(f + "/");
   };
-  const addFile = (logicName, fullpath) => {
+  const addFile = (logicName, fullpath, physical) => {
     var _a;
     const l = toPosix(logicName);
-    if (isRemoved(l)) return;
-    const realKey = physicalKey(fullpath);
-    const dir = path9.posix.dirname(l);
+    if (isRemovedFile(l)) return;
+    const realKey2 = physical;
+    const dir = path10.posix.dirname(l);
     const key = dir === "." ? "" : dir;
-    const prev = seenPhysical.get(realKey);
+    const foldedName = fold2(l);
+    const prev = seenPhysical.get(realKey2);
     if (prev && inLinkedWalk) {
       const oldArr = result.get(prev.dir);
       if (oldArr) {
@@ -6597,15 +7860,26 @@ function scanSources(cp2, opts) {
         if (idx >= 0) oldArr.splice(idx, 1);
         if (!oldArr.length) result.delete(prev.dir);
       }
-      seenPhysical.set(realKey, { dir: key, logicName: l });
+      const oldNames = seenNames.get(prev.dir);
+      if (oldNames) {
+        oldNames.delete(fold2(prev.logicName));
+        if (!oldNames.size) seenNames.delete(prev.dir);
+      }
+      seenPhysical.set(realKey2, { dir: key, logicName: l });
     } else if (prev && !inLinkedWalk) {
       return;
     } else {
-      seenPhysical.set(realKey, { dir: key, logicName: l });
+      seenPhysical.set(realKey2, { dir: key, logicName: l });
     }
     if (!result.has(key)) result.set(key, []);
     const arr = result.get(key);
-    if (arr.some((f) => fold2(f.logicName) === fold2(l))) return;
+    let names = seenNames.get(key);
+    if (!names) {
+      names = /* @__PURE__ */ new Set();
+      seenNames.set(key, names);
+    }
+    if (names.has(foldedName)) return;
+    names.add(foldedName);
     arr.push({
       logicName: l,
       fullpath: toPosix(fullpath),
@@ -6614,25 +7888,27 @@ function scanSources(cp2, opts) {
   };
   const logicBases = [];
   for (const [dirName, toks] of dirTokens) {
-    if (!cp2.linkedFolders.has(dirName) && fs8.existsSync(path9.join(cp2.projectRoot, dirName))) {
+    if (!cp2.linkedFolders.has(dirName) && fs9.existsSync(path10.join(cp2.projectRoot, dirName))) {
       logicBases.push([dirName + "/", toks]);
     }
   }
-  walk(cp2.projectRoot, cp2.projectRoot, "", rootTokens, configNames, isCpp, addFile, logicBases, includeExcluded, scanErrors, isRemoved);
+  const realDirCache = /* @__PURE__ */ new Map();
+  const logicBasesF = logicBases.map(([base, toks]) => ({ base, baseF: fold2(base), toksF: foldTokens(toks) }));
+  walk(cp2.projectRoot, cp2.projectRoot, "", foldTokens(rootTokens), configNames, isCpp, addFile, logicBasesF, includeExcluded, scanErrors, isRemoved, realDirCache);
   for (const entry of cp2.sourceEntries) {
     if (entry.name === "" || cp2.linkedFolders.has(entry.name)) continue;
-    const dir = path9.join(cp2.projectRoot, entry.name);
-    if (!fs8.existsSync(dir)) continue;
+    const dir = path10.join(cp2.projectRoot, entry.name);
+    if (!fs9.existsSync(dir)) continue;
     const segs = entry.name.split("/");
     let base = entry.name;
     try {
-      const hit = fs8.readdirSync(cp2.projectRoot, { withFileTypes: true }).find((d) => d.isDirectory() && fold2(d.name) === fold2(segs[0]));
+      const hit = fs9.readdirSync(cp2.projectRoot, { withFileTypes: true }).find((d) => d.isDirectory() && fold2(d.name) === fold2(segs[0]));
       if (hit) base = [hit.name, ...segs.slice(1)].join("/");
     } catch {
     }
     if (configNames.has(fold2(segs[0]))) continue;
     if (isRemoved(base)) continue;
-    walk(dir, dir, base, entry.excluding, /* @__PURE__ */ new Set(), isCpp, addFile, [], includeExcluded, scanErrors, isRemoved);
+    walk(dir, dir, base, foldTokens(entry.excluding), /* @__PURE__ */ new Set(), isCpp, addFile, [], includeExcluded, scanErrors, isRemoved, realDirCache);
   }
   const named = namedEntryNames(cp2);
   inLinkedWalk = true;
@@ -6649,7 +7925,7 @@ function scanSources(cp2, opts) {
       }
     }
     const tokens = [...rootTokens.filter((t) => !(fold2(t) === fold2(name) && named.has(fold2(name)))), ...linkedTokens];
-    walk(target, target, name, tokens, linkedOutputNames(target), isCpp, addFile, [], includeExcluded, scanErrors, isRemoved);
+    walk(target, target, name, foldTokens(tokens), linkedOutputNames(target), isCpp, addFile, [], includeExcluded, scanErrors, isRemoved, realDirCache);
   }
   inLinkedWalk = false;
   if (scanErrors.length) {
@@ -6660,22 +7936,33 @@ function scanSources(cp2, opts) {
   }
   return result;
 }
-function walk(fsRoot, dir, logicPrefix, excluded, configNames, isCpp, add, logicBases = [], includeExcluded = false, errors = [], skipSubtree) {
+function walk(fsRoot, dir, logicPrefix, excludedF, configNames, isCpp, add, logicBasesF = [], includeExcluded = false, errors = [], skipSubtree, realDirCache = /* @__PURE__ */ new Map()) {
   let entries;
   try {
-    entries = fs8.readdirSync(dir, { withFileTypes: true });
+    entries = fs9.readdirSync(dir, { withFileTypes: true });
   } catch (e) {
     errors.push({ dir, message: e instanceof Error ? e.message : String(e) });
     return;
   }
+  let realDir = realDirCache.get(dir);
+  if (realDir === void 0) {
+    try {
+      realDir = fs9.realpathSync.native(dir);
+    } catch {
+      realDir = "";
+    }
+    realDirCache.set(dir, realDir);
+  }
   for (const ent of entries) {
-    const full = path9.join(dir, ent.name);
+    const full = path10.join(dir, ent.name);
     const logic = logicPrefix ? `${logicPrefix}/${ent.name}` : ent.name;
-    const relPosix = toPosix(path9.relative(fsRoot, full));
-    let excludedHere = isExcluded(relPosix, excluded) || isExcluded(logic, excluded);
+    const relPosix = toPosix(path10.relative(fsRoot, full));
+    const relF = fold2(relPosix);
+    const logicF = fold2(logic);
+    let excludedHere = isExcludedFolded(relF, excludedF) || isExcludedFolded(logicF, excludedF);
     if (!excludedHere) {
-      for (const [base, toks] of logicBases) {
-        if (fold2(logic + "/").startsWith(fold2(base)) && isExcluded(logic.slice(base.length), toks)) {
+      for (const b of logicBasesF) {
+        if ((logicF + "/").startsWith(b.baseF) && isExcludedFolded(fold2(logic.slice(b.base.length)), b.toksF)) {
           excludedHere = true;
           break;
         }
@@ -6685,12 +7972,13 @@ function walk(fsRoot, dir, logicPrefix, excluded, configNames, isCpp, add, logic
     if (ent.isDirectory()) {
       if (ent.name.startsWith(".") || SKIP_DIRS.has(ent.name) || dir === fsRoot && configNames.has(fold2(ent.name))) continue;
       if (skipSubtree == null ? void 0 : skipSubtree(logic)) continue;
-      walk(fsRoot, full, logic, excluded, configNames, isCpp, add, logicBases, includeExcluded, errors, skipSubtree);
+      walk(fsRoot, full, logic, excludedF, configNames, isCpp, add, logicBasesF, includeExcluded, errors, skipSubtree, realDirCache);
     } else if (ent.isFile()) {
       const cl = classifySourceExt(ent.name);
       if (!cl) continue;
       if (!isCpp && cl.kind === "cpp") continue;
-      add(logic, full);
+      const physical = realDir ? fold2(path10.join(realDir, ent.name)) : fold2(toPosix(full));
+      add(logic, full, physical);
     }
   }
 }
@@ -6718,6 +8006,20 @@ function isExcluded(relPosix, tokens) {
   }
   return false;
 }
+function foldTokens(tokens) {
+  const out = [];
+  for (const t of tokens) {
+    const f = fold2(t);
+    if (f) out.push(f);
+  }
+  return out;
+}
+function isExcludedFolded(hay, tokens) {
+  for (const tok of tokens) {
+    if (hay === tok || hay.startsWith(tok + "/")) return true;
+  }
+  return false;
+}
 function exclusionTokens(cp2) {
   const rootTokens = [];
   const dirTokens = /* @__PURE__ */ new Map();
@@ -6732,10 +8034,22 @@ function exclusionTokens(cp2) {
   }
   return { rootTokens, dirTokens };
 }
+var LINKED_OUTPUT_CACHE = /* @__PURE__ */ new Map();
 function linkedOutputNames(target) {
-  if (!fs8.existsSync(path9.join(target, ".cproject"))) return /* @__PURE__ */ new Set();
+  let raw;
   try {
-    return new Set(Cproject.load(target, { repairProject: false }).configurationNames.map((n) => fold2(n)));
+    raw = fs9.readFileSync(path10.join(target, ".cproject"), "utf-8");
+  } catch {
+    return /* @__PURE__ */ new Set();
+  }
+  const key = `${fold2(path10.resolve(target))}|${(0, import_crypto3.createHash)("sha256").update(raw).digest("hex")}`;
+  const cached2 = LINKED_OUTPUT_CACHE.get(key);
+  if (cached2) return cached2;
+  try {
+    const names = new Set(Cproject.configurationNamesFromSource(raw).map((n) => fold2(n)));
+    if (LINKED_OUTPUT_CACHE.size >= 64) LINKED_OUTPUT_CACHE.clear();
+    LINKED_OUTPUT_CACHE.set(key, names);
+    return names;
   } catch {
     return /* @__PURE__ */ new Set();
   }
@@ -6749,14 +8063,14 @@ function isOutputDirLogicPath(cp2, logic) {
     const child = norm.includes("/") ? norm.slice(top.length + 1).split("/")[0] : "";
     if (!child || !linkedOutputNames(target).has(fold2(child))) return false;
     try {
-      return fs8.lstatSync(path9.join(target, child)).isDirectory();
+      return fs9.lstatSync(path10.join(target, child)).isDirectory();
     } catch {
       return true;
     }
   }
   if (!cp2.configurationNames.some((n) => fold2(n) === fold2(top))) return false;
   try {
-    return fs8.lstatSync(path9.join(cp2.projectRoot, top)).isDirectory();
+    return fs9.lstatSync(path10.join(cp2.projectRoot, top)).isDirectory();
   } catch {
     return true;
   }
@@ -6786,11 +8100,41 @@ function isLogicExcluded(cp2, logic) {
     const tokens = [...rootTokens.filter((t) => fold2(t) !== fold2(top)), ...dirTokensFor(top)];
     return isExcluded(rel, tokens) || isExcluded(logic, tokens);
   }
-  if (named.has(fold2(top)) && fs8.existsSync(path9.join(cp2.projectRoot, top))) {
-    const toks = dirTokensFor(top);
-    return isExcluded(rel, toks) || isExcluded(logic, toks);
+  const logicSegs = logic.split("/");
+  const realEntries = [];
+  for (const entry of cp2.sourceEntries) {
+    if (entry.name === "" || cp2.linkedFolders.has(entry.name)) continue;
+    if (!fs9.existsSync(path10.join(cp2.projectRoot, entry.name))) continue;
+    realEntries.push({ segs: entry.name.split("/"), tokens: dirTokensFor(entry.name) });
   }
-  return isExcluded(logic, rootTokens);
+  const coverings = realEntries.filter(
+    (e) => e.segs.length <= logicSegs.length && e.segs.every((s, i) => fold2(s) === fold2(logicSegs[i]))
+  );
+  let rootPruned = false;
+  for (let i = 1; i <= logicSegs.length && !rootPruned; i++) {
+    if (isExcluded(logicSegs.slice(0, i).join("/"), rootTokens)) rootPruned = true;
+  }
+  for (const e of realEntries) {
+    if (rootPruned) break;
+    if (e.segs.length > logicSegs.length || !e.segs.every((s, i) => fold2(s) === fold2(logicSegs[i]))) continue;
+    const below = logicSegs.slice(e.segs.length);
+    for (let i = 1; i <= below.length; i++) {
+      if (isExcluded(below.slice(0, i).join("/"), e.tokens)) {
+        rootPruned = true;
+        break;
+      }
+    }
+  }
+  if (!rootPruned) return false;
+  if (!coverings.length) return true;
+  return coverings.every((e) => {
+    for (let i = 1; i <= logicSegs.length - e.segs.length; i++) {
+      const relPrefix = logicSegs.slice(e.segs.length, e.segs.length + i).join("/");
+      const fullPrefix = logicSegs.slice(0, e.segs.length + i).join("/");
+      if (isExcluded(relPrefix, e.tokens) || isExcluded(fullPrefix, e.tokens)) return true;
+    }
+    return false;
+  });
 }
 function extGroups(isCpp) {
   const exts = isCpp ? CPP_SOURCE_EXTS : C_SOURCE_EXTS;
@@ -6837,8 +8181,8 @@ function dirGroups(files, isCpp) {
 }
 
 // src/core/flags.ts
-var fs9 = __toESM(require("fs"));
-var path10 = __toESM(require("path"));
+var fs10 = __toESM(require("fs"));
+var path11 = __toESM(require("path"));
 function posixLowerDrive(p) {
   return toPosix(p).replace(/^([A-Za-z]):/, (m) => m.toLowerCase());
 }
@@ -7087,19 +8431,19 @@ function resolveList(cp2, suffix, quotedKeep, choice = { dropUnresolved: false }
   for (const raw of cp2.listOption(suffix).values) {
     const abs = convertLogicToFullPath(cp2.projectRoot, cp2.projectName, raw, linked);
     if (abs) {
-      if (choice.dropMissing && !fs9.existsSync(abs)) {
+      if (choice.dropMissing && !fs10.existsSync(abs)) {
         continue;
       }
       out.push(quotedKeep(choice.style === "2x" ? posixLowerDrive(abs) : toNative(abs)));
       continue;
     }
-    if (path10.isAbsolute(raw)) {
-      out.push(quotedKeep(choice.style === "2x" ? posixLowerDrive(path10.normalize(raw)) : toNative(path10.normalize(raw))));
+    if (path11.isAbsolute(raw)) {
+      out.push(quotedKeep(choice.style === "2x" ? posixLowerDrive(path11.normalize(raw)) : toNative(path11.normalize(raw))));
       continue;
     }
     if (!choice.dropUnresolved || !raw.includes("${")) {
       if (choice.style === "2x" && choice.absRelativeTo !== void 0 && !raw.includes("${")) {
-        out.push(quotedKeep(lowerDrive(toNative(path10.resolve(choice.absRelativeTo, raw)))));
+        out.push(quotedKeep(lowerDrive(toNative(path11.resolve(choice.absRelativeTo, raw)))));
       } else {
         out.push(quotedKeep(raw));
       }
@@ -7137,15 +8481,29 @@ function picolibcCompileSpec(cp2, p) {
   const v = cp2.optionEnum(`${p}.linker.picolibc`);
   return v && v !== "disabled" ? " --specs=picolibc.specs" : "";
 }
+function assertDefineArg(kind, value) {
+  const bad = /[;&|<>`\r\n]/.exec(value);
+  if (bad) {
+    throw new Error(
+      `unsafe ${kind} argument "${value}": "${bad[0]}" cannot be carried safely through the build recipe (defines are passed to the compiler unquoted)`
+    );
+  }
+}
 function cCompilerOptions(cp2, skipIncludes = false, style = "1x") {
   let t = "";
   if (cp2.optionBool("c.compiler.nostdinc")) t += " -nostdinc";
   if (cp2.optionBool("c.compiler.preprocessonly")) t += " -E";
   for (const d of cp2.listOption("c.compiler.defs").values) {
-    if (d) t += ` -D${d}`;
+    if (d) {
+      assertDefineArg("-D", d);
+      t += ` -D${d}`;
+    }
   }
   for (const u of cp2.listOption("c.compiler.undef").values) {
-    if (u) t += ` -U${u}`;
+    if (u) {
+      assertDefineArg("-U", u);
+      t += ` -U${u}`;
+    }
   }
   if (!skipIncludes) {
     for (const i of resolveList(cp2, "c.compiler.include.paths", (v) => v, { dropUnresolved: true, dropMissing: true, style })) {
@@ -7197,10 +8555,16 @@ function cppCompilerOptions(cp2, skipIncludes = false, style = "1x") {
   if (cp2.optionBool("cpp.compiler.nostdincpp")) t += " -nostdinc++";
   if (cp2.optionBool("cpp.compiler.preprocessonly")) t += " -E";
   for (const d of cp2.listOption("cpp.compiler.defs").values) {
-    if (d) t += ` -D${d}`;
+    if (d) {
+      assertDefineArg("-D", d);
+      t += ` -D${d}`;
+    }
   }
   for (const u of cp2.listOption("cpp.compiler.undef").values) {
-    if (u) t += ` -U${u}`;
+    if (u) {
+      assertDefineArg("-U", u);
+      t += ` -U${u}`;
+    }
   }
   if (!skipIncludes) {
     for (const i of resolveList(cp2, "cpp.compiler.include.paths", (v) => v, { dropUnresolved: true, dropMissing: true, style })) {
@@ -7246,10 +8610,16 @@ function intellisenseArgs(cp2, kind) {
   const defsSuffix = kind === "asm" ? "assembler.defs" : `${pre}.defs`;
   const undefSuffix = kind === "asm" ? "assembler.undefs" : `${pre}.undef`;
   for (const d of cp2.listOption(defsSuffix).values) {
-    if (d) args.push(`-D${d}`);
+    if (d) {
+      assertDefineArg("-D", d);
+      args.push(`-D${d}`);
+    }
   }
   for (const u of cp2.listOption(undefSuffix).values) {
-    if (u) args.push(`-U${u}`);
+    if (u) {
+      assertDefineArg("-U", u);
+      args.push(`-U${u}`);
+    }
   }
   if (cp2.optionBool(`${pre}.nostdinc`)) args.push("-nostdinc");
   for (const i of resolveList(cp2, `${pre}.include.paths`, (v) => v, { dropUnresolved: true, dropMissing: true })) {
@@ -7278,10 +8648,16 @@ function assemblerOptions(cp2, skipIncludes = false, style = "1x") {
   if (cp2.optionBool("assembler.nostdinc")) t += " -nostdinc";
   if (cp2.optionBool("assembler.preprocessonly")) t += " -E";
   for (const d of cp2.listOption("assembler.defs").values) {
-    if (d) t += ` -D${d}`;
+    if (d) {
+      assertDefineArg("-D", d);
+      t += ` -D${d}`;
+    }
   }
   for (const u of cp2.listOption("assembler.undefs").values) {
-    if (u) t += ` -U${u}`;
+    if (u) {
+      assertDefineArg("-U", u);
+      t += ` -U${u}`;
+    }
   }
   if (!skipIncludes) {
     for (const i of resolveList(cp2, "assembler.include.paths", (v) => v, { dropUnresolved: true, dropMissing: true, style })) {
@@ -7378,10 +8754,10 @@ function userObjects(cp2) {
   const out = [];
   for (const raw of cp2.listOption(`${prefix}.linker.otherobjs`).values) {
     const abs = convertLogicToFullPath(cp2.projectRoot, cp2.projectName, raw, linked);
-    if (abs && fs9.existsSync(abs)) {
+    if (abs && fs10.existsSync(abs)) {
       out.push(toNative(abs));
-    } else if (path10.isAbsolute(raw) && fs9.existsSync(raw)) {
-      out.push(toNative(path10.normalize(raw)));
+    } else if (path11.isAbsolute(raw) && fs10.existsSync(raw)) {
+      out.push(toNative(path11.normalize(raw)));
     }
   }
   return out;
@@ -7435,10 +8811,122 @@ var RULE = "####################################################################
 var HEADER = (tool) => RULE + `# ${tool}
 # Automatically-generated file. Do not edit!
 ` + RULE;
-var POSIX = (p) => toPosix(p);
-var ESC = (p) => toPosix(p).replace(/\$/g, "$$$$").split(" ").join("\\ ");
+var ESC = (p) => toPosix(p).replace(/\$/g, "$$$$").replace(/#/g, "\\#").split(" ").join("\\ ");
+var ESC_RULE_TARGET = (p) => ESC(p).replace(/%/g, "\\%");
+var MAKE_FUNCTION_NAMES = /* @__PURE__ */ new Set([
+  "shell",
+  "eval",
+  "call",
+  "foreach",
+  "if",
+  "or",
+  "and",
+  "wildcard",
+  "file",
+  "origin",
+  "flavor",
+  "abspath",
+  "realpath",
+  "guile",
+  "value",
+  "error",
+  "warning",
+  "info",
+  "let"
+]);
+function makeFunctionCallProblem(s) {
+  if (/\$\$+\(/.test(s)) {
+    return 'shell command substitution "$(...)" (make folds "$$" into "$" before the recipe shell)';
+  }
+  const re = /\$[({]\s*([A-Za-z_][A-Za-z0-9_-]*)/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    if (MAKE_FUNCTION_NAMES.has(m[1].toLowerCase())) return `make function "${m[1]}"`;
+  }
+  return void 0;
+}
+function dollarsBefore(s, i) {
+  let k = 0;
+  while (i - 1 - k >= 0 && s[i - 1 - k] === "$") k++;
+  return k;
+}
+var MAKE_SAFE_REF = /^(?:[A-Za-z_][A-Za-z0-9_.-]*|[<@^*?])(?::[^)$]*)?$/;
+function makeFunctionProblem(s, mode = {}) {
+  const re = /\$[({]([^)}]*)[)}]/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const before = dollarsBefore(s, m.index);
+    if (before % 2 === 1) {
+      if (!mode.shellText && s[m.index + 1] === "(") {
+        return 'shell command substitution "$$(...)" (make folds "$$" into "$" before the recipe shell)';
+      }
+      re.lastIndex = m.index + 2;
+      continue;
+    }
+    if (MAKE_SAFE_REF.test(m[1])) continue;
+    const inner = m[1].trim();
+    const fn = inner.split(/[\s,]+/)[0];
+    return `make function or non-plain variable reference "${m[0]}"${fn && fn !== m[0] ? ` (${fn})` : ""}`;
+  }
+  return void 0;
+}
 function escapeMakeDollars(s) {
-  return s.replace(/\$(?![<@^*?({])/g, "$$$$");
+  const problem = makeFunctionProblem(s);
+  if (problem) {
+    throw new Error(
+      `unsafe make option text: ${problem} \u2014 project data must not run make functions or shell command substitutions at build time (only plain variable references like $(NAME) are allowed)`
+    );
+  }
+  if (/\\\$/.test(s)) {
+    throw new Error('unsafe make option text: a backslash directly before a literal "$" cannot be carried through the make and shell layers \u2014 rename the path/option');
+  }
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '"' && quote !== "'") {
+      quote = quote === '"' ? "" : '"';
+      out += ch;
+      continue;
+    }
+    if (ch === "'" && quote !== '"') {
+      quote = quote === "'" ? "" : "'";
+      out += ch;
+      continue;
+    }
+    if (ch !== "$") {
+      out += ch;
+      continue;
+    }
+    const next = s[i + 1] ?? "";
+    if (next === "$") {
+      out += "$$";
+      i++;
+      continue;
+    }
+    if (/[<@^*?({]/.test(next)) {
+      out += ch;
+      continue;
+    }
+    out += quote === "'" ? "$$" : "\\$$";
+  }
+  return out;
+}
+function rejectMakeFunctionText(label, text) {
+  const problem = makeFunctionProblem(text, { shellText: true });
+  if (!problem) return;
+  throw new Error(
+    `unsafe ${label}: ${problem} \u2014 build steps are inserted into the generated makefile's recipes, so a make function would execute at build time; write plain shell text instead (a literal "$" for the shell must be spelled "$$" for make)`
+  );
+}
+function buildStepRecipeLines(step, ignoreErrors) {
+  return step.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0).map((line) => `	${ignoreErrors ? "-" : ""}${line}
+`).join("");
+}
+function announceRecipeLines(text, fallback) {
+  const source = text && text.trim() ? text : fallback;
+  return source.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0).map((line) => `	-@echo ${line}
+`).join("");
 }
 function varBlock(name, entries, crlfValues = false) {
   if (!entries.length) return "";
@@ -7451,8 +8939,8 @@ function varBlock(name, entries, crlfValues = false) {
 }
 function generateMakefiles(cp2, tc, opts = {}) {
   var _a;
-  const buildDir = path11.join(cp2.projectRoot, cp2.configName);
-  fs10.mkdirSync(buildDir, { recursive: true });
+  const buildDir = path12.join(cp2.projectRoot, cp2.configName);
+  fs11.mkdirSync(buildDir, { recursive: true });
   const linkedHostile = /[;#`]/;
   const rootHostile = /[`]/;
   const checkHostile = (p, linked) => {
@@ -7478,16 +8966,40 @@ function generateMakefiles(cp2, tc, opts = {}) {
   const isCpp = cp2.isCpp;
   assertScannableLinkedFolders(cp2);
   const map = scanSources(cp2);
+  const unsafePath = (p) => /[$`]/.test(p);
+  for (const [dir, files] of map) {
+    if (dir && unsafePath(dir)) {
+      throw new Error(`unsafe source directory "${dir}" \u2014 "$" and backticks cannot be carried through the build recipes; rename the folder`);
+    }
+    for (const f of files) {
+      if (unsafePath(f.logicName)) {
+        throw new Error(`unsafe source file "${f.logicName}" \u2014 "$" and backticks cannot be carried through the build recipes; rename the file`);
+      }
+    }
+  }
+  for (const name of cp2.linkedFolders.keys()) {
+    if (unsafePath(name)) {
+      throw new Error(`unsafe linked folder name "${name}" \u2014 "$" and backticks cannot be carried through the build recipes; rename the link`);
+    }
+  }
   const dirsDesc = [...map.keys()].sort((a, b) => a > b ? -1 : 1);
   const dirsAsc = [...map.keys()].sort((a, b) => a > b ? 1 : -1);
   const target = cp2.outputPrefix + cp2.targetName;
-  const compilerC = path11.basename(tc.compilerC);
-  const compilerCpp = path11.basename(tc.compilerCpp);
-  const linker = isCpp ? path11.basename(tc.linkerCpp) : path11.basename(tc.linkerC);
+  const elfExtCheck = cp2.artifactType === "exe" ? cp2.artifactExtension || "elf" : "a";
+  if (/[\r\n\0\\/`$;&|'"<>=:]/.test(target) || /[\r\n\0\\/`$;&|'"<>#:%\s=]/.test(elfExtCheck)) {
+    throw new Error(
+      `unsafe build artifact identity (${target}.${elfExtCheck}) \u2014 cannot generate safe makefile: the artifact name/output prefix must not contain CR, LF, NUL, a backslash, "/", a backtick, "$", ";", "&", "|", quotes, "<", ">", "=" or ":", and the artifact extension additionally rejects "#", "%" and whitespace`
+    );
+  }
+  const mkTarget = ESC_RULE_TARGET(target);
+  const prereqTarget = ESC(target);
+  const compilerC = path12.basename(tc.compilerC);
+  const compilerCpp = path12.basename(tc.compilerCpp);
+  const linker = isCpp ? path12.basename(tc.linkerCpp) : path12.basename(tc.linkerC);
   const ar = tc.prefix + "ar";
-  const objcopy = path11.basename(tc.objcopy);
-  const objdump = path11.basename(tc.objdump);
-  const sizeTool = path11.basename(tc.size);
+  const objcopy = path12.basename(tc.objcopy);
+  const objdump = path12.basename(tc.objdump);
+  const sizeTool = path12.basename(tc.size);
   const style = mrs2Style ? "2x" : "1x";
   const escMakeDollars = escapeMakeDollars;
   const analysisAll = opts.analysis ? analysisFlags() : [];
@@ -7523,12 +9035,12 @@ function generateMakefiles(cp2, tc, opts = {}) {
   }
   const wchLibs = wchLibsOptions(cp2, tc.name);
   const written = [];
-  const writtenRels = [];
+  const writtenHashes = /* @__PURE__ */ new Map();
   let sourceCount = 0;
   const writeMk = (rel, content) => {
-    const base = path11.resolve(buildDir);
-    const file = path11.resolve(base, rel);
-    if (file !== base && !file.startsWith(base + path11.sep)) {
+    const base = path12.resolve(buildDir);
+    const file = path12.resolve(base, rel);
+    if (file !== base && !file.startsWith(base + path12.sep)) {
       throw new Error(`refusing to write outside build dir: ${file}`);
     }
     if (content.includes("`")) {
@@ -7536,22 +9048,25 @@ function generateMakefiles(cp2, tc, opts = {}) {
         `The generated makefile (${rel}) would contain a backtick \u2014 via a library name, build option or file name \u2014 and recipes run through the make bundle's sh, which command-substitutes backticks even inside double quotes. Rename the offending path, library or option.`
       );
     }
-    fs10.mkdirSync(path11.dirname(file), { recursive: true });
+    fs11.mkdirSync(path12.dirname(file), { recursive: true });
     const lowerDrives = (s) => s.replace(/(^|[\s"'=])([A-Za-z]):/g, (_m, pre, drv) => pre + drv.toLowerCase() + ":");
     const native = mrs2Style ? lowerDrives(content).replace(/\n/g, "\r\n") : content.replace(/\n/g, "\r\n").replace(/\\\r\n/g, "\\\n");
-    fs10.writeFileSync(file, encodeArtifact(native));
+    const encoded = encodeArtifact(native);
+    fs11.writeFileSync(file, encoded);
     written.push(file);
-    writtenRels.push(toPosix(rel));
+    writtenHashes.set(toPosix(rel), (0, import_crypto4.createHash)("sha256").update(encoded).digest("hex"));
   };
   const canonicalGroups = extGroups(isCpp);
   const recipeFor = (g) => {
+    var _a2;
     const compiler = g.isCppFile ? compilerCpp : compilerC;
     const toolOpts = g.isAsm ? asmOpts : g.isCppFile ? cppOpts : cOpts;
+    const depTarget = ((_a2 = g.files) == null ? void 0 : _a2.some((f) => /[#%]/.test(f.logicName))) ? '-MQ"$(subst %,\\%,$(@))"' : '-MT"$(@)"';
     if (mrs2Style) {
-      return `	@	${compiler}${common}${toolOpts} -MMD -MP -MF"$(@:%.o=%.d)" -MT"$(@)" -c -o "$@" "$<"
+      return `	@	${compiler}${common}${toolOpts} -MMD -MP -MF"$(@:%.o=%.d)" ${depTarget} -c -o "$@" "$<"
 `;
     }
-    return `	@	@	${compiler}${common}${toolOpts} -MMD -MP -MF"$(@:%.o=%.d)" -MT"$(@)" -c -o "$@" "$<"
+    return `	@	@	${compiler}${common}${toolOpts} -MMD -MP -MF"$(@:%.o=%.d)" ${depTarget} -c -o "$@" "$<"
 	@	@
 `;
   };
@@ -7560,14 +9075,14 @@ function generateMakefiles(cp2, tc, opts = {}) {
     sourceCount += files.length;
     const groups = dirGroups(files, isCpp);
     const projPosix = toPosix(cp2.projectRoot);
-    const isExternal = files.some((f) => !(path11.posix.dirname(f.fullpath) + "/").startsWith(projPosix + "/"));
+    const isExternal = files.some((f) => !(path12.posix.dirname(f.fullpath) + "/").startsWith(projPosix + "/"));
     let body = HEADER(headerTool) + "\n# Add inputs and outputs from these tool invocations to the build variables \n";
     let vars = "";
     if (mrs2Style) {
       for (const g of groups) {
         const group = g.files;
         if (!group.length) continue;
-        const srcs = group.map((f) => ESC(isExternal ? f.fullpath : path11.posix.join("..", f.logicName)));
+        const srcs = group.map((f) => ESC(isExternal ? f.fullpath : path12.posix.join("..", f.logicName)));
         vars += varBlock(`${g.variable}_SRCS`, srcs);
         vars += varBlock(
           `${g.variable}_DEPS`,
@@ -7582,7 +9097,7 @@ function generateMakefiles(cp2, tc, opts = {}) {
       for (const g of groups) {
         const group = g.files;
         if (!group.length) continue;
-        const srcs = group.map((f) => ESC(isExternal ? f.fullpath : path11.posix.join("..", f.logicName)));
+        const srcs = group.map((f) => ESC(isExternal ? f.fullpath : path12.posix.join("..", f.logicName)));
         vars += varBlock(`${g.variable}_SRCS`, srcs);
       }
       vars += varBlock(
@@ -7604,19 +9119,24 @@ function generateMakefiles(cp2, tc, opts = {}) {
       if (!group.length) continue;
       if (isExternal) {
         for (const f of group) {
-          const base = path11.posix.basename(stripExt(f.logicName));
+          const base = path12.posix.basename(stripExt(f.logicName));
           const obj = dir ? `${dir}/${base}.o` : `${base}.o`;
-          rules += `${ESC(obj)}: ${ESC(f.fullpath)}
+          rules += `${ESC_RULE_TARGET(obj)}: ${ESC(f.fullpath)}
+${recipeFor(g)}`;
+        }
+      } else if (dir.includes("%")) {
+        for (const f of group) {
+          rules += `${ESC_RULE_TARGET(stripExt(f.logicName))}.o: ${ESC(path12.posix.join("..", f.logicName))}
 ${recipeFor(g)}`;
         }
       } else {
-        const prereqDir = ESC(path11.posix.normalize(path11.posix.join("..", dir)));
-        const pat = dir ? `${dir}/%.o: ${prereqDir}/%.${g.ext}` : `%.o: ${prereqDir}/%.${g.ext}`;
+        const prereqDir = ESC(path12.posix.normalize(path12.posix.join("..", dir)));
+        const pat = dir ? `${ESC(dir)}/%.o: ${prereqDir}/%.${g.ext}` : `%.o: ${prereqDir}/%.${g.ext}`;
         rules += `${pat}
 ${recipeFor(g)}`;
         for (const f of group) {
-          if (f.logicName.includes(" ")) {
-            rules += `${ESC(stripExt(f.logicName))}.o: ${ESC(path11.posix.join("..", f.logicName))}
+          if (f.logicName.includes(" ") || f.logicName.includes("%")) {
+            rules += `${ESC_RULE_TARGET(stripExt(f.logicName))}.o: ${ESC(path12.posix.join("..", f.logicName))}
 ${recipeFor(g)}`;
           }
         }
@@ -7626,7 +9146,7 @@ ${recipeFor(g)}`;
       if (!mrs2Style || isExternal) rules += "\n";
     }
     body += vars + (mrs2Style ? "\n\n" : "\n") + "# Each subdirectory must supply rules for building sources it contributes\n" + rules;
-    writeMk(path11.posix.join(dir, "subdir.mk"), body);
+    writeMk(path12.posix.join(dir, "subdir.mk"), body);
   }
   {
     let t = HEADER(headerTool) + (mrs2Style ? "" : "\n");
@@ -7697,7 +9217,7 @@ ${recipeFor(g)}`;
     }
     t += "\n# Every subdirectory with source files must be described here\nSUBDIRS := \\\n";
     for (const d of dirsAsc) {
-      t += `${POSIX(d)} \\
+      t += `${ESC(d)} \\
 `;
     }
     if (!mrs2Style) t += "\n";
@@ -7723,7 +9243,7 @@ ${recipeFor(g)}`;
     const headGap = mrs2Style ? "" : "\n";
     let t = HEADER(headerTool) + headGap + "-include ../makefile.init\n\nRM := rm -rf\n\n# All of the sources participating in the build are defined here\n-include sources.mk\n";
     for (const d of dirsDesc) {
-      t += d ? `-include ${POSIX(d)}/subdir.mk
+      t += d ? `-include ${ESC(d)}/subdir.mk
 ` : "-include subdir.mk\n";
     }
     if (!map.has("")) t += "-include subdir.mk\n";
@@ -7741,18 +9261,18 @@ endif
       if (flashVar) {
         t += "SECONDARY_FLASH += \\\n";
         for (const ext of flashExts) {
-          t += `${target}.${ext} \\
+          t += `${prereqTarget}.${ext} \\
 `;
         }
         t += "\n";
       }
       if (listVar) t += `SECONDARY_LIST += \\
-${target}.lst \\
+${prereqTarget}.lst \\
 
 `;
       if (sizeVar) {
         t += goldenSizTarget ? `SECONDARY_SIZE += \\
-${target}.siz \\
+${prereqTarget}.siz \\
 
 ` : `SECONDARY_SIZE += mrvc-print-size
 
@@ -7761,34 +9281,52 @@ ${target}.siz \\
     }
     const elfExt = isExe ? cp2.artifactExtension || "elf" : "a";
     const elfTarget = `${target}.${elfExt}`;
+    const mkElfTarget = `${mkTarget}.${elfExt}`;
+    const prereqElfTarget = `${prereqTarget}.${elfExt}`;
     const pre = cp2.prebuildStep.trim();
     const post = cp2.postbuildStep.trim();
-    if (mrs2Style) {
+    if (pre) {
+      rejectMakeFunctionText("pre-build step (prebuildStep)", pre);
+      rejectMakeFunctionText("pre-build announce text (preannouncebuildStep)", cp2.prebuildAnnounce);
+    }
+    if (post) {
+      rejectMakeFunctionText("post-build step (postbuildStep)", post);
+      rejectMakeFunctionText("post-build announce text (postannouncebuildStep)", cp2.postbuildAnnounce);
+    }
+    if (pre) {
+      t += `
+# All Target
+all: 
+	$(MAKE) --no-print-directory pre-build
+	$(MAKE) --no-print-directory main-build${mrs2Style ? " " : ""}
+`;
+      t += `
+pre-build:
+${announceRecipeLines(cp2.prebuildAnnounce, "Executing pre-build steps")}${buildStepRecipeLines(pre, false)}`;
+      t += `
+main-build: ${prereqElfTarget}${hasSecondaries ? " secondary-outputs" : ""}
+`;
+    } else if (mrs2Style) {
       t += `
 # All Target
 all: 
 	$(MAKE) --no-print-directory main-build 
 `;
       t += `
-main-build: ${elfTarget}${hasSecondaries ? " secondary-outputs" : ""}
+main-build: ${prereqElfTarget}${hasSecondaries ? " secondary-outputs" : ""}
 `;
     } else {
       t += `
 # All Target
-all: ${elfTarget}${hasSecondaries ? " secondary-outputs" : ""}
+all: ${prereqElfTarget}${hasSecondaries ? " secondary-outputs" : ""}
 `;
     }
-    if (pre) t += `	-@echo ${cp2.prebuildAnnounce || "Executing pre-build steps"}
-	-${pre}
-`;
-    if (post) t += `	-@echo ${cp2.postbuildAnnounce || "Executing post-build steps"}
-	-${post}
-`;
+    if (post) t += `${announceRecipeLines(cp2.postbuildAnnounce, "Executing post-build steps")}${buildStepRecipeLines(post, true)}`;
     t += `
 # Tool invocations
 `;
     if (isExe) {
-      t += `${elfTarget}: $(OBJS) $(USER_OBJS)
+      t += `${mkElfTarget}: $(OBJS) $(USER_OBJS)
 `;
       if (mrs2Style) {
         t += `	@	${linker}${common}${ldOpts} -o "${elfTarget}" $(OBJS) $(USER_OBJS) $(LIBS)${wchLibs}
@@ -7800,10 +9338,10 @@ all: ${elfTarget}${hasSecondaries ? " secondary-outputs" : ""}
 `;
       }
       if (flashVar) {
-        const copyOpts = objCopyOptions(cp2);
+        const copyOpts = escMakeDollars(objCopyOptions(cp2));
         for (const ext of flashExts) {
           const objcopyFlag = ext === "bin" ? "-O binary" : "-O ihex";
-          t += `${target}.${ext}: ${elfTarget}
+          t += `${mkTarget}.${ext}: ${prereqElfTarget}
 `;
           t += mrs2Style ? `	@	${objcopy} ${objcopyFlag}${copyOpts} "${elfTarget}" "${target}.${ext}"
 ` : `	@	${objcopy} ${objcopyFlag}${copyOpts} "${elfTarget}"  "${target}.${ext}"
@@ -7813,22 +9351,22 @@ all: ${elfTarget}${hasSecondaries ? " secondary-outputs" : ""}
         }
       }
       if (listVar) {
-        t += `${target}.lst: ${elfTarget}
+        t += `${mkTarget}.lst: ${prereqElfTarget}
 `;
-        t += `	@	${objdump}${listingOptions(cp2)} "${elfTarget}" > "${target}.lst"
+        t += `	@	${objdump}${escMakeDollars(listingOptions(cp2))} "${elfTarget}" > "${target}.lst"
 `;
         if (!mrs2Style) t += `	@	@
 `;
       }
       if (sizeVar) {
-        const fmt = cp2.optionEnum("printsize.format") ?? "berkeley";
+        const fmt = escMakeDollars(cp2.optionEnum("printsize.format") ?? "berkeley");
         let szFlags = `--format=${fmt}`;
         if (cp2.optionBool("printsize.hex")) szFlags += " -x";
         if (cp2.optionBool("printsize.totals")) szFlags += " --totals";
         const szOther = (_a = cp2.optionValue("printsize.other")) == null ? void 0 : _a.trim();
-        if (szOther) szFlags += ` ${szOther}`;
+        if (szOther) szFlags += ` ${escMakeDollars(szOther)}`;
         if (goldenSizTarget) {
-          t += `${target}.siz: ${elfTarget}
+          t += `${mkTarget}.siz: ${prereqElfTarget}
 `;
           if (mrs2Style) {
             t += `	${sizeTool} ${szFlags} "${elfTarget}"
@@ -7842,7 +9380,7 @@ all: ${elfTarget}${hasSecondaries ? " secondary-outputs" : ""}
           }
         } else {
           t += `.PHONY: mrvc-print-size
-mrvc-print-size: ${elfTarget}
+mrvc-print-size: ${prereqElfTarget}
 `;
           t += mrs2Style ? `	${sizeTool} ${szFlags} "${elfTarget}"
 
@@ -7852,7 +9390,7 @@ mrvc-print-size: ${elfTarget}
         }
       }
     } else {
-      t += `${elfTarget}: $(OBJS) $(USER_OBJS)
+      t += `${mkElfTarget}: $(OBJS) $(USER_OBJS)
 `;
       t += `	@	@	${ar} -cr "${elfTarget}" $(OBJS) $(USER_OBJS)
 `;
@@ -7864,7 +9402,7 @@ mrvc-print-size: ${elfTarget}
     const cleanFileVars = goldenSizTarget ? cleanVars : cleanVars.replace(/\$\(SECONDARY_SIZE\)/g, "");
     t += `# Other Targets
 clean:
-	-$(RM) ${cleanFileVars} ${elfTarget}
+	-$(RM) ${cleanFileVars} ${ESC(elfTarget)}
 `;
     t += mrs2Style ? `
 ` : `	-@
@@ -7878,15 +9416,18 @@ clean:
       t += `secondary-outputs: ${secs.join(" ")}
 `;
     }
-    t += `
+    t += pre ? `
+.PHONY: all clean dependents pre-build main-build
+
+-include ../makefile.targets` : `
 .PHONY: all clean dependents
 
 -include ../makefile.targets`;
     if (!mrs2Style) t += "\n";
     writeMk("makefile", t);
   }
-  recordWrittenFiles(cp2.projectRoot, buildDir, writtenRels, ansiArtifactEncoding());
-  return { files: written, dirs: dirsAsc, sourceCount };
+  recordWrittenFilesWithHashes(cp2.projectRoot, buildDir, writtenHashes, ansiArtifactEncoding());
+  return { files: written, dirs: dirsAsc, sourceCount, outputs: claimedOutputFiles(cp2, map) };
 }
 function stripExt(logicName) {
   const slash = logicName.lastIndexOf("/");
@@ -7896,13 +9437,45 @@ function stripExt(logicName) {
 }
 function objectTargetFor(logicName) {
   const posixPath = toPosix(logicName);
-  const dir = path11.posix.dirname(posixPath);
-  const base = stripExt(path11.posix.basename(posixPath));
+  const dir = path12.posix.dirname(posixPath);
+  const base = stripExt(path12.posix.basename(posixPath));
   return (dir === "." ? base : `${dir}/${base}`) + ".o";
 }
 function imageKeepNames(targetName, outputPrefix) {
   const stem = `${outputPrefix}${targetName}`;
   return [`${stem}.hex`, `${stem}.bin`, `${targetName}.hex`, `${targetName}.bin`];
+}
+function resolveOutputDirKey(projectRoot, configName) {
+  const resolved = path12.resolve(projectRoot, configName);
+  const fold4 = (p) => process.platform === "win32" ? p.toLowerCase() : p;
+  try {
+    return fold4(fs11.realpathSync.native(resolved));
+  } catch (err) {
+    if ((err == null ? void 0 : err.code) === "ENOENT") return fold4(resolved);
+    throw err;
+  }
+}
+function activeDirSharedOutput(projectRoot, activeCp) {
+  const activeDir = resolveOutputDirKey(projectRoot, activeCp.configName);
+  const kept = new Set(imageKeepNames(activeCp.targetName, activeCp.outputPrefix));
+  const targets = /* @__PURE__ */ new Set([activeCp.outputPrefix + activeCp.targetName]);
+  const names = activeCp.configurationNames;
+  const activeIdx = activeCp.root.findAll((e) => e.name === "cconfiguration").indexOf(activeCp.config);
+  for (let i = 0; i < names.length; i++) {
+    if (i === activeIdx) continue;
+    if (resolveOutputDirKey(projectRoot, names[i]) !== activeDir) continue;
+    let sibling;
+    try {
+      sibling = Cproject.loadConfigAt(projectRoot, i, { repairProject: false });
+    } catch (err) {
+      throw new Error(
+        `cannot inspect sibling configuration "${names[i]}" sharing output directory "${activeCp.configName}": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    for (const n of imageKeepNames(sibling.targetName, sibling.outputPrefix)) kept.add(n);
+    targets.add(sibling.outputPrefix + sibling.targetName);
+  }
+  return { keep: [...kept], targets: [...targets] };
 }
 function imageCandidates(targetName, outputPrefix, flashFormat) {
   const ext = flashFormat === "binary" ? "bin" : "hex";
@@ -7915,7 +9488,7 @@ function primaryProduct(cp2) {
   return `${cp2.outputPrefix}${cp2.targetName}.${ext}`;
 }
 function productsFor(cp2, buildDir, flashExts = []) {
-  const dir = path11.resolve(buildDir);
+  const dir = path12.resolve(buildDir);
   const names = [primaryProduct(cp2)];
   if (cp2.artifactType === "exe") {
     if (cp2.createFlash) for (const ext of flashExts) names.push(`${cp2.outputPrefix}${cp2.targetName}.${ext}`);
@@ -7923,14 +9496,16 @@ function productsFor(cp2, buildDir, flashExts = []) {
   }
   const out = [];
   for (const cand of names) {
-    const f = path11.resolve(dir, cand);
-    if (f !== dir && !f.startsWith(dir + path11.sep)) throw new Error(`artifact path escapes the build directory: ${cand}`);
-    out.push({ file: f, size: fs10.existsSync(f) ? fs10.statSync(f).size : null });
+    const f = path12.resolve(dir, cand);
+    if (f !== dir && !f.startsWith(dir + path12.sep)) throw new Error(`artifact path escapes the build directory: ${cand}`);
+    out.push({ file: f, size: fs11.existsSync(f) ? fs11.statSync(f).size : null });
   }
   return out;
 }
 function buildOutputFiles(cp2) {
-  const map = scanSources(cp2);
+  return claimedOutputFiles(cp2, scanSources(cp2));
+}
+function claimedOutputFiles(cp2, map) {
   const rels = /* @__PURE__ */ new Set(["makefile", "sources.mk", "objects.mk"]);
   for (const [dir, files] of map) {
     rels.add(dir ? `${toPosix(dir)}/subdir.mk` : "subdir.mk");
@@ -7945,10 +9520,10 @@ function buildOutputFiles(cp2) {
   if (cp2.artifactType === "exe") {
     if (cp2.createFlash) for (const ext of flashExtensions(cp2)) rels.add(`${target}.${ext}`);
     if (cp2.createListing) rels.add(`${target}.lst`);
-    const buildDir = path11.resolve(cp2.projectRoot, cp2.configName);
-    const mapAbs = path11.resolve(buildDir, linkerMapName(cp2));
-    const mapRel = path11.relative(buildDir, mapAbs);
-    if (mapRel && !path11.isAbsolute(mapRel) && mapRel !== ".." && !mapRel.startsWith(".." + path11.sep)) {
+    const buildDir = path12.resolve(cp2.projectRoot, cp2.configName);
+    const mapAbs = path12.resolve(buildDir, linkerMapName(cp2));
+    const mapRel = path12.relative(buildDir, mapAbs);
+    if (mapRel && !path12.isAbsolute(mapRel) && mapRel !== ".." && !mapRel.startsWith(".." + path12.sep)) {
       rels.add(toPosix(mapRel));
     }
   }
@@ -7959,7 +9534,7 @@ function buildOutputFiles(cp2) {
 }
 function legacyPrintSizeCleanOverride(buildDir) {
   try {
-    const text = decodeArtifact(fs10.readFileSync(path11.join(buildDir, "makefile")));
+    const text = decodeArtifact(fs11.readFileSync(path12.join(buildDir, "makefile")));
     if (!text.includes("Automatically-generated file. Do not edit!")) return [];
     if (!/SECONDARY_SIZE\s*\+=\s*(?:\\\r?\n)?[^\r\n]*\.siz\b/.test(text)) return [];
     const rule = text.match(/^[^\r\n#]*\.siz\s*:[^\r\n]*\r?\n([ \t]+[^\r\n]*)/m);
@@ -7969,18 +9544,14 @@ function legacyPrintSizeCleanOverride(buildDir) {
     return [];
   }
 }
-function singleFileMakeArg(target, platform = process.platform) {
-  if (platform === "win32") {
-    if (/["\r\n]/.test(target)) return { error: "quote" };
-    return { arg: `"${target.replace(/%/g, "%%")}"` };
-  }
-  if (/[\r\n]/.test(target)) return { error: "quote" };
-  return { arg: "'" + target.replace(/'/g, `'\\''`) + "'" };
+function singleFileSpawnArg(target) {
+  if (!target || /[\r\n\0=]/.test(target) || target.startsWith("-")) return { error: "invalid" };
+  return { arg: target };
 }
 
 // src/core/flash.ts
-var fs11 = __toESM(require("fs"));
-var path12 = __toESM(require("path"));
+var fs12 = __toESM(require("fs"));
+var path13 = __toESM(require("path"));
 var ADDRESS_RE = /^0x[0-9a-fA-F]{1,8}$/;
 function inferFlashAddress(sourcePaths) {
   for (const p of sourcePaths) {
@@ -8039,7 +9610,7 @@ function prepareFlash(opts) {
   }
   let fwStat;
   try {
-    fwStat = fs11.statSync(opts.firmware);
+    fwStat = fs12.statSync(opts.firmware);
   } catch {
     throw new Error(`firmware image not found: ${opts.firmware} \u2014 build the project first`);
   }
@@ -8047,15 +9618,15 @@ function prepareFlash(opts) {
     throw new Error(`firmware image is empty or not a regular file: ${opts.firmware} \u2014 build the project first`);
   }
   try {
-    const fd = fs11.openSync(opts.firmware, "r");
-    fs11.readSync(fd, Buffer.alloc(1), 0, 1, 0);
-    fs11.closeSync(fd);
+    const fd = fs12.openSync(opts.firmware, "r");
+    fs12.readSync(fd, Buffer.alloc(1), 0, 1, 0);
+    fs12.closeSync(fd);
   } catch (e) {
     throw new Error(`firmware image is not readable: ${opts.firmware} (${e instanceof Error ? e.message : String(e)})`);
   }
   let hexBase;
   if (/\.hex$/i.test(opts.firmware)) {
-    const hexText = fs11.readFileSync(opts.firmware, "utf-8");
+    const hexText = fs12.readFileSync(opts.firmware, "utf-8");
     hexBase = checkedHexBase(hexText);
   }
   let bank = opts.address;
@@ -8102,19 +9673,20 @@ function prepareFlash(opts) {
     prog.push("exit");
     steps.push(prog.join(" "));
   }
-  const scriptPath = path12.join(opts.buildDir, "mrvc_flash.cfg");
+  const scriptPath = path13.join(opts.buildDir, "mrvc_flash.cfg");
   try {
-    fs11.rmSync(path12.join(opts.buildDir, "mrs2_flash.cfg"), { force: true });
+    fs12.rmSync(path13.join(opts.buildDir, "mrs2_flash.cfg"), { force: true });
   } catch {
   }
-  fs11.mkdirSync(path12.dirname(scriptPath), { recursive: true });
-  fs11.writeFileSync(scriptPath, encodeArtifact(steps.join("\n") + "\n"));
+  fs12.mkdirSync(path13.dirname(scriptPath), { recursive: true });
+  fs12.writeFileSync(scriptPath, encodeArtifact(steps.join("\n") + "\n"));
   return { scriptPath, args: ["-f", opts.boardCfg, "-f", scriptPath] };
 }
 
 // src/core/powerCycle.ts
-var fs12 = __toESM(require("fs"));
-var path13 = __toESM(require("path"));
+var fs13 = __toESM(require("fs"));
+var os2 = __toESM(require("os"));
+var path14 = __toESM(require("path"));
 function preparePowerPass(opts) {
   const rail = opts.voltage === "5v" ? "pow5v" : "pow3v3";
   const args = [
@@ -8139,20 +9711,48 @@ function clampPowerOffDelay(ms) {
   if (!Number.isFinite(ms)) return 100;
   return Math.min(1e4, Math.max(0, Math.round(ms)));
 }
-function freshLogPath(root, buildDir, base, attempt) {
-  const rootAbs = path13.resolve(root);
-  const dir = path13.resolve(buildDir);
-  if (dir !== rootAbs && !dir.startsWith(rootAbs + path13.sep)) throw new Error("power log path escaped the project root");
+var POWER_LOG_DIR = [".vscode", "mrvc", "power"];
+var POWER_IGNORE_ENTRIES = ["power/"];
+function tempPowerLogPath(base, attempt) {
+  const dir = path14.join(os2.tmpdir(), "mrvc-power");
   try {
-    fs12.mkdirSync(dir, { recursive: true });
+    fs13.mkdirSync(dir, { recursive: true });
   } catch {
   }
-  const primary = path13.join(dir, `${base}.log`);
+  return path14.join(dir, `${base}.${process.pid}-${attempt}-${Date.now().toString(36)}.log`);
+}
+function freshLogPath(root, buildDir, base, attempt) {
+  const rootAbs = path14.resolve(root);
+  const buildAbs = path14.resolve(buildDir);
+  if (buildAbs !== rootAbs && !buildAbs.startsWith(rootAbs + path14.sep)) throw new Error("power log path escaped the project root");
+  let realDir;
   try {
-    fs12.rmSync(primary, { force: true });
+    realDir = resolveContainedMetaDir(rootAbs, POWER_LOG_DIR, true);
+  } catch {
+    realDir = void 0;
+  }
+  if (!realDir) return tempPowerLogPath(base, attempt);
+  try {
+    ensureMrvcGitignoreEntries(path14.dirname(realDir), POWER_IGNORE_ENTRIES);
+  } catch {
+  }
+  const dir = path14.join(rootAbs, ...POWER_LOG_DIR);
+  const primary = path14.join(dir, `${base}.log`);
+  try {
+    const st = fs13.lstatSync(primary);
+    if (st.isSymbolicLink() || st.nlink > 1) return tempPowerLogPath(base, attempt);
+    if (st.isDirectory()) {
+      return path14.join(dir, `${base}.${process.pid}-${attempt}-${Date.now().toString(36)}.log`);
+    }
+    if (!st.isFile()) return tempPowerLogPath(base, attempt);
+  } catch (e) {
+    if (e.code !== "ENOENT") return tempPowerLogPath(base, attempt);
+  }
+  try {
+    fs13.rmSync(primary, { force: true });
     return primary;
   } catch {
-    return path13.join(dir, `${base}.${process.pid}-${attempt}-${Date.now().toString(36)}.log`);
+    return path14.join(dir, `${base}.${process.pid}-${attempt}-${Date.now().toString(36)}.log`);
   }
 }
 function powerPassVerdict(state, exitCode, logText, attempt) {
@@ -8164,22 +9764,22 @@ function powerPassVerdict(state, exitCode, logText, attempt) {
 }
 
 // src/core/wlink.ts
-var fs13 = __toESM(require("fs"));
-var os = __toESM(require("os"));
-var path14 = __toESM(require("path"));
-var import_child_process = require("child_process");
+var fs14 = __toESM(require("fs"));
+var os3 = __toESM(require("os"));
+var path15 = __toESM(require("path"));
+var import_child_process2 = require("child_process");
 var systemRoot = process.env.SystemRoot ?? "C:\\Windows";
-var POWERSHELL_X86 = path14.join(systemRoot, "SysWOW64", "WindowsPowerShell", "v1.0", "powershell.exe");
-var POWERSHELL_X64 = path14.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+var POWERSHELL_X86 = path15.join(systemRoot, "SysWOW64", "WindowsPowerShell", "v1.0", "powershell.exe");
+var POWERSHELL_X64 = path15.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 function peMachine(file) {
   let fd;
   try {
-    fd = fs13.openSync(file, "r");
+    fd = fs14.openSync(file, "r");
     const dos = Buffer.alloc(4);
-    if (fs13.readSync(fd, dos, 0, 4, 60) !== 4) return null;
+    if (fs14.readSync(fd, dos, 0, 4, 60) !== 4) return null;
     const lfanew = dos.readUInt32LE(0);
     const head = Buffer.alloc(6);
-    if (fs13.readSync(fd, head, 0, 6, lfanew) !== 6) return null;
+    if (fs14.readSync(fd, head, 0, 6, lfanew) !== 6) return null;
     if (head.readUInt32LE(0) !== 17744) return null;
     return head.readUInt16LE(4);
   } catch {
@@ -8187,7 +9787,7 @@ function peMachine(file) {
   } finally {
     if (fd !== void 0) {
       try {
-        fs13.closeSync(fd);
+        fs14.closeSync(fd);
       } catch {
       }
     }
@@ -8202,22 +9802,22 @@ function mcuLibFileName(platform = process.platform) {
   return "libmcuupdate.so";
 }
 function resolveCommLib(install, platform = process.platform) {
-  const dir = path14.join(install.resourcesDir, "components", "WCH", "Others", "CommunicationLib", "default");
+  const dir = path15.join(install.resourcesDir, "components", "WCH", "Others", "CommunicationLib", "default");
   if (platform !== "win32") {
-    const mcu = path14.join(dir, mcuLibFileName(platform));
-    if (!fs13.existsSync(mcu)) return null;
+    const mcu = path15.join(dir, mcuLibFileName(platform));
+    if (!fs14.existsSync(mcu)) return null;
     return { dir, mcuDll: mcu, usbDll: "" };
   }
-  const wcfg = path14.join(dir, "load.wcfg");
+  const wcfg = path15.join(dir, "load.wcfg");
   try {
     let mcuDll = "";
     let usbDll = "";
-    for (const line of fs13.readFileSync(wcfg, "utf-8").split(/\r?\n/)) {
+    for (const line of fs14.readFileSync(wcfg, "utf-8").split(/\r?\n/)) {
       if (line.startsWith("mcudll=")) mcuDll = line.slice(7).trim();
       else if (line.startsWith("libdll=")) usbDll = line.slice(7).trim();
     }
     if (!mcuDll) return null;
-    return { dir, mcuDll: path14.join(dir, mcuDll), usbDll: usbDll ? path14.join(dir, usbDll) : "" };
+    return { dir, mcuDll: path15.join(dir, mcuDll), usbDll: usbDll ? path15.join(dir, usbDll) : "" };
   } catch {
     return null;
   }
@@ -8232,14 +9832,14 @@ function loadMcuLib(koffi, libPath) {
   try {
     return koffi.load(libPath);
   } catch (first) {
-    const dir = path14.dirname(libPath);
-    const base = path14.basename(libPath);
+    const dir = path15.dirname(libPath);
+    const base = path15.basename(libPath);
     try {
-      for (const f of fs13.readdirSync(dir)) {
+      for (const f of fs14.readdirSync(dir)) {
         if (f === base || !f.startsWith("lib")) continue;
         if (!f.includes(".so") && !f.includes(".dylib")) continue;
         try {
-          koffi.load(path14.join(dir, f));
+          koffi.load(path15.join(dir, f));
         } catch {
         }
       }
@@ -8250,7 +9850,7 @@ function loadMcuLib(koffi, libPath) {
   }
 }
 function wchlinkFirmwareCfgPath(install) {
-  return path14.join(install.resourcesDir, "components", "WCH", "Others", "Firmware_Link", "default", "wchlink.wcfg");
+  return path15.join(install.resourcesDir, "components", "WCH", "Others", "Firmware_Link", "default", "wchlink.wcfg");
 }
 function linkInfoFor(linkId) {
   switch (linkId) {
@@ -8348,13 +9948,13 @@ async function checkWCHLinkFirmware(install, koffiModule, platform = process.pla
       const info = linkInfoFor(c.linkId);
       c.linkName = info.name;
       try {
-        c.expectedVersion = expectedFirmwareVersion(fs13.readFileSync(wcfg, "utf-8"), c.linkId);
+        c.expectedVersion = expectedFirmwareVersion(fs14.readFileSync(wcfg, "utf-8"), c.linkId);
       } catch {
       }
     }
     return { state: "error", ...c };
   };
-  if (!fs13.existsSync(wcfg)) {
+  if (!fs14.existsSync(wcfg)) {
     return { state: "error", error: "wchlink.wcfg not found under the MounRiver installation" };
   }
   const runPosix = async () => {
@@ -8408,43 +10008,43 @@ async function checkWCHLinkFirmware(install, koffiModule, platform = process.pla
   };
   if (platform !== "win32") return runPosix();
   const commLib = resolveCommLib(install, "win32");
-  if (!commLib || !fs13.existsSync(commLib.mcuDll)) {
+  if (!commLib || !fs14.existsSync(commLib.mcuDll)) {
     return { state: "error", error: "WCH CommunicationLib (McuCompilerDll.dll) not found under the MounRiver installation" };
   }
   const psExe = bridgePowerShell(commLib.mcuDll);
-  if (!fs13.existsSync(psExe)) {
+  if (!fs14.existsSync(psExe)) {
     return { state: "error", error: "Windows PowerShell not found on this system (" + psExe + ")" };
   }
   let script;
   let ps1;
   try {
     script = buildPsFirmwareCheckScript(commLib, wcfg);
-    ps1 = path14.join(fs13.mkdtempSync(path14.join(os.tmpdir(), "mrvc-wlink-")), "fwcheck.ps1");
-    fs13.writeFileSync(ps1, "\uFEFF" + script, "utf-8");
+    ps1 = path15.join(fs14.mkdtempSync(path15.join(os3.tmpdir(), "mrvc-wlink-")), "fwcheck.ps1");
+    fs14.writeFileSync(ps1, "\uFEFF" + script, "utf-8");
   } catch (e) {
     return { state: "error", error: e instanceof Error ? e.message : String(e) };
   }
-  return new Promise((resolve15) => {
-    (0, import_child_process.execFile)(
+  return new Promise((resolve18) => {
+    (0, import_child_process2.execFile)(
       psExe,
       ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps1],
       { timeout: 15e3, windowsHide: true },
       (err, stdout) => {
         try {
-          fs13.rmSync(path14.dirname(ps1), { recursive: true, force: true });
+          fs14.rmSync(path15.dirname(ps1), { recursive: true, force: true });
         } catch {
         }
         const line = (stdout ?? "").split(/\r?\n/).filter((l) => l.startsWith("{")).pop();
         if (!line) {
-          resolve15({ state: "error", error: (err == null ? void 0 : err.message) ?? "no result from the PowerShell bridge" });
+          resolve18({ state: "error", error: (err == null ? void 0 : err.message) ?? "no result from the PowerShell bridge" });
           return;
         }
         try {
           const parsed = JSON.parse(line);
           delete parsed.op;
-          resolve15(finish(normalizeFirmwareCheck(parsed)));
+          resolve18(finish(normalizeFirmwareCheck(parsed)));
         } catch {
-          resolve15({ state: "error", error: `unparsable bridge output: ${line}` });
+          resolve18({ state: "error", error: `unparsable bridge output: ${line}` });
         }
       }
     );
@@ -8452,36 +10052,39 @@ async function checkWCHLinkFirmware(install, koffiModule, platform = process.pla
 }
 
 // src/core/flashAck.ts
-var fs14 = __toESM(require("fs"));
-var path15 = __toESM(require("path"));
-var os2 = __toESM(require("os"));
-var import_crypto3 = require("crypto");
+var fs15 = __toESM(require("fs"));
+var path16 = __toESM(require("path"));
+var os4 = __toESM(require("os"));
+var import_crypto5 = require("crypto");
 function flashAckPath(root) {
-  return path15.join(root, ".vscode", "mrvc", "flash-verified.json");
+  return path16.join(root, ".vscode", "mrvc", "flash-verified.json");
 }
 function templatePath(root) {
-  return path15.join(root, ".template");
+  return path16.join(root, ".template");
 }
-function templateHashOf(root) {
-  const file = templatePath(root);
-  if (!fs14.existsSync(file)) return null;
-  return (0, import_crypto3.createHash)("sha256").update(fs14.readFileSync(file)).digest("hex");
+function templateHashState(root) {
+  try {
+    return { ok: true, hash: (0, import_crypto5.createHash)("sha256").update(fs15.readFileSync(templatePath(root))).digest("hex") };
+  } catch (e) {
+    if ((e == null ? void 0 : e.code) === "ENOENT") return { ok: true, hash: null };
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
 }
 function sha256File2(file) {
   try {
-    return (0, import_crypto3.createHash)("sha256").update(fs14.readFileSync(file)).digest("hex");
+    return (0, import_crypto5.createHash)("sha256").update(fs15.readFileSync(file)).digest("hex");
   } catch {
     return null;
   }
 }
 function normPath(p) {
-  return foldPathOnPlatform(path15.resolve(p)).replace(/\\/g, "/");
+  return foldPathOnPlatform(path16.resolve(p)).replace(/\\/g, "/");
 }
 function machineId() {
   try {
-    return (0, import_crypto3.createHash)("sha256").update(os2.hostname() + "\n" + (os2.userInfo().username ?? "")).digest("hex").slice(0, 32);
+    return (0, import_crypto5.createHash)("sha256").update(os4.hostname() + "\n" + (os4.userInfo().username ?? "")).digest("hex").slice(0, 32);
   } catch {
-    return (0, import_crypto3.createHash)("sha256").update(os2.hostname()).digest("hex").slice(0, 32);
+    return (0, import_crypto5.createHash)("sha256").update(os4.hostname()).digest("hex").slice(0, 32);
   }
 }
 var RENAME_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
@@ -8518,7 +10121,7 @@ function readFlashAck(root) {
     if (!realMrvcDir) return null;
     const info = assertContainedMetaFile(realMrvcDir, "flash-verified.json", true);
     if (!info.exists) return null;
-    const parsed = JSON.parse(fs14.readFileSync(info.path, "utf-8"));
+    const parsed = JSON.parse(fs15.readFileSync(info.path, "utf-8"));
     if (typeof parsed.time !== "string") return null;
     const corrupt = parsed.plan !== null && parsed.plan !== void 0 && !validFlashPlan(parsed.plan);
     return {
@@ -8555,8 +10158,15 @@ function checkFlashAck(root) {
       message: "the flash receipt was created on another machine (the project was copied or moved?) \u2014 run Download once in the MRVC extension on THIS machine to verify the hardware setup here."
     };
   }
-  const current = templateHashOf(root);
-  if (ack.templateHash !== current) {
+  const current = templateHashState(root);
+  if (!current.ok) {
+    return {
+      ok: false,
+      reason: "stale",
+      message: `the .template flash parameters could not be read (${current.error}) \u2014 ask the user to make the file readable and run Download in the MRVC extension again before using this tool.`
+    };
+  }
+  if (ack.templateHash !== current.hash) {
     return {
       ok: false,
       reason: "stale",
@@ -8566,7 +10176,7 @@ function checkFlashAck(root) {
   return { ok: true, ack };
 }
 function powerAckPath(root) {
-  return path15.join(root, ".vscode", "mrvc", "power-verified.json");
+  return path16.join(root, ".vscode", "mrvc", "power-verified.json");
 }
 function fingerprintPowerPlan(o) {
   return {
@@ -8594,7 +10204,7 @@ function readPowerAck(root) {
     if (!realMrvcDir) return null;
     const info = assertContainedMetaFile(realMrvcDir, "power-verified.json", true);
     if (!info.exists) return null;
-    const parsed = JSON.parse(fs14.readFileSync(info.path, "utf-8"));
+    const parsed = JSON.parse(fs15.readFileSync(info.path, "utf-8"));
     if (typeof parsed.time !== "string" || !parsed.plan) return null;
     const corrupt = !validPowerPlan(parsed.plan);
     return {
@@ -8625,15 +10235,17 @@ function checkPowerAck(root) {
 }
 
 // src/core/audit.ts
-var fs15 = __toESM(require("fs"));
-var path16 = __toESM(require("path"));
+var fs16 = __toESM(require("fs"));
+var path17 = __toESM(require("path"));
+var XML_DECL_RE = /^<\?xml\s+version\s*=\s*(?:"1\.[0-9]+"|'1\.[0-9]+')(?:\s+encoding\s*=\s*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?\s*\?>$/;
 function strictXmlStructureError(src, expectRoot) {
+  var _a;
   const isXmlChar = (cp2) => cp2 === 9 || cp2 === 10 || cp2 === 13 || cp2 >= 32 && cp2 <= 55295 || cp2 >= 57344 && cp2 <= 65533 || cp2 >= 65536 && cp2 <= 1114111;
   for (const ch of src) {
     const cp2 = ch.codePointAt(0);
     if (!isXmlChar(cp2)) return `invalid XML character U+${cp2.toString(16).toUpperCase().padStart(4, "0")}`;
   }
-  const tokenRe = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<!DOCTYPE(?:[^>["']|"[^"]*"|'[^']*'|\[[\s\S]*?\])*>|<\?[\s\S]*?\?>|<\/([A-Za-z_][\w.:_-]*)\s*>|<([A-Za-z_][\w.:_-]*)((?:\s+[\w.:_-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)\s*>/g;
+  const tokenRe = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<!DOCTYPE(?:[^>["']|"[^"]*"|'[^']*'|\[[\s\S]*?\])*>|<\?[\s\S]*?\?>|<\/([A-Za-z_:][\w.:_-]*)\s*>|<([A-Za-z_:][\w.:_-]*)((?:\s+[A-Za-z_:][\w.:_-]*\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/g;
   const stack = [];
   let rootClosed = false;
   let pos = 0;
@@ -8678,7 +10290,14 @@ function strictXmlStructureError(src, expectRoot) {
     firstToken = false;
     if (token.startsWith("<?")) {
       if (!/^<\?[A-Za-z_][\w.:-]*(?:\s[\s\S]*?)?\?>$/.test(token)) return "invalid processing instruction";
-      if (/^<\?xml(?:\s|\?>)/i.test(token) && !isFirst) return "XML declaration is not at the start of the document";
+      const target = ((_a = /^<\?([A-Za-z_][\w.:-]*)/.exec(token)) == null ? void 0 : _a[1]) ?? "";
+      if (target.toLowerCase() === "xml") {
+        if (target !== "xml") return 'XML declaration target must be lowercase "xml"';
+        if (!isFirst) return "XML declaration is not at the start of the document";
+        if (!XML_DECL_RE.test(token)) {
+          return 'invalid XML declaration (version="1.x" is required; only encoding and standalone may follow)';
+        }
+      }
       continue;
     }
     if (token.startsWith("<!DOCTYPE")) {
@@ -8709,7 +10328,7 @@ function strictXmlStructureError(src, expectRoot) {
     }
     if (attrs) {
       const seen = /* @__PURE__ */ new Set();
-      for (const am of attrs.matchAll(/([\w.:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+      for (const am of attrs.matchAll(/([A-Za-z_:][\w.:_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
         const name = am[1];
         if (seen.has(name)) return `duplicate attribute "${name}" on <${openName}>`;
         seen.add(name);
@@ -8740,7 +10359,7 @@ function strictXmlStructureError(src, expectRoot) {
 function strictXmlFileError(file, expectRoot) {
   let src;
   try {
-    src = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fs15.readFileSync(file));
+    src = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fs16.readFileSync(file));
   } catch {
     return "file is not valid UTF-8";
   }
@@ -8750,21 +10369,21 @@ function parseFile(file, findings, code, expectRoot) {
   var _a;
   const structure = strictXmlFileError(file, expectRoot);
   if (structure) {
-    findings.push({ code, file: path16.basename(file), detail: structure, fixable: false });
+    findings.push({ code, file: path17.basename(file), detail: structure, fixable: false });
     return void 0;
   }
   let doc;
   try {
-    doc = parseXml(fs15.readFileSync(file, "utf-8"));
+    doc = parseXml(fs16.readFileSync(file, "utf-8"));
   } catch (e) {
-    findings.push({ code, file: path16.basename(file), detail: e instanceof Error ? e.message : String(e), fixable: false });
+    findings.push({ code, file: path17.basename(file), detail: e instanceof Error ? e.message : String(e), fixable: false });
     return void 0;
   }
   const px = doc == null ? void 0 : doc.child(expectRoot);
   if (!px) {
     findings.push({
       code,
-      file: path16.basename(file),
+      file: path17.basename(file),
       detail: `root element is "${((_a = doc == null ? void 0 : doc.children[0]) == null ? void 0 : _a.name) || (doc == null ? void 0 : doc.name) || "(none)"}", expected <${expectRoot}>`,
       fixable: false
     });
@@ -8778,12 +10397,12 @@ function rvGccFormOk(value) {
 function auditProjectConfig(root) {
   var _a, _b;
   const findings = [];
-  const projectFile = path16.join(root, ".project");
-  if (fs15.existsSync(projectFile)) {
+  const projectFile = path17.join(root, ".project");
+  if (fs16.existsSync(projectFile)) {
     const px = parseFile(projectFile, findings, "project-xml", "projectDescription");
     if (px) {
       const name = (_b = (_a = px.child("name")) == null ? void 0 : _a.text) == null ? void 0 : _b.trim();
-      if (name && name !== path16.basename(root)) {
+      if (name && name !== path17.basename(root)) {
         findings.push({
           code: "project-name",
           file: ".project",
@@ -8793,8 +10412,8 @@ function auditProjectConfig(root) {
       }
     }
   }
-  const cprojectFile = path16.join(root, ".cproject");
-  if (fs15.existsSync(cprojectFile)) {
+  const cprojectFile = path17.join(root, ".cproject");
+  if (fs16.existsSync(cprojectFile)) {
     let cp2;
     try {
       const px = parseFile(cprojectFile, findings, "project-xml", "cproject");
@@ -8818,25 +10437,45 @@ function auditProjectConfig(root) {
           fixable: false
         });
       }
-      for (const opt of cp2.config.findAll((e) => e.name === "option")) {
-        const id = opt.attr("id") ?? "";
-        const valueType = opt.attr("valueType");
-        const value = opt.attr("value");
-        if (valueType === "enumerated" && value === void 0) {
-          findings.push({
-            code: "enum-value-missing",
-            file: ".cproject",
-            detail: id.slice(id.lastIndexOf(".") + 1) || id,
-            fixable: true,
-            optionId: id
-          });
-          continue;
+      const configs = cp2.configurationElements.length ? cp2.configurationElements : [cp2.config];
+      const multi = configs.length > 1;
+      configs.forEach((cfgEl, configurationIndex) => {
+        let cfgName = "";
+        try {
+          cfgName = configurationName(cfgEl);
+        } catch {
+          cfgName = `#${configurationIndex}`;
         }
-        const isRvGcc = id.includes(".target.rvGcc.") || (opt.attr("superClass") ?? "").includes(".target.rvGcc");
-        if (isRvGcc && value !== void 0 && !rvGccFormOk(value)) {
-          findings.push({ code: "rvgcc-form", file: ".cproject", detail: `${id.slice(0, 48)}\u2026 value=${value}`, fixable: false });
+        const where = multi ? `${cfgName}: ` : "";
+        for (const opt of cfgEl.findAll((e) => e.name === "option")) {
+          const id = opt.attr("id") ?? "";
+          const valueType = opt.attr("valueType");
+          const value = opt.attr("value");
+          if (valueType === "enumerated" && value === void 0) {
+            findings.push({
+              code: "enum-value-missing",
+              file: ".cproject",
+              detail: where + (id.slice(id.lastIndexOf(".") + 1) || id),
+              fixable: true,
+              optionId: id,
+              configuration: cfgName,
+              configurationIndex
+            });
+            continue;
+          }
+          const isRvGcc = id.includes(".target.rvGcc.") || (opt.attr("superClass") ?? "").includes(".target.rvGcc");
+          if (isRvGcc && value !== void 0 && !rvGccFormOk(value)) {
+            findings.push({
+              code: "rvgcc-form",
+              file: ".cproject",
+              detail: where + `${id.slice(0, 48)}\u2026 value=${value}`,
+              fixable: false,
+              configuration: cfgName,
+              configurationIndex
+            });
+          }
         }
-      }
+      });
     }
   }
   const tpl = readTemplate(root);
@@ -8851,24 +10490,42 @@ function auditProjectConfig(root) {
   }
   return { findings };
 }
-function backup(root, backupDir, basename11) {
-  const src = path16.join(root, basename11);
-  if (!fs15.existsSync(src)) return;
-  fs15.mkdirSync(backupDir, { recursive: true });
-  fs15.copyFileSync(src, path16.join(backupDir, basename11));
+function backup(root, backupDir, basename12) {
+  const src = path17.join(root, basename12);
+  if (!fs16.existsSync(src)) return;
+  fs16.mkdirSync(backupDir, { recursive: true });
+  fs16.copyFileSync(src, path17.join(backupDir, basename12));
+}
+var repairBackupSeq = 0;
+function repairBackupStamp() {
+  const iso = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "");
+  const ms = iso.slice(0, 14) + iso.slice(15, 18);
+  repairBackupSeq = repairBackupSeq % 99999 + 1;
+  return `${ms}-${String(process.pid % 1e4).padStart(4, "0")}-${String(repairBackupSeq).padStart(5, "0")}`;
 }
 function repairProjectConfig(root, findings) {
-  const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14) + "-" + String(process.pid % 1e4).padStart(4, "0");
-  const backupDir = path16.join(root, ".vscode", "mrvc", "repair-backup", stamp);
+  let backupDir = path17.join(root, ".vscode", "mrvc", "repair-backup", repairBackupStamp());
+  for (let n = 1; fs16.existsSync(backupDir); n++) {
+    backupDir = path17.join(root, ".vscode", "mrvc", "repair-backup", `${repairBackupStamp()}-${n}`);
+  }
   const repairedFiles = [];
   const cprojectFindings = findings.filter((f) => f.file === ".cproject" && f.fixable);
   if (cprojectFindings.length) {
     backup(root, backupDir, ".cproject");
     const cp2 = Cproject.load(root, { repairProject: false });
+    const configEls = cp2.configurationElements.length ? cp2.configurationElements : [cp2.config];
     for (const f of cprojectFindings) {
       if (f.code !== "enum-value-missing" || !f.optionId) continue;
-      const opt = cp2.config.findAll((e) => e.name === "option" && e.attr("id") === f.optionId)[0];
-      if (opt == null ? void 0 : opt.parent) opt.parent.removeChild(opt);
+      const byName = f.configuration ? configEls.find((el) => {
+        try {
+          return configurationName(el).toLowerCase() === f.configuration.toLowerCase();
+        } catch {
+          return false;
+        }
+      }) : void 0;
+      const cfgEl = byName ?? configEls[f.configurationIndex ?? 0] ?? configEls[0];
+      const opt = cfgEl.findAll((e) => e.name === "option" && e.attr("id") === f.optionId)[0];
+      if ((opt == null ? void 0 : opt.parent) && opt.attr("value") === void 0) opt.parent.removeChild(opt);
     }
     cp2.save();
     repairedFiles.push(".cproject");
@@ -8882,19 +10539,54 @@ function repairProjectConfig(root, findings) {
 }
 
 // src/core/cmake.ts
-var fs16 = __toESM(require("fs"));
-var path17 = __toESM(require("path"));
+var fs17 = __toESM(require("fs"));
+var path18 = __toESM(require("path"));
 var setLine = (name, value) => `set(${name} ${value})\r
 `;
-var toPosix3 = (p) => p.split(path17.sep).join("/");
+var toPosix3 = (p) => p.split(path18.sep).join("/");
 function linkOf(cp2, p) {
-  const key = foldPathOnPlatform(path17.resolve(p));
+  const key = foldPathOnPlatform(path18.resolve(p));
   for (const [name, target] of cp2.linkedFolders) {
-    const root = foldPathOnPlatform(path17.resolve(target));
+    const root = foldPathOnPlatform(path18.resolve(target));
     if (key === root) return [name, ""];
-    if (key.startsWith(root + path17.sep)) return [name, path17.relative(path17.resolve(target), path17.resolve(p))];
+    if (key.startsWith(root + path18.sep)) return [name, path18.relative(path18.resolve(target), path18.resolve(p))];
   }
   return void 0;
+}
+var SOURCE_ANCHOR = "";
+function linkInputRelPath(cp2, p) {
+  if (!path18.isAbsolute(p)) return p;
+  const rel = path18.relative(cp2.projectRoot, p);
+  if (!isOutsideRelPath(rel)) return toPosix3(rel);
+  const link = linkOf(cp2, p);
+  if (link) return toPosix3(link[1] ? path18.join(link[0], link[1]) : link[0]);
+  return toPosix3(p);
+}
+function mapLinkerInputPaths(cp2, opts, anchor) {
+  const mapOne = (p) => {
+    if (!path18.isAbsolute(p)) return p;
+    const mapped = linkInputRelPath(cp2, p);
+    return path18.isAbsolute(mapped) ? mapped : anchor + mapped;
+  };
+  return opts.replace(/(-T\s*)"([^"]*)"/g, (_m, head, p) => `${head}"${mapOne(p)}"`).replace(/(-L)"([^"]*)"/g, (_m, head, p) => `${head}"${mapOne(p)}"`).replace(/(-Wl,-Map,)(?:"([^"]*)"|([^,\s]+))/g, (_m, head, quoted, bare) => {
+    const p = quoted ?? bare ?? "";
+    const mapped = mapOne(p);
+    return head + (quoted !== void 0 ? `"${mapped}"` : mapped);
+  });
+}
+function escapeLinkerOptions(esc, opts) {
+  if (!opts.includes(SOURCE_ANCHOR)) return esc(opts);
+  return opts.split(SOURCE_ANCHOR).map((part, i) => i === 0 ? esc(part) : "${CMAKE_CURRENT_SOURCE_DIR}/" + esc(part)).join("");
+}
+function sizeFlags(cp2) {
+  var _a;
+  const fmt = cp2.optionEnum("printsize.format") ?? "berkeley";
+  let szFlags = `--format=${fmt}`;
+  if (cp2.optionBool("printsize.hex")) szFlags += " -x";
+  if (cp2.optionBool("printsize.totals")) szFlags += " --totals";
+  const szOther = (_a = cp2.optionValue("printsize.other")) == null ? void 0 : _a.trim();
+  if (szOther) szFlags += ` ${szOther}`;
+  return szFlags;
 }
 function manual() {
   const generator = ["cmake", "-B", "build", "-G"].join(" ");
@@ -8947,11 +10639,27 @@ function buildCMakeContent(cp2, tc, file, opts = {}) {
   }
   const isExecutable = cp2.artifactType !== "staticLib";
   const prefix = tc.prefix;
-  const esc = (s) => s.replace(/\\/g, () => "\\\\").replace(/"/g, '\\"').replace(/\r?\n/g, " ").replace(/\$/g, () => "\\$").replace(/;/g, () => "\\;");
+  const esc = (s) => {
+    const tick = s.indexOf("`");
+    if (tick >= 0) {
+      const shown = s.length > 120 ? s.slice(0, 117) + "..." : s;
+      throw new Error(
+        `CMakeLists values contain a backtick (${shown}) \u2014 the generated tree is built through sh, which command-substitutes backticks inside quotes. Rename the file, folder or option to remove it.`
+      );
+    }
+    const makeProblem = makeFunctionProblem(s);
+    if (makeProblem) {
+      const shown = s.length > 120 ? s.slice(0, 117) + "..." : s;
+      throw new Error(
+        `CMakeLists values contain a ${makeProblem} (${shown}) \u2014 the exported tree is built through make/sh, where project data would execute at build time. Rename the file, folder or option.`
+      );
+    }
+    return s.replace(/\\/g, () => "\\\\").replace(/"/g, '\\"').replace(/\r?\n/g, " ").replace(/\$/g, () => "\\$").replace(/;/g, () => "\\;");
+  };
   const sources = [];
   for (const files of scanSources(cp2).values()) {
     for (const f of files) {
-      const rel = path17.relative(cp2.projectRoot, f.fullpath);
+      const rel = path18.relative(cp2.projectRoot, f.fullpath);
       if (!isOutsideRelPath(rel)) {
         sources.push('"' + esc(toPosix3(rel)) + '"');
         continue;
@@ -8959,7 +10667,7 @@ function buildCMakeContent(cp2, tc, file, opts = {}) {
       const link = linkOf(cp2, f.fullpath);
       if (!link) continue;
       if (forExport) {
-        sources.push('"' + esc(toPosix3(link[1] ? path17.join(link[0], link[1]) : link[0])) + '"');
+        sources.push('"' + esc(toPosix3(link[1] ? path18.join(link[0], link[1]) : link[0])) + '"');
       } else {
         sources.push('"' + esc(toPosix3(rel)) + '"');
       }
@@ -8967,14 +10675,19 @@ function buildCMakeContent(cp2, tc, file, opts = {}) {
   }
   sources.sort((a, b) => a.localeCompare(b));
   const toCmakeInc = (incPath) => {
-    const rel = path17.relative(cp2.projectRoot, incPath);
+    const rel = path18.relative(cp2.projectRoot, incPath);
     if (!isOutsideRelPath(rel)) return toPosix3(rel);
     const link = linkOf(cp2, incPath);
-    if (forExport) return link ? link[1] ? toPosix3(path17.join(link[0], link[1])) : link[0] : toPosix3(incPath);
+    if (forExport) return link ? link[1] ? toPosix3(path18.join(link[0], link[1])) : link[0] : toPosix3(incPath);
     return toPosix3(rel);
   };
   const includes = [];
   const forced = { c: [], cpp: [], asm: [] };
+  const forcedInclude = (incPath) => {
+    const mapped = toCmakeInc(incPath);
+    const value = path18.isAbsolute(mapped) ? esc(mapped) : "${CMAKE_CURRENT_SOURCE_DIR}/" + esc(mapped);
+    return `-include\\"${value}\\"`;
+  };
   const collectIncludes = (opts2, lang) => {
     const re = /-I ?"([^"]+)"|-isystem ?"([^"]+)"|-include ?"([^"]+)"|-I ?(\S+)/g;
     let m;
@@ -8982,7 +10695,7 @@ function buildCMakeContent(cp2, tc, file, opts = {}) {
       const incPath = m[1] ?? m[2] ?? m[3] ?? m[4];
       if (incPath === void 0) continue;
       if (m[3] !== void 0) {
-        if (lang) forced[lang].push(`-include"${toCmakeInc(incPath)}"`);
+        if (lang) forced[lang].push(forcedInclude(incPath));
         continue;
       }
       includes.push('"' + esc(toCmakeInc(incPath)) + '"');
@@ -9001,9 +10714,9 @@ function buildCMakeContent(cp2, tc, file, opts = {}) {
   body += "# Use MRS toolchain to compile\r\n";
   body += setLine("TOOLCHAIN_FOLDER", `"${esc(toPosix3(tc.dir))}"`);
   body += setLine("TOOLCHAIN_PREFIX", `"${prefix}"`);
-  body += setLine("CMAKE_C_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path17.basename(tc.compilerC)}${exe}"`);
-  body += setLine("CMAKE_CXX_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path17.basename(tc.compilerCpp)}${exe}"`);
-  body += setLine("CMAKE_ASM_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path17.basename(tc.compilerC)}${exe}"`);
+  body += setLine("CMAKE_C_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path18.basename(tc.compilerC)}${exe}"`);
+  body += setLine("CMAKE_CXX_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path18.basename(tc.compilerCpp)}${exe}"`);
+  body += setLine("CMAKE_ASM_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path18.basename(tc.compilerC)}${exe}"`);
   body += setLine("CMAKE_OBJCOPY", `"${"${TOOLCHAIN_FOLDER}/bin/"}${prefix}objcopy${exe}"`);
   body += setLine("CMAKE_OBJDUMP", `"${"${TOOLCHAIN_FOLDER}/bin/"}${prefix}objdump${exe}"`);
   body += setLine("CMAKE_SIZE", `"${"${TOOLCHAIN_FOLDER}/bin/"}${prefix}size${exe}"`);
@@ -9013,7 +10726,9 @@ function buildCMakeContent(cp2, tc, file, opts = {}) {
   body += "SET(CMAKE_CXX_COMPILER_WORKS TRUE)\r\n";
   body += "SET(CMAKE_ASM_COMPILER_WORKS TRUE)\r\n\r\n";
   body += setLine("PROJECT_NAME", `"${esc(cp2.projectName)}"`);
-  body += setLine("TARGET_ARTIFACT", `"${esc(cp2.targetName)}"`);
+  const artifactStem = `${cp2.outputPrefix}${cp2.targetName}`;
+  const targetArtifact = isExecutable ? `${artifactStem}.${cp2.artifactExtension || "elf"}` : artifactStem;
+  body += setLine("TARGET_ARTIFACT", `"${esc(targetArtifact)}"`);
   body += "\r\n";
   body += setLine("CMAKE_C_OUTPUT_EXTENSION", ".o");
   body += setLine("CMAKE_CXX_OUTPUT_EXTENSION", ".o");
@@ -9032,37 +10747,83 @@ ${sources.join("\r\n")}\r
 )\r
 \r
 `;
-  const forcedFlags = (arr) => arr.length ? " " + arr.join(" ") : "";
-  const common = commonOptions(cp2, tc.name);
-  body += setLine("CMAKE_C_FLAGS", `"${esc(common + " " + cCompilerOptions(cp2, true) + forcedFlags(forced.c))}"`);
-  body += setLine("CMAKE_CXX_FLAGS", `"${esc(common + " " + cppCompilerOptions(cp2, true) + forcedFlags(forced.cpp))}"`);
-  body += setLine("CMAKE_ASM_FLAGS", `"${esc(common + " " + assemblerOptions(cp2, true) + forcedFlags(forced.asm))}"`);
-  body += "\r\n";
-  if (isExecutable) {
-    body += 'add_executable("${TARGET_ARTIFACT}" ${SRC_FILES})\r\n\r\n';
-    const link = cLinkerOptions(cp2);
-    body += `set_target_properties("\${TARGET_ARTIFACT}" PROPERTIES LINK_FLAGS "${esc(link)}")\r
+  const exportInputs = [];
+  const userObjs = userObjects(cp2).map((o) => {
+    const abs = path18.resolve(o);
+    const rel = path18.relative(cp2.projectRoot, abs);
+    if (!isOutsideRelPath(rel)) {
+      if (forExport) exportInputs.push({ src: abs, rel: toPosix3(rel) });
+      return SOURCE_ANCHOR + toPosix3(rel);
+    }
+    const link = linkOf(cp2, abs);
+    if (forExport && link) {
+      const mapped = toPosix3(link[1] ? path18.join(link[0], link[1]) : link[0]);
+      exportInputs.push({ src: abs, rel: mapped });
+      return SOURCE_ANCHOR + mapped;
+    }
+    return toPosix3(o);
+  });
+  const userObjItems = userObjs.map((o) => `"${escapeLinkerOptions(esc, o)}"`);
+  if (userObjItems.length) {
+    body += `set(USER_OBJS \r
+${userObjItems.join("\r\n")}\r
+)\r
 \r
 `;
-    const libs = userLibs(cp2).map((l) => `"${esc(l)}"`);
-    body += libs.length ? `target_link_libraries(\r
+  }
+  const forcedFlags = (arr) => arr.length ? " " + arr.join(" ") : "";
+  const flagsLine = (base, forcedList) => `"${esc(base)}${forcedFlags(forcedList)}"`;
+  const common = commonOptions(cp2, tc.name);
+  body += setLine("CMAKE_C_FLAGS", flagsLine(common + " " + cCompilerOptions(cp2, true), forced.c));
+  body += setLine("CMAKE_CXX_FLAGS", flagsLine(common + " " + cppCompilerOptions(cp2, true), forced.cpp));
+  body += setLine("CMAKE_ASM_FLAGS", flagsLine(common + " " + assemblerOptions(cp2, true), forced.asm));
+  body += "\r\n";
+  const srcList = "${SRC_FILES}";
+  if (isExecutable) {
+    body += `add_executable("\${TARGET_ARTIFACT}" ${srcList})\r
+\r
+`;
+    const linkRaw = cp2.isCpp ? cppLinkerOptions(cp2) : cLinkerOptions(cp2);
+    if (forExport) {
+      for (const m of linkRaw.matchAll(/-T\s+"([^"]+)"/g)) {
+        const p = m[1];
+        if (!path18.isAbsolute(p)) continue;
+        const rel = linkInputRelPath(cp2, p);
+        if (!path18.isAbsolute(rel)) exportInputs.push({ src: path18.resolve(p), rel });
+      }
+      for (const m of linkRaw.matchAll(/-L"([^"]+)"/g)) {
+        const p = m[1];
+        if (!path18.isAbsolute(p)) continue;
+        const rel = linkInputRelPath(cp2, p);
+        if (!path18.isAbsolute(rel)) exportInputs.push({ src: path18.resolve(p), rel, dir: true });
+      }
+    }
+    const link = forExport ? mapLinkerInputPaths(cp2, linkRaw, SOURCE_ANCHOR) : linkRaw;
+    body += `set_target_properties("\${TARGET_ARTIFACT}" PROPERTIES LINK_FLAGS "${escapeLinkerOptions(esc, link)}")\r
+\r
+`;
+    const libNames = [...userLibs(cp2), ...[...wchLibsOptions(cp2, tc.name).matchAll(/-l(\S+)/g)].map((m) => m[1])];
+    const linkItems = [...userObjItems.length ? ["${USER_OBJS}"] : [], ...libNames.map((l) => `"${esc(l)}"`)];
+    body += linkItems.length ? `target_link_libraries(\r
 "\${TARGET_ARTIFACT}" \r
-${libs.join("\r\n")}\r
+${linkItems.join("\r\n")}\r
 )\r
 \r
 ` : 'target_link_libraries("${TARGET_ARTIFACT}" )\r\n\r\n';
     const post = [];
-    const exts = flashExtensions(cp2);
-    const objcopyFlags = objCopyOptions(cp2);
-    for (const ext of exts) {
-      const kind = ext === "bin" ? "binary" : "ihex";
-      post.push(`COMMAND-PLACEHOLDER-OBJCOPY ARGS -O ${kind}${esc(objcopyFlags)} "$<TARGET_FILE:\${TARGET_ARTIFACT}>" "\${TARGET_ARTIFACT}.${ext}"`);
+    if (cp2.createFlash) {
+      const exts = flashExtensions(cp2);
+      const objcopyFlags = objCopyOptions(cp2);
+      for (const ext of exts) {
+        const kind = ext === "bin" ? "binary" : "ihex";
+        post.push(`COMMAND-PLACEHOLDER-OBJCOPY ARGS -O ${kind}${esc(objcopyFlags)} "$<TARGET_FILE:\${TARGET_ARTIFACT}>" "${esc(artifactStem)}.${ext}"`);
+      }
     }
     if (cp2.createListing) {
-      post.push(`COMMAND-PLACEHOLDER-OBJDUMP ARGS ${esc(listingOptions(cp2))} "$<TARGET_FILE:\${TARGET_ARTIFACT}>" > "\${TARGET_ARTIFACT}.lst"`);
+      post.push(`COMMAND-PLACEHOLDER-OBJDUMP ARGS ${esc(listingOptions(cp2))} "$<TARGET_FILE:\${TARGET_ARTIFACT}>" > "${esc(artifactStem)}.lst"`);
     }
     if (cp2.printSize) {
-      post.push(`COMMAND-PLACEHOLDER-SIZE ARGS "$<TARGET_FILE:\${TARGET_ARTIFACT}>"`);
+      post.push(`COMMAND-PLACEHOLDER-SIZE ARGS ${esc(sizeFlags(cp2))} "$<TARGET_FILE:\${TARGET_ARTIFACT}>"`);
     }
     if (post.length) {
       const quoted = post.map(
@@ -9075,7 +10836,9 @@ ${quoted.join("\r\n")}\r
 `;
     }
   } else {
-    body += 'add_library("${TARGET_ARTIFACT}" ${SRC_FILES})\r\n\r\n';
+    body += `add_library("\${TARGET_ARTIFACT}" ${srcList}${userObjItems.length ? " ${USER_OBJS}" : ""})\r
+\r
+`;
     for (const lang of ["C", "CXX", "ASM"]) {
       body += setLine(`CMAKE_${lang}_ARCHIVE_CREATE`, '"<CMAKE_AR> crs <TARGET> <LINK_FLAGS> <OBJECTS>"');
       body += setLine(`CMAKE_${lang}_ARCHIVE_FINISH`, '""');
@@ -9083,23 +10846,33 @@ ${quoted.join("\r\n")}\r
     body += setLine("CMAKE_STATIC_LIBRARY_PREFIX", '""');
     body += setLine("CMAKE_STATIC_LIBRARY_SUFFIX", '".a"');
   }
-  fs16.writeFileSync(file, body, "utf-8");
-  return { file, sourceCount: sources.length, includeCount: uniqIncludes.length, isExecutable };
+  if (body.includes("`")) {
+    throw new Error(
+      "generated CMakeLists.txt would contain a backtick \u2014 the generated tree is built through sh, which command-substitutes backticks inside quotes. Rename the offending file, folder or option."
+    );
+  }
+  fs17.writeFileSync(file, body, "utf-8");
+  return {
+    file,
+    sourceCount: sources.length,
+    includeCount: uniqIncludes.length,
+    isExecutable,
+    ...exportInputs.length ? { exportInputs } : {}
+  };
 }
 
 // src/core/intellisense.ts
-var path18 = __toESM(require("path"));
-var fs17 = __toESM(require("fs"));
+var path19 = __toESM(require("path"));
+var fs18 = __toESM(require("fs"));
 function picolibcIncludeDir(tc) {
   const candidates = [
-    path18.join(tc.dir, "riscv-wch-elf", "picolibc", "riscv-wch-elf", "include"),
-    path18.join(tc.dir, "picolibc", "riscv-wch-elf", "include")
+    path19.join(tc.dir, "riscv-wch-elf", "picolibc", "riscv-wch-elf", "include"),
+    path19.join(tc.dir, "picolibc", "riscv-wch-elf", "include")
   ];
-  for (const p of candidates) if (fs17.existsSync(p)) return p;
+  for (const p of candidates) if (fs18.existsSync(p)) return p;
   return void 0;
 }
-function makeEntry(cp2, tc, kind, file) {
-  const compiler = kind === "cpp" ? tc.compilerCpp : tc.compilerC;
+function baseArgsFor(cp2, tc, kind) {
   const args = intellisenseArgs(cp2, kind);
   if (kind !== "asm") {
     const picl = cp2.optionEnum(`${kind === "cpp" ? "cpp" : "c"}.linker.picolibc`);
@@ -9108,10 +10881,14 @@ function makeEntry(cp2, tc, kind, file) {
       if (inc) args.push("-isystem", inc);
     }
   }
+  return args;
+}
+function makeEntry(cp2, tc, kind, file, baseArgs) {
+  const compiler = kind === "cpp" ? tc.compilerCpp : tc.compilerC;
   return {
     directory: cp2.projectRoot,
-    file: path18.resolve(file),
-    arguments: [path18.resolve(compiler), ...args, path18.resolve(file)]
+    file: path19.resolve(file),
+    arguments: [path19.resolve(compiler), ...baseArgs, path19.resolve(file)]
   };
 }
 function kindOf(logicName) {
@@ -9121,10 +10898,20 @@ function kindOf(logicName) {
 function buildCompileEntries(cp2, tc) {
   assertScannableLinkedFolders(cp2);
   const map = scanSources(cp2, { includeExcluded: true });
+  const argsByKind = /* @__PURE__ */ new Map();
+  const argsFor = (kind) => {
+    let args = argsByKind.get(kind);
+    if (!args) {
+      args = baseArgsFor(cp2, tc, kind);
+      argsByKind.set(kind, args);
+    }
+    return args;
+  };
   const out = [];
   for (const [, files] of map.entries()) {
     for (const f of files) {
-      out.push(makeEntry(cp2, tc, kindOf(f.logicName), f.fullpath));
+      const kind = kindOf(f.logicName);
+      out.push(makeEntry(cp2, tc, kind, f.fullpath, argsFor(kind)));
     }
   }
   out.sort((a, b) => a.file.localeCompare(b.file));
@@ -9132,20 +10919,20 @@ function buildCompileEntries(cp2, tc) {
 }
 
 // src/core/buildLog.ts
-var fs18 = __toESM(require("fs"));
-var path19 = __toESM(require("path"));
-var crypto = __toESM(require("crypto"));
-var os3 = __toESM(require("os"));
+var fs19 = __toESM(require("fs"));
+var path20 = __toESM(require("path"));
+var crypto2 = __toESM(require("crypto"));
+var os5 = __toESM(require("os"));
 function buildWorkDir(projectRoot) {
-  const tmp = path19.join(os3.tmpdir(), "mrs-cache");
-  fs18.mkdirSync(tmp, { recursive: true });
-  const hash = crypto.createHash("md5").update(projectRoot).digest("hex");
-  const dir = path19.join(tmp, `${path19.basename(projectRoot)}-${hash}`);
-  fs18.mkdirSync(dir, { recursive: true });
+  const tmp = path20.join(os5.tmpdir(), "mrs-cache");
+  fs19.mkdirSync(tmp, { recursive: true });
+  const hash = crypto2.createHash("md5").update(projectRoot).digest("hex");
+  const dir = path20.join(tmp, `${path20.basename(projectRoot)}-${hash}`);
+  fs19.mkdirSync(dir, { recursive: true });
   return dir;
 }
 function buildRecordFile(projectRoot) {
-  return path19.join(buildWorkDir(projectRoot), "buildContentRecord.txt");
+  return path20.join(buildWorkDir(projectRoot), "buildContentRecord.txt");
 }
 
 // src/core/ppConsistency.ts
@@ -9191,33 +10978,33 @@ function ppDivergences(cp2) {
 }
 
 // src/core/configSwitch.ts
-var fs19 = __toESM(require("fs"));
-var path20 = __toESM(require("path"));
-var import_crypto4 = require("crypto");
+var fs20 = __toESM(require("fs"));
+var path21 = __toESM(require("path"));
+var import_crypto6 = require("crypto");
 var CONFIG_NAME_RE = /^[\w\u4e00-\u9fa5-]+$/u;
 var MAX_CONFIGURATIONS = 10;
 function entryPath(root, name) {
-  if (!name || path20.basename(name) !== name || path20.isAbsolute(name)) return null;
-  const base = path20.resolve(root);
-  const full = path20.resolve(base, name);
-  return full.startsWith(base + path20.sep) ? full : null;
+  if (!name || path21.basename(name) !== name || path21.isAbsolute(name)) return null;
+  const base = path21.resolve(root);
+  const full = path21.resolve(base, name);
+  return full.startsWith(base + path21.sep) ? full : null;
 }
 function findWvproj(root) {
   try {
-    const name = fs19.readdirSync(root).find((n) => n.toLowerCase().endsWith(".wvproj")) ?? "";
+    const name = fs20.readdirSync(root).find((n) => n.toLowerCase().endsWith(".wvproj")) ?? "";
     return name ? entryPath(root, name) : null;
   } catch {
     return null;
   }
 }
 function readWv(file) {
-  return JSON.parse(fs19.readFileSync(file, "utf-8"));
+  return JSON.parse(fs20.readFileSync(file, "utf-8"));
 }
 function writeWv(file, doc) {
-  fs19.writeFileSync(file, JSON.stringify(doc, null, "	"), "utf-8");
+  fs20.writeFileSync(file, JSON.stringify(doc, null, "	"), "utf-8");
 }
 function configIdSuffix(name) {
-  return String(parseInt((0, import_crypto4.createHash)("sha1").update(name).digest("hex").slice(0, 8), 16));
+  return String(parseInt((0, import_crypto6.createHash)("sha1").update(name).digest("hex").slice(0, 8), 16));
 }
 function renameConfigBlock(el, name) {
   const suffix = configIdSuffix(name);
@@ -9249,7 +11036,7 @@ function cloneElement(src) {
   return copy;
 }
 function loadForWrite(projectRoot) {
-  const cp2 = Cproject.load(projectRoot);
+  const cp2 = Cproject.load(projectRoot, { repairProject: false });
   const xmlError = strictXmlFileError(cp2.file, "cproject");
   if (xmlError) {
     throw new Error(`.cproject XML is invalid (${xmlError}) \u2014 run Audit And Repair first`);
@@ -9271,9 +11058,10 @@ function assertValidName(name) {
   }
 }
 function assertFreeOutputName(projectRoot, name) {
-  if (fs19.existsSync(path20.join(projectRoot, name))) {
+  const dir = path21.join(projectRoot, name);
+  if (fs20.existsSync(dir)) {
     throw new Error(
-      `a directory named "${name}" already exists in the project \u2014 a configuration's name becomes its build output directory, so reusing it would put real files at risk of deletion`
+      `a directory named "${name}" already exists in the project (${dir}) \u2014 a configuration's name becomes its build output directory, so reusing it would put real files at risk of deletion. If it is an old output folder from a renamed/deleted configuration, remove or move it manually first.`
     );
   }
 }
@@ -9303,7 +11091,7 @@ function resolveConfigIndex(names, name, index) {
   return first;
 }
 function writeTemplateTarget(projectRoot, cp2, name) {
-  if (!fs19.existsSync(path20.join(projectRoot, ".template"))) return void 0;
+  if (!fs20.existsSync(path21.join(projectRoot, ".template"))) return void 0;
   const tpl = readTemplate(projectRoot);
   const old = (tpl.values["Target Path"] ?? "").trim();
   const file = old ? old.split(/[\\/]/).pop() ?? "" : "";
@@ -9312,7 +11100,7 @@ function writeTemplateTarget(projectRoot, cp2, name) {
   return targetPath;
 }
 function listConfigurations(projectRoot) {
-  return Cproject.load(projectRoot).configurationNames;
+  return Cproject.load(projectRoot, { repairProject: false }).configurationNames;
 }
 function snapshotRowIndex(arr, names, idx, name) {
   if (!Array.isArray(arr)) return -1;
@@ -9355,7 +11143,12 @@ function switchConfiguration(projectRoot, name, index) {
   parent.children.splice(i0, 0, moved);
   parent.ws.splice(i0, 0, movedWs);
   cp2.save();
-  const targetPath = writeTemplateTarget(projectRoot, cp2, name);
+  let switched = cp2;
+  try {
+    switched = Cproject.load(projectRoot, { repairProject: false });
+  } catch {
+  }
+  const targetPath = writeTemplateTarget(projectRoot, switched, name);
   let wvproj = "absent";
   const wvFile = findWvproj(projectRoot);
   if (wvFile) {
@@ -9403,7 +11196,7 @@ function addConfiguration(projectRoot, name, copyFrom, copyFromIndex) {
       throw new Error(`configuration #${copyFromIndex} is not named "${copyFrom}" \u2014 the list changed, reopen Manage`);
     }
     sourceIdx = copyFromIndex;
-  } else if (copyFrom && names.includes(copyFrom)) {
+  } else if (copyFrom !== void 0) {
     sourceIdx = resolveConfigIndex(names, copyFrom);
   }
   const sourceName = names[sourceIdx];
@@ -9435,7 +11228,7 @@ function addConfiguration(projectRoot, name, copyFrom, copyFromIndex) {
     } catch {
     }
   }
-  return { names: [...names, name], active: names[0] };
+  return { names: [...names, name], active: names[0], copiedFrom: sourceName };
 }
 function renameConfiguration(projectRoot, oldName, newName, index) {
   var _a;
@@ -9447,7 +11240,9 @@ function renameConfiguration(projectRoot, oldName, newName, index) {
   assertValidName(newName);
   const others = names.filter((_, i) => i !== idx);
   assertUnique(others, newName);
-  assertFreeOutputName(projectRoot, newName);
+  if (foldPathOnPlatform(newName) !== foldPathOnPlatform(oldName)) {
+    assertFreeOutputName(projectRoot, newName);
+  }
   renameConfigBlock(els[idx], newName);
   const nextNames = names.map((n, i) => i === idx ? newName : n);
   const targetPath = idx === 0 ? writeTemplateTarget(projectRoot, cp2, newName) : void 0;
@@ -9505,48 +11300,71 @@ function deleteConfiguration(projectRoot, name, index) {
 }
 
 // src/core/projectType.ts
+var fs21 = __toESM(require("fs"));
+var path22 = __toESM(require("path"));
 function setProjectCpp(projectRoot, on) {
-  setCppNature(projectRoot, on);
-  const cp2 = Cproject.load(projectRoot, { repairProject: false });
-  const laterConfigs = cp2.configurationNames.length - 1;
-  if (!on) {
-    if (cp2.removeCppCompilerInputType()) cp2.save();
-    for (let i = 1; i <= laterConfigs; i++) {
-      const cfg = Cproject.loadConfigAt(projectRoot, i, { repairProject: false });
-      if (cfg.removeCppCompilerInputType()) cfg.save();
+  const projectFile = path22.join(projectRoot, ".project");
+  const cprojectFile = path22.join(projectRoot, ".cproject");
+  const origProject = fs21.existsSync(projectFile) ? fs21.readFileSync(projectFile, "utf-8") : void 0;
+  const origCproject = fs21.existsSync(cprojectFile) ? fs21.readFileSync(cprojectFile, "utf-8") : void 0;
+  try {
+    const cp2 = Cproject.load(projectRoot, { repairProject: false });
+    const laterConfigs = cp2.configurationNames.length - 1;
+    let mirrored = 0;
+    if (!on) {
+      if (cp2.removeCppCompilerInputType()) cp2.save();
+      for (let i = 1; i <= laterConfigs; i++) {
+        const cfg = Cproject.loadConfigAt(projectRoot, i, { repairProject: false });
+        if (cfg.removeCppCompilerInputType()) cfg.save();
+      }
+    } else {
+      mirrored = cp2.ensureCppOptionsFromC();
+      const inputTypeAdded = cp2.ensureCppCompilerInputType();
+      if (mirrored > 0 || inputTypeAdded) cp2.save();
+      for (let i = 1; i <= laterConfigs; i++) {
+        const cfg = Cproject.loadConfigAt(projectRoot, i, { repairProject: false });
+        const opts = cfg.ensureCppOptionsFromC();
+        const it = cfg.ensureCppCompilerInputType();
+        if (opts > 0 || it) cfg.save();
+        mirrored += opts;
+      }
     }
-    return { mirrored: 0 };
+    setCppNature(projectRoot, on);
+    return { mirrored };
+  } catch (err) {
+    try {
+      if (origCproject !== void 0 && fs21.existsSync(cprojectFile) && fs21.readFileSync(cprojectFile, "utf-8") !== origCproject) {
+        fs21.writeFileSync(cprojectFile, origCproject, "utf-8");
+      }
+    } catch {
+    }
+    try {
+      if (origProject !== void 0 && fs21.existsSync(projectFile) && fs21.readFileSync(projectFile, "utf-8") !== origProject) {
+        fs21.writeFileSync(projectFile, origProject, "utf-8");
+      }
+    } catch {
+    }
+    throw err;
   }
-  let mirrored = cp2.ensureCppOptionsFromC();
-  const inputTypeAdded = cp2.ensureCppCompilerInputType();
-  if (mirrored > 0 || inputTypeAdded) cp2.save();
-  for (let i = 1; i <= laterConfigs; i++) {
-    const cfg = Cproject.loadConfigAt(projectRoot, i, { repairProject: false });
-    const opts = cfg.ensureCppOptionsFromC();
-    const it = cfg.ensureCppCompilerInputType();
-    if (opts > 0 || it) cfg.save();
-    mirrored += opts;
-  }
-  return { mirrored };
 }
 
 // src/core/output.ts
-var fs20 = __toESM(require("fs"));
-var path21 = __toESM(require("path"));
-var import_crypto5 = require("crypto");
+var fs22 = __toESM(require("fs"));
+var path23 = __toESM(require("path"));
+var import_crypto7 = require("crypto");
 var CASE_FOLD3 = process.platform === "win32";
 var fold3 = (s) => CASE_FOLD3 ? s.toLowerCase() : s;
 function contained(projectRoot, dir) {
-  const root = path21.resolve(projectRoot);
-  const d = path21.resolve(root, dir);
-  const prefix = root.endsWith(path21.sep) ? root : root + path21.sep;
+  const root = path23.resolve(projectRoot);
+  const d = path23.resolve(root, dir);
+  const prefix = root.endsWith(path23.sep) ? root : root + path23.sep;
   if (fold3(d) === fold3(root) || !fold3(d).startsWith(fold3(prefix))) {
     throw new Error(`refusing to touch a directory outside the project root: ${d}`);
   }
   try {
-    const realD = fs20.realpathSync.native(d);
-    const realR = fs20.realpathSync.native(root);
-    const realPrefix = realR.endsWith(path21.sep) ? realR : realR + path21.sep;
+    const realD = fs22.realpathSync.native(d);
+    const realR = fs22.realpathSync.native(root);
+    const realPrefix = realR.endsWith(path23.sep) ? realR : realR + path23.sep;
     if (fold3(realD) === fold3(realR) || !fold3(realD).startsWith(fold3(realPrefix))) {
       throw new Error(`refusing to touch a directory that resolves outside the project root through a link: ${d} -> ${realD}`);
     }
@@ -9559,9 +11377,9 @@ function contained(projectRoot, dir) {
   return d;
 }
 function assertInsideDir(d, rel) {
-  const joined = path21.resolve(d, rel);
-  const base = path21.resolve(d);
-  if (joined !== base && !joined.startsWith(base + path21.sep)) {
+  const joined = path23.resolve(d, rel);
+  const base = path23.resolve(d);
+  if (joined !== base && !joined.startsWith(base + path23.sep)) {
     throw new Error(`refusing to operate outside the output directory: ${joined}`);
   }
   return joined;
@@ -9569,7 +11387,7 @@ function assertInsideDir(d, rel) {
 function refuseLinkedDir(d) {
   let st;
   try {
-    st = fs20.lstatSync(d);
+    st = fs22.lstatSync(d);
   } catch {
     return;
   }
@@ -9583,7 +11401,7 @@ function inspectTree(d) {
   const visit = (rel) => {
     let entries;
     try {
-      entries = fs20.readdirSync(path21.join(d, rel), { withFileTypes: true });
+      entries = fs22.readdirSync(path23.join(d, rel), { withFileTypes: true });
     } catch (e) {
       throw new Error(`cannot inspect the directory (${e instanceof Error ? e.message : String(e)}) \u2014 refusing to treat it as a build output directory`);
     }
@@ -9616,10 +11434,15 @@ function mentionsWord(text, word) {
   return false;
 }
 var NOT_PROVEN = "not proven to be THIS build's output directory";
+function isMrvcAuxiliaryOutput(rel) {
+  if (rel.includes("/")) return false;
+  if (/\.\d+r\.expand$/i.test(rel)) return true;
+  return /^mrvc_(?:power|rail)_(?:off|on)(?:\..+)?\.log$/i.test(rel);
+}
 function makefileOwnershipProblem(d, targets, encoding) {
   let bytes;
   try {
-    bytes = fs20.readFileSync(path21.join(d, "makefile"));
+    bytes = fs22.readFileSync(path23.join(d, "makefile"));
   } catch {
     return `it holds files this build writes, but there is no generated makefile in it \u2014 ${NOT_PROVEN}`;
   }
@@ -9642,12 +11465,12 @@ function planGroup(root, g) {
   let st;
   let realD = d;
   try {
-    st = fs20.statSync(d);
-    if (st.isDirectory()) realD = fs20.realpathSync.native(d);
+    st = fs22.statSync(d);
+    if (st.isDirectory()) realD = fs22.realpathSync.native(d);
   } catch {
     st = void 0;
   }
-  if (!st) return { d, realD, deleteFiles: [], keptFiles: [], dirs: [], removeRoot: false };
+  if (!st) return { d, realD, deleteFiles: [], keptFiles: [], dirs: [], removeRoot: false, anchorProven: false };
   if (!st.isDirectory()) throw new Error(`refusing to delete "${d}": it is not a directory`);
   const tree = inspectTree(d);
   const hist = loadDirHistory(root, realD);
@@ -9660,12 +11483,18 @@ function planGroup(root, g) {
     let owned;
     let fileSha;
     if (hist.files.has(k)) {
-      fileSha = sha256File(path21.join(d, rel));
+      fileSha = sha256File(path23.join(d, rel));
       owned = fileSha !== void 0 && mayReclaim(k, fileSha, hist.files);
     } else if (g.claimed.has(k)) {
-      fileSha = sha256File(path21.join(d, rel));
+      fileSha = sha256File(path23.join(d, rel));
       if (fileSha === void 0) {
         throw new Error(`refusing to ${g.clear ? "clear" : "delete"} "${d}": cannot read planned output file "${rel}"`);
+      }
+      owned = true;
+    } else if (isMrvcAuxiliaryOutput(rel)) {
+      fileSha = sha256File(path23.join(d, rel));
+      if (fileSha === void 0) {
+        throw new Error(`refusing to ${g.clear ? "clear" : "delete"} "${d}": cannot read planned auxiliary file "${rel}"`);
       }
       owned = true;
     } else {
@@ -9693,9 +11522,20 @@ function planGroup(root, g) {
       `refusing to delete "${d}": ${keptFiles.length} file(s) here are not written by this build (for example ${keptFiles.slice(0, 3).join(", ")}) \u2014 remove them manually, or use the keep-images clear which leaves them alone`
     );
   }
+  let anchorProven = false;
   if (deleteFiles.length || !g.clear && tree.dirs.length > 0) {
     const own = makefileOwnershipProblem(d, g.targets, g.encoding ?? hist.encoding);
-    if (own) throw new Error(`refusing to ${g.clear ? "clear" : "delete"} "${d}": ${own}`);
+    if (own) {
+      let makefileMissing = false;
+      try {
+        fs22.lstatSync(path23.join(d, "makefile"));
+      } catch (e) {
+        makefileMissing = (e == null ? void 0 : e.code) === "ENOENT";
+      }
+      const covered = makefileMissing && (hist.files.size > 0 || hist.owned);
+      if (!covered) throw new Error(`refusing to ${g.clear ? "clear" : "delete"} "${d}": ${own}`);
+    }
+    anchorProven = own === void 0;
   }
   return {
     d,
@@ -9703,12 +11543,13 @@ function planGroup(root, g) {
     deleteFiles,
     keptFiles,
     dirs: tree.dirs,
-    removeRoot: !g.clear
+    removeRoot: !g.clear,
+    anchorProven
   };
 }
 function removePlannedRoot(dir) {
   try {
-    fs20.rmdirSync(dir);
+    fs22.rmdirSync(dir);
     return 1;
   } catch (e) {
     const code = e == null ? void 0 : e.code;
@@ -9721,16 +11562,16 @@ function removePlannedRoot(dir) {
 function assertContainedExecutionPath(plan, rel, abs, kind) {
   const segs = rel.split("/").filter(Boolean);
   const dirSegCount = kind === "dir" ? segs.length : Math.max(0, segs.length - 1);
-  let cur = path21.resolve(plan.d);
+  let cur = path23.resolve(plan.d);
   for (let i = 0; i < dirSegCount; i++) {
-    cur = path21.join(cur, segs[i]);
-    const st = fs20.lstatSync(cur);
+    cur = path23.join(cur, segs[i]);
+    const st = fs22.lstatSync(cur);
     if (st.isSymbolicLink() || !st.isDirectory()) {
       throw new Error(`refusing to traverse linked or non-directory path inside the output directory: ${segs.slice(0, i + 1).join("/")}`);
     }
   }
-  const realTarget = fs20.realpathSync.native(abs);
-  const realPrefix = plan.realD.endsWith(path21.sep) ? plan.realD : plan.realD + path21.sep;
+  const realTarget = fs22.realpathSync.native(abs);
+  const realPrefix = plan.realD.endsWith(path23.sep) ? plan.realD : plan.realD + path23.sep;
   if (fold3(realTarget) === fold3(plan.realD) || !fold3(realTarget).startsWith(fold3(realPrefix))) {
     throw new Error(`refusing to touch path escaping the output directory through a link: ${abs} -> ${realTarget}`);
   }
@@ -9741,7 +11582,7 @@ function executePlan(root, plan) {
   }
   refuseLinkedDir(plan.d);
   try {
-    const currentRealD = fs20.realpathSync.native(plan.d);
+    const currentRealD = fs22.realpathSync.native(plan.d);
     if (fold3(currentRealD) !== fold3(plan.realD)) {
       throw new Error(`refusing to operate on output directory whose real path changed after validation: ${plan.d} -> ${currentRealD}`);
     }
@@ -9757,7 +11598,7 @@ function executePlan(root, plan) {
       const abs = assertInsideDir(plan.d, item.rel);
       let st;
       try {
-        st = fs20.lstatSync(abs);
+        st = fs22.lstatSync(abs);
       } catch (e) {
         if ((e == null ? void 0 : e.code) === "ENOENT") continue;
         throw e;
@@ -9768,18 +11609,18 @@ function executePlan(root, plan) {
       assertContainedExecutionPath(plan, item.rel, abs, "file");
       let bytes;
       try {
-        bytes = fs20.readFileSync(abs);
+        bytes = fs22.readFileSync(abs);
       } catch (e) {
         if ((e == null ? void 0 : e.code) === "ENOENT") continue;
         throw e;
       }
-      const actualSha = (0, import_crypto5.createHash)("sha256").update(bytes).digest("hex");
+      const actualSha = (0, import_crypto7.createHash)("sha256").update(bytes).digest("hex");
       if (actualSha !== item.expectedSha) {
         throw new Error(`refusing to delete "${item.rel}" in "${plan.d}": file content changed after validation (TOCTOU)`);
       }
       let stPreUnlink;
       try {
-        stPreUnlink = fs20.lstatSync(abs);
+        stPreUnlink = fs22.lstatSync(abs);
       } catch (e) {
         if ((e == null ? void 0 : e.code) === "ENOENT") continue;
         throw e;
@@ -9788,7 +11629,7 @@ function executePlan(root, plan) {
         throw new Error(`refusing to delete non-regular entry or link inside the output directory: ${item.rel}`);
       }
       assertContainedExecutionPath(plan, item.rel, abs, "file");
-      fs20.unlinkSync(abs);
+      fs22.unlinkSync(abs);
       deletedRels.push(item.rel);
     }
   } finally {
@@ -9800,7 +11641,7 @@ function executePlan(root, plan) {
     const absDir = assertInsideDir(plan.d, rel);
     let stDir;
     try {
-      stDir = fs20.lstatSync(absDir);
+      stDir = fs22.lstatSync(absDir);
     } catch (e) {
       if ((e == null ? void 0 : e.code) === "ENOENT") continue;
       throw e;
@@ -9810,7 +11651,7 @@ function executePlan(root, plan) {
     }
     assertContainedExecutionPath(plan, rel, absDir, "dir");
     try {
-      fs20.rmdirSync(absDir);
+      fs22.rmdirSync(absDir);
     } catch (e) {
       const code = e == null ? void 0 : e.code;
       if (plan.removeRoot && code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "ENOENT") {
@@ -9824,27 +11665,34 @@ function executePlan(root, plan) {
   if (plan.removeRoot) {
     dirs += removePlannedRoot(assertInsideDir(plan.d, "."));
   }
+  if (plan.anchorProven && !plan.removeRoot) recordDirOwned(root, plan.realD);
   return { files: deletedRels.length, dirs };
 }
 function clearOutputDir(projectRoot, dir, keepNames, target, claimed, encoding) {
   contained(projectRoot, dir);
-  const r = deleteConfigOutputs(projectRoot, [{ dir, keep: keepNames, target, claimed, encoding }]);
+  const targetList = Array.isArray(target) ? target : [target];
+  const r = deleteConfigOutputs(projectRoot, [
+    { dir, keep: keepNames, target: targetList[0] ?? "", extraTargets: targetList.slice(1), claimed, encoding }
+  ]);
   return { removed: r.files, kept: r.kept };
 }
 function removeOutputDir(projectRoot, dir, target, claimed, encoding) {
   contained(projectRoot, dir);
-  const r = deleteConfigOutputs(projectRoot, [{ dir, target, claimed, encoding }]);
+  const targetList = Array.isArray(target) ? target : [target];
+  const r = deleteConfigOutputs(projectRoot, [
+    { dir, target: targetList[0] ?? "", extraTargets: targetList.slice(1), claimed, encoding }
+  ]);
   return { removed: r.dirs > 0, files: r.files };
 }
 function deleteConfigOutputs(projectRoot, specs) {
-  const root = path21.resolve(projectRoot);
+  const root = path23.resolve(projectRoot);
   const groups = /* @__PURE__ */ new Map();
   for (const spec of specs) {
     const d = contained(root, spec.dir);
     refuseLinkedDir(d);
     let realD;
     try {
-      realD = fs20.realpathSync.native(d);
+      realD = fs22.realpathSync.native(d);
     } catch (e) {
       if ((e == null ? void 0 : e.code) === "ENOENT") continue;
       throw e;
@@ -9857,7 +11705,10 @@ function deleteConfigOutputs(projectRoot, specs) {
     } else if (!g.encoding && spec.encoding) {
       g.encoding = spec.encoding;
     }
-    if (!g.targets.includes(spec.target)) g.targets.push(spec.target);
+    if (spec.target && !g.targets.includes(spec.target)) g.targets.push(spec.target);
+    for (const extra of spec.extraTargets ?? []) {
+      if (extra && !g.targets.includes(extra)) g.targets.push(extra);
+    }
     if (spec.keep !== void 0) {
       g.clear = true;
       for (const k of spec.keep) g.keep.add(fold3(k));
@@ -9927,7 +11778,7 @@ function listTools() {
     },
     {
       name: "mrvc_audit_project",
-      description: "Check a project\u2019s configuration for the known breakages (enum options missing their value, malformed .template Address, rvGcc value shape, XML structure, .project/.cproject name mismatch). Reports findings; does not repair.",
+      description: "Check a project\u2019s configuration for the known breakages (enum options missing their value, malformed .template Address, rvGcc value shape, XML structure, .cproject load failures, .project/.cproject name mismatch). Reports findings; does not repair. ok is true unless a FIXABLE finding needs repair \u2014 report-only findings (e.g. a display name differing from the folder name) are listed separately and never make the project look failed.",
       inputSchema: {
         type: "object",
         properties: { root: { type: "string", description: PROJECT_ROOT_DESC } },
@@ -9970,7 +11821,7 @@ function listTools() {
             description: "Which field class to write."
           },
           value: {
-            description: 'includePaths / defines / linkerScript / userObjects / linkedLibs / libSearchPaths: the FULL replacement list of strings (defines are raw macros like DEBUG=1; userObjects/linkedLibs are stored UNQUOTED per the MRS2 model). optimizationLevel: size (-Os), none (-O0), optimize (-O1), more (-O2), most (-O3), fast (-Ofast), debug (-Og), z (-Oz). debugInfoLevel: default (-g) / none / minimal (-g1) / max (-g3) \u2014 "default" is a real stored choice here. cDialect / cppDialect: a REAL standard id (gnu99/c11/gnu17/\u2026, ansi, gnucpp11/cpp17/\u2026 \u2014 "default" is refused). Booleans (warningsAll/warningsExtra/gcSections/functionSections/dataSections/lto): true|false \u2014 false is written explicitly, so model-default-on options (c.linker.gcsections) really turn off. artifactName / outputPrefix: a plain name segment, no path separators or shell metacharacters.'
+            description: 'includePaths / defines / linkerScript / userObjects / linkedLibs / libSearchPaths: the FULL replacement list of strings (defines are raw macros like DEBUG=1; userObjects/linkedLibs are stored UNQUOTED per the MRS2 model). optimizationLevel: size (-Os), none (-O0), optimize (-O1), more (-O2), most (-O3), fast (-Ofast), debug (-Og), z (-Oz). debugInfoLevel: default (-g) / none / minimal (-g1) / max (-g3) \u2014 "default" is a real stored choice here. cDialect / cppDialect: a REAL standard id (gnu99/c11/gnu17/\u2026, ansi, gnucpp11/cpp17/\u2026 \u2014 "default" is refused). Booleans (warningsAll/warningsExtra/gcSections/functionSections/dataSections/lto): true|false \u2014 false is written explicitly, so model-default-on options (c.linker.gcsections) really turn off. artifactName / outputPrefix: a plain name segment, no path separators or shell metacharacters. artifactName additionally accepts the canonical EVT default ${ProjName} (the literal macro, exactly as the properties page does).'
           },
           configIndex: { type: "number", description: "Configuration row to write (0 = the ACTIVE configuration, the .cproject array position). Default 0." },
           language: { type: "string", enum: ["both", "c", "cpp", "asm"], description: 'Which language twin(s) to write (default both; "asm" applies to includePaths only).' }
@@ -10010,12 +11861,12 @@ function listTools() {
     },
     {
       name: "mrvc_rename_project",
-      description: 'Rename a MRS project the way the extension\u2019s Rename command does: the .project display name, the debug-launch configuration (rewritten AND renamed to <newName>.launch), the <newName>.wvproj marker (old marker deleted) and the .template Target Path filename segment. .cproject is untouched. Refuses names with \\ / : * ? " < > | or whitespace. Guarded write \u2014 everything is backed up first and rolled back if any step fails.',
+      description: "Rename a MRS project the way the extension\u2019s Rename command does: the .project display name, the debug-launch configuration (rewritten AND renamed to <newName>.launch), the <newName>.wvproj marker (old marker deleted) and the .template Target Path filename segment. .cproject is untouched. Refuses names with \\ / : * ? \" < > |, whitespace, or the make/shell metacharacters $ = ` ' & ; (a project name feeds ${ProjName} \u2014 the generated makefile would otherwise be refused at build time). Guarded write \u2014 everything is backed up first and rolled back if any step fails.",
       inputSchema: {
         type: "object",
         properties: {
           root: { type: "string", description: PROJECT_ROOT_DESC },
-          newName: { type: "string", description: "The new project name (a single safe path segment)." }
+          newName: { type: "string", description: "The new project name: a single safe path segment without make/shell metacharacters." }
         },
         required: ["root", "newName"]
       }
@@ -10043,7 +11894,7 @@ function listTools() {
     },
     {
       name: "mrvc_add_linked_folder",
-      description: 'Add a linked folder and wire it into the build exactly like the extension\u2019s Add command: "name" is the project-tree display name, "location" an ABSOLUTE path to an EXISTING directory (inside or outside the project; outside targets are stored in the PARENT-N-PROJECT_LOC macro form, so the project stays portable). The .cproject gets the include-path entries (C + assembler), the link is excluded from the root source scan and a named sourceEntry is created. Refuses duplicate link names, relative paths and names with \\ / : * ? " < > |. Guarded write (.project + .cproject backed up, re-parsed after).',
+      description: 'Add a linked folder and wire it into the build exactly like the extension\u2019s Add command: "name" is the project-tree display name, "location" an ABSOLUTE path to an EXISTING directory (inside or outside the project; outside targets are stored in the PARENT-N-PROJECT_LOC macro form, so the project stays portable). The .cproject gets the include-path entries (C, assembler and \u2014 for a C++ project \u2014 the cpp compiler list, so C++ -I and IntelliSense see the link too), the link is excluded from the root source scan and a named sourceEntry is created. Refuses duplicate link names, relative paths and names with \\ / : * ? " < > |. Guarded write (.project + .cproject backed up, re-parsed after).',
       inputSchema: {
         type: "object",
         properties: {
@@ -10074,7 +11925,7 @@ function listTools() {
     },
     {
       name: "mrvc_remove_linked_folder",
-      description: "Remove a linked folder by its link name and clean the .cproject references the same way the extension\u2019s Remove command does (include-path entries, the named sourceEntry, the root-scan excluding token) \u2014 removing one that compiled sources still reference changes what gets built, so check mrvc_get_project_config / mrvc_audit_project afterwards. Unknown names are refused. Guarded write (whole transaction rolls back on failure).",
+      description: "Remove a linked folder by its link name and clean the .cproject references the same way the extension\u2019s Remove command does (include-path entries \u2014 C, assembler and, for a C++ project, the cpp compiler list \u2014 the named sourceEntry, the root-scan excluding token) \u2014 removing one that compiled sources still reference changes what gets built, so check mrvc_get_project_config / mrvc_audit_project afterwards. Unknown names are refused. Guarded write (whole transaction rolls back on failure).",
       inputSchema: {
         type: "object",
         properties: {
@@ -10103,7 +11954,7 @@ function listTools() {
     },
     {
       name: "mrvc_compile_file",
-      description: 'Compile ONE source file headlessly: regenerates the makefiles from .cproject (byte-identical to the extension) and runs the MRS-bundled make on that single object target \u2014 the headless shape of the extension\u2019s Compile Single File. "file" is the LOGIC path: project-relative, or under a linked folder (LinkName/sub/file.c). Refused for excluded files, unknown source extensions, a C++ file on a plain-C project, and stale-linked projects (same gate as mrvc_build). The result is returned here only \u2014 the extension\u2019s build record is not written.',
+      description: `Compile ONE source file headlessly: regenerates the makefiles from .cproject (byte-identical to the extension) and runs the MRS-bundled make on that single object target \u2014 the headless shape of the extension\u2019s Compile Single File. "file" is the LOGIC path: project-relative, or under a linked folder (LinkName/sub/file.c). On Windows the path is matched case-insensitively and compiled under the ON-DISK spelling (the make rule names the disk casing, not the caller's). Refused for excluded files, unknown source extensions, a C++ file on a plain-C project, and stale-linked projects (same gate as mrvc_build). The result is returned here only \u2014 the extension\u2019s build record is not written.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -10215,7 +12066,7 @@ function listTools() {
         type: "object",
         properties: {
           root: { type: "string", description: PROJECT_ROOT_DESC },
-          voltage: { type: "string", enum: ["3v3", "5v"], description: "Rail to switch (default 3v3). Must match the verified power receipt." },
+          voltage: { type: "string", enum: ["3v3", "5v"], description: 'Rail to switch (default 3v3). Validated strictly: only the exact strings "3v3" and "5v" are accepted. Must match the verified power receipt.' },
           delayMs: { type: "number", description: "De-energised duration in ms, 0\u201310000 (default 100). Must match the verified power receipt." },
           openocdPath: { type: "string", description: "OpenOCD binary override. Must match the verified power receipt." },
           openocdCfg: { type: "string", description: "Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install). Must match the verified power receipt." },
@@ -10257,18 +12108,22 @@ var ToolError = class extends Error {
 function toolRoot(args) {
   const raw = typeof args["root"] === "string" ? args["root"].trim() : "";
   if (!raw) throw new ToolError("root is required (the MRS project directory)");
-  return path22.resolve(raw);
+  return path24.resolve(raw);
 }
-function requireCproject(root) {
+function requireProjectContract(root) {
   if (typeof root !== "string" || !root.trim()) {
     throw new ToolError("root is required (the MRS project directory)");
   }
-  const abs = path22.resolve(root.trim());
+  const abs = path24.resolve(root.trim());
   if (!isLegalProjectRoot(abs)) {
     throw new ToolError(
       `${abs} is not a legal MRS project \u2014 the directory must contain a *.wvproj marker, .project and .cproject (the three-file contract)`
     );
   }
+  return abs;
+}
+function requireCproject(root) {
+  const abs = requireProjectContract(root);
   const cp2 = Cproject.load(abs, { repairProject: false });
   return cp2;
 }
@@ -10292,6 +12147,22 @@ function requireLinkedTargets(root) {
     `stale linked folder(s) \u2014 their targets do not exist on disk, so a build/scan would silently skip them: ${detail}. Repair headlessly with mrvc_repair_project (includeStaleLinks: true) and retry \u2014 or open the project once in the MRVC extension (its first-open pass repairs stale links automatically).`
   );
 }
+function sameInstallPath(requested, installRoot) {
+  const req = path24.resolve(requested);
+  const root = path24.resolve(installRoot);
+  const reqF = foldPathOnPlatform(req);
+  const rootF = foldPathOnPlatform(root);
+  if (reqF === rootF) return true;
+  const sep12 = rootF.endsWith(path24.sep) ? "" : path24.sep;
+  if (!reqF.startsWith(rootF + sep12)) return false;
+  try {
+    if (!fs23.existsSync(path24.join(req, "components", "WCH", "manifest.json"))) return false;
+  } catch {
+    return false;
+  }
+  const up = path24.dirname(path24.dirname(path24.dirname(path24.dirname(req))));
+  return foldPathOnPlatform(up) === rootF || foldPathOnPlatform(path24.dirname(up)) === rootF;
+}
 function resolveInstall(explicit) {
   var _a;
   const requested = (explicit == null ? void 0 : explicit.trim()) || ((_a = process.env["MRVC_MRS_INSTALL_PATH"]) == null ? void 0 : _a.trim()) || "";
@@ -10306,9 +12177,9 @@ function resolveInstall(explicit) {
     }
     return null;
   }
-  if (requested && foldPathOnPlatform(path22.resolve(requested)) !== foldPathOnPlatform(install.root)) {
+  if (requested && !sameInstallPath(requested, install.root)) {
     throw new ToolError(
-      `the requested MRS install path is not a valid install: ${requested} (locateInstall fell back to ${install.root})`
+      `the requested MRS install path is not a valid install: ${requested} \u2014 it has no MRS resources layer; locateInstall resolved ${install.root} instead`
     );
   }
   return install;
@@ -10319,22 +12190,22 @@ function requireVerifiedFlash(root) {
   return gate;
 }
 function selectBoardCfgHeadless(install, root, cp2, override) {
-  if (typeof override === "string" && override.trim()) return path22.resolve(root, override.trim());
-  const binDir = path22.dirname(install.openocdCfg);
-  if (isDualCoreProject(root)) return path22.join(binDir, "wch-dual-core.cfg");
+  if (typeof override === "string" && override.trim()) return path24.resolve(root, override.trim());
+  const binDir = path24.dirname(install.openocdCfg);
+  if (isDualCoreProject(root)) return path24.join(binDir, "wch-dual-core.cfg");
   return install.openocdCfg;
 }
 function isDualCoreProject(root) {
   var _a;
   try {
-    const kernelFile = JSON.parse(fs21.readFileSync(path22.join(root, ".kernel"), "utf-8"));
+    const kernelFile = JSON.parse(fs23.readFileSync(path24.join(root, ".kernel"), "utf-8"));
     if (typeof kernelFile.kernelName === "string") return true;
   } catch {
   }
   try {
-    const wvprojName = fs21.readdirSync(root).find((f) => f.toLowerCase().endsWith(".wvproj"));
+    const wvprojName = fs23.readdirSync(root).find((f) => f.toLowerCase().endsWith(".wvproj"));
     if (wvprojName) {
-      const wvproj = JSON.parse(fs21.readFileSync(path22.join(root, wvprojName), "utf-8"));
+      const wvproj = JSON.parse(fs23.readFileSync(path24.join(root, wvprojName), "utf-8"));
       if (((_a = wvproj.basic) == null ? void 0 : _a.kernel) && typeof wvproj.basic.kernel.kernelName === "string") return true;
     }
   } catch {
@@ -10343,12 +12214,12 @@ function isDualCoreProject(root) {
 }
 function resolveFirmware(root, cp2, tpl, targetFile) {
   const ext = cp2.flashFormat === "binary" ? "bin" : "hex";
-  const ownCandidates = imageCandidates(cp2.targetName, cp2.outputPrefix, cp2.flashFormat).map((f) => path22.join(root, cp2.configName, f));
+  const ownCandidates = imageCandidates(cp2.targetName, cp2.outputPrefix, cp2.flashFormat).map((f) => path24.join(root, cp2.configName, f));
   const own = ownCandidates[0];
   const requireImage = (file) => {
     let st;
     try {
-      st = fs21.statSync(file);
+      st = fs23.statSync(file);
     } catch {
       throw new ToolError(`firmware image not found: ${file} \u2014 run mrvc_build first (or pass targetFile)`);
     }
@@ -10357,34 +12228,34 @@ function resolveFirmware(root, cp2, tpl, targetFile) {
     }
     let fd;
     try {
-      fd = fs21.openSync(file, "r");
-      fs21.readSync(fd, Buffer.alloc(1), 0, 1, 0);
+      fd = fs23.openSync(file, "r");
+      fs23.readSync(fd, Buffer.alloc(1), 0, 1, 0);
     } catch (e) {
       throw new ToolError(`firmware image is not readable: ${file} (${e instanceof Error ? e.message : String(e)}) \u2014 fix access to the file, then retry`);
     } finally {
-      if (fd !== void 0) fs21.closeSync(fd);
+      if (fd !== void 0) fs23.closeSync(fd);
     }
   };
   if (typeof targetFile === "string" && targetFile.trim()) {
-    const abs = path22.resolve(root, targetFile.trim());
+    const abs = path24.resolve(root, targetFile.trim());
     requireImage(abs);
     return { file: abs, note: "" };
   }
   const targetRaw = (tpl.values["Target Path"] ?? "").trim();
   if (targetRaw) {
-    const cand = path22.resolve(root, targetRaw);
-    if (fs21.existsSync(cand)) {
+    const cand = path24.resolve(root, targetRaw);
+    if (fs23.existsSync(cand)) {
       requireImage(cand);
       return {
         file: cand,
-        note: ownCandidates.some((o) => path22.resolve(o) === path22.resolve(cand)) ? "" : `using .template Target Path (${targetRaw}) instead of the project artifact`
+        note: ownCandidates.some((o) => path24.resolve(o) === path24.resolve(cand)) ? "" : `using .template Target Path (${targetRaw}) instead of the project artifact`
       };
     }
-    const existing2 = ownCandidates.find((o) => fs21.existsSync(o)) ?? own;
+    const existing2 = ownCandidates.find((o) => fs23.existsSync(o)) ?? own;
     requireImage(existing2);
     return { file: existing2, note: `.template Target Path (${targetRaw}) does not exist on this machine \u2014 using the project's own artifact` };
   }
-  const existing = ownCandidates.find((o) => fs21.existsSync(o)) ?? own;
+  const existing = ownCandidates.find((o) => fs23.existsSync(o)) ?? own;
   requireImage(existing);
   return { file: existing, note: "" };
 }
@@ -10424,23 +12295,58 @@ function summarizeProject(abs, cp2) {
   };
 }
 var activeChildren = /* @__PURE__ */ new Map();
+var currentCall = new import_async_hooks.AsyncLocalStorage();
+var CANCELLED_MESSAGE = "the operation was cancelled by the client";
+function killProcessTree(proc) {
+  const pid = proc.pid;
+  if (process.platform === "win32") {
+    if (pid) {
+      let killer;
+      try {
+        killer = (0, import_child_process3.spawn)(
+          path24.join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "taskkill.exe"),
+          ["/PID", String(pid), "/T", "/F"],
+          { windowsHide: true, stdio: "ignore" }
+        );
+      } catch {
+        killer = void 0;
+      }
+      if (killer) {
+        const direct = () => {
+          try {
+            proc.kill();
+          } catch {
+          }
+        };
+        killer.on("error", direct);
+        killer.on("close", (code) => {
+          if (code !== 0) direct();
+        });
+        return;
+      }
+    }
+    try {
+      proc.kill();
+    } catch {
+    }
+    return;
+  }
+  try {
+    if (pid) {
+      process.kill(-pid, "SIGKILL");
+      return;
+    }
+  } catch {
+  }
+  try {
+    proc.kill();
+  } catch {
+  }
+}
 async function terminateChildren() {
   const running = [...activeChildren.entries()];
   if (!running.length) return;
-  for (const [proc] of running) {
-    try {
-      if (process.platform !== "win32" && proc.pid) {
-        try {
-          process.kill(-proc.pid, "SIGTERM");
-        } catch {
-          proc.kill();
-        }
-      } else {
-        proc.kill();
-      }
-    } catch {
-    }
-  }
+  for (const [proc] of running) killProcessTree(proc);
   await Promise.race([
     Promise.allSettled(running.map(([, closed]) => closed)),
     new Promise((r) => setTimeout(r, 2e3))
@@ -10449,16 +12355,22 @@ async function terminateChildren() {
 }
 function runProcess(cmd, args, cwd, envPathDirs, timeoutMs, maxChars) {
   const MAX_CHARS = maxChars;
-  return new Promise((resolve15, reject) => {
+  return new Promise((resolve18, reject) => {
     var _a, _b;
-    const proc = (0, import_child_process2.spawn)(cmd, args, {
+    const signal = currentCall.getStore();
+    if (signal == null ? void 0 : signal.aborted) {
+      reject(new Error(CANCELLED_MESSAGE));
+      return;
+    }
+    const proc = (0, import_child_process3.spawn)(cmd, args, {
       cwd,
       // POSIX: own process group so terminateChildren can signal the whole
-      // tree; Windows children stay in the server's group (proc.kill only)
+      // tree; Windows children stay in the server's group and the tree is
+      // killed through taskkill /T
       detached: process.platform !== "win32",
       env: {
         ...process.env,
-        PATH: [...envPathDirs, process.env.PATH ?? ""].filter(Boolean).join(path22.delimiter)
+        PATH: [...envPathDirs, process.env.PATH ?? ""].filter(Boolean).join(path24.delimiter)
       },
       stdio: ["ignore", "pipe", "pipe"]
     });
@@ -10478,6 +12390,26 @@ function runProcess(cmd, args, cwd, envPathDirs, timeoutMs, maxChars) {
     let out = "";
     let truncated = false;
     let timedOut = false;
+    let cancelled = false;
+    let settled = false;
+    let timer = null;
+    let onAbort;
+    const tail = () => out.split(/\r?\n/).filter((l) => l.trim().length > 0).slice(-60).join("\n");
+    const finish = (fn) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (onAbort) signal == null ? void 0 : signal.removeEventListener("abort", onAbort);
+      fn();
+    };
+    const settleAfterGrace = () => {
+      setTimeout(() => {
+        finish(() => {
+          if (cancelled) reject(new Error(CANCELLED_MESSAGE));
+          else resolve18({ exitCode: null, tail: tail(), output: out, truncated, timedOut });
+        });
+      }, 1e3);
+    };
     const push = (chunk) => {
       out += chunk.toString();
       if (out.length > MAX_CHARS) {
@@ -10487,33 +12419,29 @@ function runProcess(cmd, args, cwd, envPathDirs, timeoutMs, maxChars) {
     };
     (_a = proc.stdout) == null ? void 0 : _a.on("data", push);
     (_b = proc.stderr) == null ? void 0 : _b.on("data", push);
-    const timer = timeoutMs > 0 ? setTimeout(() => {
-      timedOut = true;
-      try {
-        if (process.platform !== "win32" && proc.pid) {
-          try {
-            process.kill(-proc.pid, "SIGKILL");
-          } catch {
-            proc.kill();
-          }
-        } else {
-          proc.kill();
-        }
-      } catch {
-      }
-      setTimeout(() => {
-        const lines = out.split(/\r?\n/).filter((l) => l.trim().length > 0);
-        resolve15({ exitCode: null, tail: lines.slice(-60).join("\n"), output: out, truncated, timedOut });
-      }, 1e3);
-    }, timeoutMs) : null;
+    onAbort = () => {
+      if (settled || cancelled) return;
+      cancelled = true;
+      killProcessTree(proc);
+      settleAfterGrace();
+    };
+    signal == null ? void 0 : signal.addEventListener("abort", onAbort, { once: true });
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        killProcessTree(proc);
+        settleAfterGrace();
+      }, timeoutMs);
+    }
     proc.on("error", (e) => {
-      if (timer) clearTimeout(timer);
-      reject(e);
+      finish(() => reject(e));
     });
     proc.on("close", (code) => {
-      if (timer) clearTimeout(timer);
-      const lines = out.split(/\r?\n/).filter((l) => l.trim().length > 0);
-      resolve15({ exitCode: code, tail: lines.slice(-60).join("\n"), output: out, truncated, timedOut });
+      finish(() => {
+        if (cancelled) reject(new Error(CANCELLED_MESSAGE));
+        else resolve18({ exitCode: code, tail: tail(), output: out, truncated, timedOut });
+      });
     });
   });
 }
@@ -10523,20 +12451,53 @@ function serializeHardware(fn) {
   hardwareChain = run.catch(() => void 0);
   return run;
 }
-var HARDWARE_TOOLS = /* @__PURE__ */ new Set([
-  "mrvc_build",
-  "mrvc_compile_file",
-  "mrvc_delete_output",
+var LINK_LOCK_TOOLS = /* @__PURE__ */ new Set([
   "mrvc_flash",
   "mrvc_power_off_reset",
   "mrvc_set_power_output",
-  "mrvc_check_wchlink_firmware",
-  // project-structure writes join the mutex too: a rename or type switch
+  "mrvc_check_wchlink_firmware"
+]);
+var SERIALIZED_TOOLS = /* @__PURE__ */ new Set([
+  ...LINK_LOCK_TOOLS,
+  "mrvc_build",
+  "mrvc_compile_file",
+  "mrvc_delete_output",
+  // project-structure writes join the in-process mutex too: a rename or type switch
   // racing a concurrent build's makefile generation would read half-moved
   // files (v0.3.8 review Low-3)
   "mrvc_rename_project",
   "mrvc_switch_project_type"
 ]);
+var LINK_LOCK_PROBE_TOOLS = /* @__PURE__ */ new Set([
+  "mrvc_build",
+  "mrvc_compile_file",
+  "mrvc_delete_output",
+  "mrvc_rename_project",
+  "mrvc_switch_project_type"
+]);
+function diskSpelling(base, segsIn, raw) {
+  const segs = segsIn.filter((s) => s !== "" && s !== ".");
+  const out = [];
+  let dir = base;
+  for (const seg of segs) {
+    let entries;
+    try {
+      entries = fs23.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      throw new ToolError(`cannot read ${dir} to resolve the on-disk spelling of "${raw}"`);
+    }
+    const want = foldPathOnPlatform(seg);
+    const hit = entries.find((e) => foldPathOnPlatform(e.name) === want);
+    if (!hit) {
+      throw new ToolError(
+        `no such file or directory in the project: ${raw} (the disk spells no "${seg}" under ${dir}; linked-folder content starts with the link name \u2014 see mrvc_list_linked_folders)`
+      );
+    }
+    out.push(hit.name);
+    dir = path24.join(dir, hit.name);
+  }
+  return out;
+}
 function resolveLogicPath(root, cp2, raw) {
   const norm = raw.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
   const firstSeg = norm.split("/")[0] ?? "";
@@ -10546,25 +12507,21 @@ function resolveLogicPath(root, cp2, raw) {
   const segs = norm.split("/");
   for (const [name, target] of cp2.linkedFolders) {
     if (foldPathOnPlatform(segs[0]) !== foldPathOnPlatform(name)) continue;
-    const base = path22.resolve(target);
-    const full2 = segs.length > 1 ? path22.join(base, ...segs.slice(1)) : base;
-    if (!fs21.existsSync(full2)) {
-      throw new ToolError(`"${segs.slice(1).join("/") || "(the link root)"}" does not exist under linked folder "${name}" (${base})`);
-    }
-    return { logic: norm, abs: full2 };
+    const base = path24.resolve(target);
+    const rest = diskSpelling(base, segs.slice(1), raw.trim());
+    return {
+      logic: [name, ...rest].join("/"),
+      abs: rest.length ? path24.join(base, ...rest) : base
+    };
   }
-  const full = path22.resolve(root, ...segs);
+  const full = path24.resolve(root, ...segs);
   const rootF = foldPathOnPlatform(root);
   const fullF = foldPathOnPlatform(full);
   if (fullF === rootF) throw new ToolError("path must be INSIDE the project \u2014 the root itself cannot be named");
-  const sep11 = rootF.endsWith(path22.sep) ? "" : path22.sep;
-  if (!fullF.startsWith(rootF + sep11)) throw new ToolError(`path resolves outside the project root: ${norm}`);
-  if (!fs21.existsSync(full)) {
-    throw new ToolError(
-      `no such file or directory in the project: ${norm} (linked-folder content starts with the link name \u2014 see mrvc_list_linked_folders)`
-    );
-  }
-  return { logic: norm, abs: full };
+  const sep12 = rootF.endsWith(path24.sep) ? "" : path24.sep;
+  if (!fullF.startsWith(rootF + sep12)) throw new ToolError(`path resolves outside the project root: ${norm}`);
+  const canon = diskSpelling(root, segs, raw.trim());
+  return { logic: canon.join("/"), abs: path24.resolve(root, ...canon) };
 }
 function logicallyRemoved(root, logic) {
   const f = foldPathOnPlatform(logic.replace(/\\/g, "/"));
@@ -10581,9 +12538,10 @@ function buildTimeoutSec(v) {
   return Math.min(3600, Math.max(5, Math.round(raw)));
 }
 function containedJoin(root, ...segments) {
-  const target = path22.resolve(root, ...segments);
-  const r = path22.resolve(root);
-  if (target !== r && !target.startsWith(r + path22.sep)) {
+  const target = path24.resolve(root, ...segments);
+  const r = path24.resolve(root);
+  const sep12 = r.endsWith(path24.sep) ? "" : path24.sep;
+  if (target !== r && !target.startsWith(r + sep12)) {
     throw new ToolError(`configuration path escapes the project root: ${segments.join("/")}`);
   }
   return target;
@@ -10594,16 +12552,16 @@ function collectAnalysisFiles(buildDir, test) {
   const walk2 = (dir) => {
     let entries;
     try {
-      entries = fs21.readdirSync(dir, { withFileTypes: true });
+      entries = fs23.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const e of entries) {
-      const p = path22.join(dir, e.name);
+      const p = path24.join(dir, e.name);
       if (e.isDirectory()) walk2(p);
       else if (test(e.name)) {
         try {
-          out.push(fs21.readFileSync(p, "utf-8"));
+          out.push(fs23.readFileSync(p, "utf-8"));
         } catch {
         }
       }
@@ -10632,13 +12590,13 @@ async function buildAllConfigs(opts) {
     });
   };
   if (target === "clean") {
-    if (!names.some((n) => fs21.existsSync(containedJoin(root, n, "makefile")))) {
+    if (!names.some((n) => fs23.existsSync(containedJoin(root, n, "makefile")))) {
       return { ok: true, mode: "all", target, configCount: names.length, configs: [], note: "no configuration has been built yet \u2014 nothing to clean" };
     }
     const makeExe2 = requireMake(install);
     for (const name of names) {
       const dir = containedJoin(root, name);
-      if (!fs21.existsSync(containedJoin(dir, "makefile"))) {
+      if (!fs23.existsSync(containedJoin(dir, "makefile"))) {
         configs.push({ config: name, phase: "clean", skipped: true, note: "never built (no makefile)" });
         continue;
       }
@@ -10651,7 +12609,7 @@ async function buildAllConfigs(opts) {
   if (target === "rebuild") {
     for (const name of names) {
       const dir = containedJoin(root, name);
-      if (!fs21.existsSync(containedJoin(dir, "makefile"))) break;
+      if (!fs23.existsSync(containedJoin(dir, "makefile"))) break;
       const run = await runProcess(makeExe, ["clean", ...legacyPrintSizeCleanOverride(dir)], dir, [install.makeBin], timeoutSec * 1e3, 96 * 1024);
       pushRun(name, "clean", run);
       if (run.exitCode !== 0 || run.timedOut) break;
@@ -10662,19 +12620,21 @@ async function buildAllConfigs(opts) {
     let cpConfig;
     let tc;
     let generatedFiles = 0;
+    let generated;
     try {
       cpConfig = Cproject.loadConfigAt(root, i, { repairProject: false });
       const selected = selectProjectToolchain(install, cpConfig);
       if (!selected) throw new Error(`no usable RISC-V toolchain for rvGcc ${cpConfig.rvGccVersion || "(default)"}`);
       tc = selected;
-      generatedFiles = generateMakefiles(cpConfig, tc, { analysis }).files.length;
+      generated = generateMakefiles(cpConfig, tc, { analysis });
+      generatedFiles = generated.files.length;
     } catch (e) {
       throw new ToolError(`configuration [${name}]: ${e instanceof Error ? e.message : String(e)}`);
     }
     const buildDir = containedJoin(root, cpConfig.configName);
-    const candidateOutputs = buildOutputFiles(cpConfig);
+    const candidateOutputs = (generated == null ? void 0 : generated.outputs) ?? buildOutputFiles(cpConfig);
     const preBuildSnap = snapshotExistingOutputs(buildDir, candidateOutputs);
-    const run = await runProcess(makeExe, [`-j${jobs}`, "all"], buildDir, [path22.join(tc.dir, "bin"), install.makeBin], timeoutSec * 1e3, 192 * 1024);
+    const run = await runProcess(makeExe, [`-j${jobs}`, "all"], buildDir, [path24.join(tc.dir, "bin"), install.makeBin], timeoutSec * 1e3, 192 * 1024);
     recordBuildOutputs(root, buildDir, candidateOutputs, preBuildSnap);
     const ok = run.exitCode === 0 && !run.timedOut;
     configs.push({
@@ -10752,54 +12712,71 @@ var EXTRA_OPTION_FIELDS = {
 function normalizeStoredPath(root, value) {
   const v = value.trim();
   if (!v || v.startsWith("$")) return v;
-  const abs = path22.resolve(root, v);
+  const abs = path24.resolve(root, v);
   const rootF = foldPathOnPlatform(root);
   const absF = foldPathOnPlatform(abs);
   if (absF === rootF) return "${workspace_loc:/${ProjName}}";
-  if (absF.startsWith(rootF + path22.sep)) {
-    return "${workspace_loc:/${ProjName}/" + abs.slice(root.length + 1).replace(/\\/g, "/") + "}";
+  const sep12 = rootF.endsWith(path24.sep) ? "" : path24.sep;
+  if (absF.startsWith(rootF + sep12)) {
+    const rel = path24.relative(path24.resolve(root), abs).replace(/\\/g, "/");
+    return "${workspace_loc:/${ProjName}/" + rel + "}";
   }
   return v;
 }
 function projectWriteTargets(root) {
   const names = [".cproject", ".project"];
   try {
-    const entries = fs21.readdirSync(root);
+    const entries = fs23.readdirSync(root);
     for (const n of entries) {
       if (n.toLowerCase().endsWith(".wvproj") || n.toLowerCase().endsWith(".launch")) names.push(n);
     }
   } catch {
   }
-  if (fs21.existsSync(path22.join(root, ".template"))) names.push(".template");
+  if (fs23.existsSync(path24.join(root, ".template"))) names.push(".template");
   return names;
 }
-function reparseWritten(root, basename11, backupFile) {
-  if (basename11 === ".cproject") {
+function reparseWritten(root, basename12, backupFile) {
+  if (basename12 === ".cproject") {
     Cproject.load(root, { repairProject: false });
-  } else if (basename11 === ".project") {
+  } else if (basename12 === ".project") {
     readProjectFile(root, { repair: false });
-  } else if (basename11 === ".template") {
+  } else if (basename12 === ".template") {
     readTemplate(root);
-  } else if (basename11.toLowerCase().endsWith(".launch")) {
-    parseXml(fs21.readFileSync(path22.join(root, basename11), "utf-8"));
+  } else if (basename12.toLowerCase().endsWith(".launch")) {
+    parseXml(fs23.readFileSync(path24.join(root, basename12), "utf-8"));
   } else {
-    const now = fs21.readFileSync(path22.join(root, basename11));
-    const was = fs21.readFileSync(backupFile);
+    const now = fs23.readFileSync(path24.join(root, basename12));
+    const was = fs23.readFileSync(backupFile);
     if (!now.equals(was)) JSON.parse(now.toString("utf-8"));
   }
 }
+var backupSeq = 0;
+function newBackupDir(root) {
+  const parent = containedJoin(root, ".vscode", "mrvc", "mcp-backup");
+  fs23.mkdirSync(parent, { recursive: true });
+  const base = (/* @__PURE__ */ new Date()).toISOString().replace(/\D/g, "").slice(0, 17);
+  for (; ; ) {
+    const stamp = `${base}-${String(process.pid % 1e4).padStart(4, "0")}-${String(backupSeq++ % 1e5).padStart(5, "0")}`;
+    const dir = path24.join(parent, stamp);
+    try {
+      fs23.mkdirSync(dir);
+      return dir;
+    } catch (e) {
+      if (e.code === "EEXIST") continue;
+      throw e;
+    }
+  }
+}
 function withBackup(root, mutate) {
-  const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14) + "-" + String(process.pid % 1e4).padStart(4, "0");
-  const backupDir = path22.join(root, ".vscode", "mrvc", "mcp-backup", stamp);
+  const backupDir = newBackupDir(root);
   const targets = projectWriteTargets(root);
-  fs21.mkdirSync(backupDir, { recursive: true });
-  for (const b of targets) fs21.copyFileSync(path22.join(root, b), path22.join(backupDir, b));
+  for (const b of targets) fs23.copyFileSync(path24.join(root, b), path24.join(backupDir, b));
   try {
     const result = mutate();
-    for (const b of targets) reparseWritten(root, b, path22.join(backupDir, b));
+    for (const b of targets) reparseWritten(root, b, path24.join(backupDir, b));
     return { ...result, backupDir, backedUp: targets };
   } catch (e) {
-    for (const b of targets) fs21.copyFileSync(path22.join(backupDir, b), path22.join(root, b));
+    for (const b of targets) fs23.copyFileSync(path24.join(backupDir, b), path24.join(root, b));
     throw e;
   }
 }
@@ -10814,13 +12791,26 @@ function configIndexOrThrow(root, raw) {
   }
   return { index: raw, names };
 }
+async function bestEffortPowerOn(opts) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const logPath = freshLogPath(opts.root, opts.buildDir, opts.logBase, attempt);
+    const passArgs = preparePowerPass({ boardCfg: opts.boardCfg, voltage: opts.voltage, state: "on", logPath });
+    const run = await runProcess(opts.openocd, passArgs, opts.root, [], 6e4, 64 * 1024);
+    const logText = fs23.existsSync(logPath) ? fs23.readFileSync(logPath, "utf-8") : "";
+    const verdict = powerPassVerdict("on", run.exitCode ?? void 0, logText, attempt);
+    if (verdict.action === "done") return true;
+    if (verdict.action === "fail") return false;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
 var handlers = {
   async mrvc_discover_projects(args) {
     var _a;
-    const root = path22.resolve(
+    const root = path24.resolve(
       typeof args["root"] === "string" && args["root"].trim() ? args["root"].trim() : ((_a = process.env["MRVC_MCP_DEFAULT_ROOT"]) == null ? void 0 : _a.trim()) || process.cwd()
     );
-    if (!fs21.existsSync(root) || !fs21.statSync(root).isDirectory()) {
+    if (!fs23.existsSync(root) || !fs23.statSync(root).isDirectory()) {
       throw new ToolError(`not a directory: ${root}`);
     }
     const depth = typeof args["depth"] === "number" && args["depth"] > 0 ? Math.floor(args["depth"]) : DEFAULT_DISCOVERY_DEPTH;
@@ -10885,15 +12875,19 @@ var handlers = {
   },
   async mrvc_audit_project(args) {
     const root = toolRoot(args);
-    requireCproject(root);
+    requireProjectContract(root);
     const result = auditProjectConfig(root);
     const findings = result.findings.map((f) => ({ code: f.code, file: f.file, detail: f.detail, fixable: f.fixable }));
+    const fixableCount = findings.filter((f) => f.fixable).length;
+    const reportOnly = findings.filter((f) => !f.fixable);
     return {
-      ok: findings.length === 0,
+      ok: fixableCount === 0,
       findingCount: findings.length,
-      fixableCount: findings.filter((f) => f.fixable).length,
+      fixableCount,
+      reportOnlyCount: reportOnly.length,
       findings,
-      note: findings.length ? "run mrvc_repair_project to execute the fixable ones" : ""
+      reportOnly,
+      note: fixableCount > 0 ? "run mrvc_repair_project to execute the fixable ones" : findings.length ? "no fixable findings \u2014 the report-only findings above need no automatic repair" : ""
     };
   },
   async mrvc_repair_project(args) {
@@ -10962,7 +12956,7 @@ var handlers = {
       return buildAllConfigs({ root, cp: cp2, target, jobs, analysis, install, timeoutSec });
     }
     const cwd = containedJoin(root, cp2.configName);
-    const hasMakefile = fs21.existsSync(containedJoin(cwd, "makefile"));
+    const hasMakefile = fs23.existsSync(containedJoin(cwd, "makefile"));
     const timeoutMs = timeoutSec * 1e3;
     const makeOnly = () => [install.makeBin];
     const runClean = () => runProcess(requireMake(install), ["clean", ...legacyPrintSizeCleanOverride(cwd)], cwd, makeOnly(), timeoutMs, 96 * 1024);
@@ -11002,9 +12996,9 @@ var handlers = {
     const tc = requireToolchain(install, cp2);
     const makeExe = requireMake(install);
     const gen = generateMakefiles(cp2, tc, { analysis });
-    const candidateOutputs = buildOutputFiles(cp2);
+    const candidateOutputs = gen.outputs ?? buildOutputFiles(cp2);
     const preBuildSnap = snapshotExistingOutputs(cwd, candidateOutputs);
-    const buildRun = await runProcess(makeExe, [`-j${jobs}`, "all"], cwd, [path22.join(tc.dir, "bin"), install.makeBin], timeoutMs, 192 * 1024);
+    const buildRun = await runProcess(makeExe, [`-j${jobs}`, "all"], cwd, [path24.join(tc.dir, "bin"), install.makeBin], timeoutMs, 192 * 1024);
     recordBuildOutputs(root, cwd, candidateOutputs, preBuildSnap);
     const result = {
       ok: buildRun.exitCode === 0 && !buildRun.timedOut,
@@ -11036,7 +13030,7 @@ var handlers = {
     const rawFile = typeof args["file"] === "string" ? args["file"] : "";
     if (!rawFile.trim()) throw new ToolError("file is required \u2014 the logic path of the source file");
     const { logic, abs } = resolveLogicPath(root, cp2, rawFile);
-    if (!fs21.statSync(abs).isFile()) {
+    if (!fs23.statSync(abs).isFile()) {
       throw new ToolError(`"${logic}" is a directory \u2014 compile_file takes a single source file`);
     }
     if (logicallyRemoved(root, logic)) {
@@ -11063,11 +13057,11 @@ var handlers = {
     const buildDir = containedJoin(root, cp2.configName);
     const gen = generateMakefiles(cp2, tc, {});
     const objTarget = objectTargetFor(logic);
-    const arg = singleFileMakeArg(objTarget);
-    if (arg.error || !arg.arg) throw new ToolError(`cannot hand the target to make safely: ${arg.error ?? "unknown quoting problem"}`);
+    const arg = singleFileSpawnArg(objTarget);
+    if (arg.error || !arg.arg) throw new ToolError(`cannot hand the target to make safely: ${arg.error ?? "invalid target"}`);
     const candidateOutputs = [objTarget, objTarget.slice(0, -2) + ".d", objTarget.slice(0, -2) + ".su"];
     const preBuildSnap = snapshotExistingOutputs(buildDir, candidateOutputs);
-    const run = await runProcess(makeExe, [arg.arg], buildDir, [path22.join(tc.dir, "bin"), install.makeBin], buildTimeoutSec(args["timeoutSec"]) * 1e3, 192 * 1024);
+    const run = await runProcess(makeExe, [arg.arg], buildDir, [path24.join(tc.dir, "bin"), install.makeBin], buildTimeoutSec(args["timeoutSec"]) * 1e3, 192 * 1024);
     recordBuildOutputs(root, buildDir, candidateOutputs, preBuildSnap);
     return {
       ok: run.exitCode === 0 && !run.timedOut,
@@ -11091,16 +13085,16 @@ var handlers = {
     const keepImages = args["keepImages"] === true;
     if (scope === "active") {
       const dir = containedJoin(root, cp2.configName);
-      if (!fs21.existsSync(dir)) {
+      if (!fs23.existsSync(dir)) {
         return { ok: true, scope, skipped: true, note: "no output directory \u2014 the project has never been built" };
       }
+      const shared = activeDirSharedOutput(root, cp2);
       const claimed = buildOutputFiles(cp2);
       if (keepImages) {
-        const keep = imageKeepNames(cp2.targetName, cp2.outputPrefix);
-        const { removed, kept: survivors } = clearOutputDir(root, dir, keep, cp2.outputPrefix + cp2.targetName, claimed);
-        return { ok: true, scope, config: cp2.configName, keepImages: true, kept: keep, filesCleared: removed, survivors };
+        const { removed, kept: survivors } = clearOutputDir(root, dir, shared.keep, shared.targets, claimed);
+        return { ok: true, scope, config: cp2.configName, keepImages: true, kept: shared.keep, filesCleared: removed, survivors };
       }
-      const r2 = removeOutputDir(root, dir, cp2.outputPrefix + cp2.targetName, claimed);
+      const r2 = removeOutputDir(root, dir, shared.targets, claimed);
       if (!r2.removed) {
         return { ok: true, scope, config: cp2.configName, keepImages: false, skipped: true, filesCleared: r2.files, note: "output directory was already absent" };
       }
@@ -11223,6 +13217,10 @@ var handlers = {
         throw new ToolError(`value must be an array of strings for "${field}" (an empty array clears the list)`);
       }
       const cleaned2 = raw2.map((v) => v.replace(/^"(.*)"$/, "$1").trim()).filter((v) => v);
+      for (const v of cleaned2) {
+        const fn = makeFunctionCallProblem(v);
+        if (fn) throw new ToolError(`value "${v}" contains a ${fn} \u2014 make functions are not allowed in project options`);
+      }
       const values2 = extra.paths ? cleaned2.map((v) => normalizeStoredPath(root, v)) : cleaned2;
       const load = () => Cproject.loadConfigAt(root, index, { repairProject: false });
       const before2 = {};
@@ -11239,9 +13237,13 @@ var handlers = {
       if (language !== "both") throw new ToolError(`"${field}" is build identity \u2014 it has no language twins, drop "language"`);
       const v = typeof args["value"] === "string" ? args["value"].trim() : "";
       if (!v) throw new ToolError(`value must be a non-empty string for "${field}"`);
-      if (/[\\/\r\n`$;&|'"<>\s]/.test(v)) {
-        throw new ToolError(`${extra.id} must be a plain name segment \u2014 no path separators, whitespace or shell metacharacters (got "${v}")`);
-      }
+      const identityErr = validateBuildIdentityField(extra.id === "artifactName" ? "artifactName" : "outputPrefix", v, {
+        // the EVT canonical default: ${ProjName} is what every stock CH…EVT
+        // .cproject stores, and the properties page accepts it verbatim
+        // (round16 P3 #65) — only artifactName has the macro form
+        allowProjNameMacro: extra.id === "artifactName"
+      });
+      if (identityErr) throw new ToolError(identityErr);
       const load = () => Cproject.loadConfigAt(root, index, { repairProject: false });
       const beforeModel2 = load();
       const before2 = extra.id === "artifactName" ? { artifactName: beforeModel2.artifactNameRaw, targetName: beforeModel2.targetName } : { outputPrefix: beforeModel2.outputPrefix };
@@ -11281,6 +13283,10 @@ var handlers = {
       throw new ToolError(`value must be an array of strings for "${field}" (an empty array clears the list)`);
     }
     const cleaned = raw.map((v) => v.replace(/^"(.*)"$/, "$1").trim()).filter((v) => v);
+    for (const v of cleaned) {
+      const fn = makeFunctionCallProblem(v);
+      if (fn) throw new ToolError(`value "${v}" contains a ${fn} \u2014 make functions are not allowed in project options`);
+    }
     const values = def.paths ? cleaned.map((v) => normalizeStoredPath(root, v)) : cleaned;
     const beforeModel = Cproject.loadConfigAt(root, index, { repairProject: false });
     const before = {};
@@ -11389,23 +13395,26 @@ var handlers = {
         `newName must be a single safe path segment (no separators, whitespace, control characters, "."/"..", trailing dot/space, or Windows reserved device names): "${newName}"`
       );
     }
-    const oldName = readProjectFile(root, { repair: false }).name ?? path22.basename(root);
+    if (/[=$`'&;]/.test(newName)) {
+      throw new ToolError(
+        `newName contains a make/shell metacharacter ($ = \` ' & ;) that the generated makefiles cannot express: "${newName}"`
+      );
+    }
+    const oldName = readProjectFile(root, { repair: false }).name ?? path24.basename(root);
     if (newName === oldName) {
       return { ok: true, oldName, newName, changed: false, note: "same name \u2014 nothing written" };
     }
-    const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:T]/g, "").slice(0, 14) + "-" + String(process.pid % 1e4).padStart(4, "0");
-    const backupDir = containedJoin(root, ".vscode", "mrvc", "mcp-backup", stamp);
+    const backupDir = newBackupDir(root);
     const targets = projectWriteTargets(root);
-    fs21.mkdirSync(backupDir, { recursive: true });
-    for (const b of targets) fs21.copyFileSync(containedJoin(root, b), path22.join(backupDir, b));
+    for (const b of targets) fs23.copyFileSync(containedJoin(root, b), path24.join(backupDir, b));
     try {
       renameProject(root, newName);
       readProjectFile(root, { repair: false });
       const newMarker = containedJoin(root, `${newName}.wvproj`);
-      if (!fs21.existsSync(newMarker)) {
+      if (!fs23.existsSync(newMarker)) {
         throw new ToolError(`rename did not produce the ${newName}.wvproj marker`);
       }
-      const launchesNow = fs21.readdirSync(root).filter((f) => f.toLowerCase().endsWith(".launch"));
+      const launchesNow = fs23.readdirSync(root).filter((f) => f.toLowerCase().endsWith(".launch"));
       for (const b of targets) {
         if (!b.toLowerCase().endsWith(".launch")) continue;
         const expected = b.toLowerCase() === `${oldName.toLowerCase()}.launch` ? `${newName.toLowerCase()}.launch` : b.toLowerCase();
@@ -11413,16 +13422,16 @@ var handlers = {
         if (!actual) {
           throw new ToolError(`rename lost the launch configuration ${b}`);
         }
-        parseXml(fs21.readFileSync(containedJoin(root, actual), "utf-8"));
+        parseXml(fs23.readFileSync(containedJoin(root, actual), "utf-8"));
       }
       return { ok: true, oldName, newName, backupDir, backedUp: targets };
     } catch (e) {
-      for (const b of targets) fs21.copyFileSync(path22.join(backupDir, b), containedJoin(root, b));
+      for (const b of targets) fs23.copyFileSync(path24.join(backupDir, b), containedJoin(root, b));
       for (const stale of [`${newName}.wvproj`, `${newName}.launch`]) {
         try {
           if (targets.some((b) => foldPathOnPlatform(b) === foldPathOnPlatform(stale))) continue;
           const p = containedJoin(root, stale);
-          if (fs21.existsSync(p)) fs21.rmSync(p, { force: true });
+          if (fs23.existsSync(p)) fs23.rmSync(p, { force: true });
         } catch {
         }
       }
@@ -11454,7 +13463,7 @@ var handlers = {
       type: l.type,
       locationUri: l.locationUri,
       location: l.location,
-      exists: fs21.existsSync(l.location) && fs21.statSync(l.location).isDirectory()
+      exists: fs23.existsSync(l.location) && fs23.statSync(l.location).isDirectory()
     }));
     return { ok: true, count: folders.length, folders };
   },
@@ -11474,11 +13483,11 @@ var handlers = {
     }
     const location = typeof args["location"] === "string" ? args["location"].trim() : "";
     if (!location) throw new ToolError("location is required \u2014 an absolute path to an existing directory");
-    if (!path22.isAbsolute(location)) {
+    if (!path24.isAbsolute(location)) {
       throw new ToolError(`location must be an ABSOLUTE path (got "${location}")`);
     }
-    const abs = path22.resolve(location);
-    if (!fs21.existsSync(abs) || !fs21.statSync(abs).isDirectory()) {
+    const abs = path24.resolve(location);
+    if (!fs23.existsSync(abs) || !fs23.statSync(abs).isDirectory()) {
       throw new ToolError(`location is not an existing directory: ${abs}`);
     }
     assertSafeLinkTarget(root, abs);
@@ -11490,26 +13499,33 @@ var handlers = {
     }
     const added = withBackup(root, () => {
       const r = addLinkedFolder(root, name, abs);
-      const cp2 = Cproject.load(root, { repairProject: false });
       const logic = "${workspace_loc:/${ProjName}/" + name + "}";
-      cp2.addToListOption("c.compiler.include.paths", logic);
-      cp2.addToListOption("assembler.include.paths", logic);
-      const entries = cp2.sourceEntries;
-      const rootEntry = entries.find((e) => e.name === "");
-      if (rootEntry) {
-        const excluding = new Set(rootEntry.excluding);
-        excluding.add(name);
-        rootEntry.element.setAttr("excluding", [...excluding].join("|"));
+      const names = listConfigurations(root);
+      const configCount = Math.max(names.length, 1);
+      for (let i = 0; i < configCount; i++) {
+        const cp2 = Cproject.loadConfigAt(root, i, { repairProject: false });
+        cp2.addToListOption("c.compiler.include.paths", logic);
+        cp2.addToListOption("assembler.include.paths", logic);
+        if (cp2.isCpp) cp2.addToListOption("cpp.compiler.include.paths", logic);
+        if (i === 0) {
+          const entries = cp2.sourceEntries;
+          const rootEntry = entries.find((e) => e.name === "");
+          if (rootEntry) {
+            const excluding = new Set(rootEntry.excluding);
+            excluding.add(name);
+            rootEntry.element.setAttr("excluding", [...excluding].join("|"));
+          }
+          const sourceEntriesEl = cp2.config.find((x) => x.name === "sourceEntries");
+          if (sourceEntriesEl && !entries.some((e) => e.name === name)) {
+            const entry = new XElement("entry");
+            entry.setAttr("flags", "VALUE_WORKSPACE_PATH|RESOLVED");
+            entry.setAttr("kind", "sourcePath");
+            entry.setAttr("name", name);
+            sourceEntriesEl.append(entry);
+          }
+        }
+        cp2.save();
       }
-      const sourceEntriesEl = cp2.config.find((x) => x.name === "sourceEntries");
-      if (sourceEntriesEl && !entries.some((e) => e.name === name)) {
-        const entry = new XElement("entry");
-        entry.setAttr("flags", "VALUE_WORKSPACE_PATH|RESOLVED");
-        entry.setAttr("kind", "sourcePath");
-        entry.setAttr("name", name);
-        sourceEntriesEl.append(entry);
-      }
-      cp2.save();
       return { name: r.name, locationUri: r.locationUri, location: r.location, integratedIntoBuild: true };
     });
     return { ok: true, ...added };
@@ -11521,8 +13537,8 @@ var handlers = {
     if (!rawName) throw new ToolError("name is required \u2014 the link name to re-target");
     const newTargetRaw = typeof args["newTarget"] === "string" ? args["newTarget"].trim() : "";
     if (!newTargetRaw) throw new ToolError("newTarget is required \u2014 an absolute directory path");
-    if (!path22.isAbsolute(newTargetRaw)) throw new ToolError(`newTarget must be an ABSOLUTE path (got "${newTargetRaw}")`);
-    const newTarget = path22.resolve(newTargetRaw);
+    if (!path24.isAbsolute(newTargetRaw)) throw new ToolError(`newTarget must be an ABSOLUTE path (got "${newTargetRaw}")`);
+    const newTarget = path24.resolve(newTargetRaw);
     const foldN = (s) => process.platform === "win32" ? s.toLowerCase() : s;
     const present = readProjectFile(root, { repair: false }).linkedResources;
     const link = present.find((l) => foldN(l.name) === foldN(rawName));
@@ -11557,19 +13573,26 @@ var handlers = {
     const removed = withBackup(root, () => {
       var _a;
       removeLinkedFolder(root, name);
-      const cp2 = Cproject.load(root, { repairProject: false });
       const logic = "${workspace_loc:/${ProjName}/" + name + "}";
-      cp2.removeFromListOption("c.compiler.include.paths", logic);
-      cp2.removeFromListOption("assembler.include.paths", logic);
-      for (const se of cp2.sourceEntries) {
-        if (se.name === name) {
-          (_a = se.element.parent) == null ? void 0 : _a.removeChild(se.element);
-        } else if (se.name === "") {
-          const excluding = se.excluding.filter((x) => x !== name);
-          se.element.setAttr("excluding", excluding.join("|"));
+      const names = listConfigurations(root);
+      const configCount = Math.max(names.length, 1);
+      for (let i = 0; i < configCount; i++) {
+        const cp2 = Cproject.loadConfigAt(root, i, { repairProject: false });
+        cp2.removeFromListOption("c.compiler.include.paths", logic);
+        cp2.removeFromListOption("assembler.include.paths", logic);
+        if (cp2.isCpp) cp2.removeFromListOption("cpp.compiler.include.paths", logic);
+        if (i === 0) {
+          for (const se of cp2.sourceEntries) {
+            if (se.name === name) {
+              (_a = se.element.parent) == null ? void 0 : _a.removeChild(se.element);
+            } else if (se.name === "") {
+              const excluding = se.excluding.filter((x) => x !== name);
+              se.element.setAttr("excluding", excluding.join("|"));
+            }
+          }
         }
+        cp2.save();
       }
-      cp2.save();
       return { integratedIntoBuild: true };
     });
     return {
@@ -11615,7 +13638,7 @@ var handlers = {
         `no -fdump-rtl-expand dumps under ${buildDir} \u2014 call analysis needs a build with analysis enabled (mrvc_build analysis:true, or the extension's mrvc.build.analysis setting)`
       );
     }
-    const calls = dumps.flatMap((d) => parseDumpCalls(d));
+    const calls = mergeDumpCalls(dumps);
     if (!calls.length) {
       throw new ToolError("the expand dumps contain no parseable call edges");
     }
@@ -11637,10 +13660,10 @@ var handlers = {
     requireCproject(root);
     const record = buildRecordFile(root);
     const lines = typeof args["lines"] === "number" && args["lines"] > 0 ? Math.floor(args["lines"]) : 100;
-    if (!fs21.existsSync(record)) {
+    if (!fs23.existsSync(record)) {
       return { ok: true, exists: false, recordFile: record, tail: "" };
     }
-    const content = fs21.readFileSync(record, "utf-8");
+    const content = fs23.readFileSync(record, "utf-8");
     const all = content.split(/\r?\n/);
     return { ok: true, exists: true, recordFile: record, tail: all.slice(-lines).join("\n") };
   },
@@ -11651,9 +13674,9 @@ var handlers = {
     const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
     if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
     const tc = requireToolchain(install, cp2);
-    const file = path22.join(root, "CMakeLists.txt");
+    const file = path24.join(root, "CMakeLists.txt");
     const overwrite = args["overwrite"] === true;
-    if (fs21.existsSync(file) && !overwrite) {
+    if (fs23.existsSync(file) && !overwrite) {
       throw new ToolError(
         `${file} already exists \u2014 a hand-maintained CMakeLists.txt is not silently replaced; pass overwrite: true to replace it`
       );
@@ -11669,11 +13692,33 @@ var handlers = {
     if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
     const tc = requireToolchain(install, cp2);
     const entries = buildCompileEntries(cp2, tc);
-    const dir = path22.join(root, ".vscode");
-    fs21.mkdirSync(dir, { recursive: true });
-    const file = path22.join(dir, "compile_commands.json");
-    fs21.writeFileSync(file, JSON.stringify(entries, null, 1), "utf-8");
-    return { ok: true, file, entryCount: entries.length };
+    const realVsDir = resolveContainedMetaDir(root, [".vscode"], true);
+    const fileInfo = assertContainedMetaFile(realVsDir, "compile_commands.json", true);
+    const tmp = path24.join(realVsDir, `compile_commands.json.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
+    try {
+      fs23.writeFileSync(tmp, JSON.stringify(entries, null, 1), { encoding: "utf-8", flag: "wx" });
+      assertContainedMetaFile(realVsDir, "compile_commands.json", true);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          fs23.renameSync(tmp, fileInfo.path);
+          break;
+        } catch (e) {
+          const code = e == null ? void 0 : e.code;
+          if (attempt < 4 && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+            continue;
+          }
+          throw e;
+        }
+      }
+    } catch (e) {
+      try {
+        fs23.unlinkSync(tmp);
+      } catch {
+      }
+      throw e;
+    }
+    return { ok: true, file: fileInfo.path, entryCount: entries.length };
   },
   async mrvc_flash(args) {
     const root = toolRoot(args);
@@ -11681,10 +13726,10 @@ var handlers = {
     const ackGate = requireVerifiedFlash(root);
     const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
     if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
-    const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path22.resolve(args["openocdPath"].trim()) : install.openocdExe;
-    if (!fs21.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
+    const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path24.resolve(args["openocdPath"].trim()) : install.openocdExe;
+    if (!fs23.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
     const boardCfg = selectBoardCfgHeadless(install, root, cp2, typeof args["openocdCfg"] === "string" ? args["openocdCfg"] : void 0);
-    if (!fs21.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
+    if (!fs23.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
     const tpl = readTemplate(root);
     const fw = resolveFirmware(root, cp2, tpl, typeof args["targetFile"] === "string" ? args["targetFile"] : void 0);
     const sourcePaths = [...scanSources(cp2).values()].flat().map((f) => f.fullpath);
@@ -11694,7 +13739,7 @@ var handlers = {
     const eraseAll = String(tpl.values["Erase All"] ?? "").trim().toLowerCase() === "true";
     const banks = isDualCoreProject(root) ? 2 : 1;
     const plan = prepareFlash({
-      buildDir: path22.join(root, cp2.configName),
+      buildDir: path24.join(root, cp2.configName),
       address,
       verify,
       reset,
@@ -11753,11 +13798,15 @@ var handlers = {
     const pAck = pGate.ack;
     const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
     if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
-    const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path22.resolve(args["openocdPath"].trim()) : install.openocdExe;
-    if (!fs21.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
+    const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path24.resolve(args["openocdPath"].trim()) : install.openocdExe;
+    if (!fs23.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
     const boardCfg = selectBoardCfgHeadless(install, root, cp2, typeof args["openocdCfg"] === "string" ? args["openocdCfg"] : void 0);
-    if (!fs21.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
-    const voltage = args["voltage"] === "5v" ? "5v" : "3v3";
+    if (!fs23.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
+    const voltageRaw = args["voltage"];
+    let voltage;
+    if (voltageRaw === void 0 || voltageRaw === null) voltage = "3v3";
+    else if (voltageRaw === "3v3" || voltageRaw === "5v") voltage = voltageRaw;
+    else throw new ToolError(`voltage must be exactly "3v3" or "5v" (got ${JSON.stringify(voltageRaw)})`);
     const delayMs = clampPowerOffDelay(typeof args["delayMs"] === "number" ? args["delayMs"] : 100);
     const reqFp = fingerprintPowerPlan({ voltage, delayMs, boardCfg, openocdExe: openocd });
     if (!samePowerFingerprint(reqFp, pAck.plan)) {
@@ -11774,24 +13823,50 @@ var handlers = {
     if (fw && fw.linkId !== void 0 && linkSupportsPowerOutput(fw.linkId) === false) {
       throw new ToolError(`${fw.linkName ?? "WCH-Link"} cannot switch the target power rail \u2014 only WCH-LinkE / DAPLink / LinkW can`);
     }
-    const buildDir = path22.join(root, cp2.configName);
-    for (const state of ["off", "on"]) {
-      let done = false;
-      for (let attempt = 0; attempt < 3 && !done; attempt++) {
-        const logPath = freshLogPath(root, buildDir, state === "off" ? "mrvc_power_off" : "mrvc_power_on", attempt);
-        const passArgs = preparePowerPass({ boardCfg, voltage, state, logPath });
-        const run = await runProcess(openocd, passArgs, root, [], 6e4, 64 * 1024);
-        const logText = fs21.existsSync(logPath) ? fs21.readFileSync(logPath, "utf-8") : "";
-        const verdict = powerPassVerdict(state, run.exitCode ?? void 0, logText, attempt);
-        if (verdict.action === "done") {
-          done = true;
-        } else if (verdict.action === "fail") {
-          throw new ToolError(`power ${state} pass failed (exit ${run.exitCode}) \u2014 tail: ${run.tail.slice(-400)}`);
+    const buildDir = path24.join(root, cp2.configName);
+    let offAttempted = false;
+    let offRestored = false;
+    const restoreOff = async () => {
+      if (offRestored) return false;
+      offRestored = true;
+      return bestEffortPowerOn({ openocd, boardCfg, voltage, root, buildDir, logBase: "mrvc_power_on" });
+    };
+    try {
+      for (const state of ["off", "on"]) {
+        if (state === "off") offAttempted = true;
+        let done = false;
+        for (let attempt = 0; attempt < 3 && !done; attempt++) {
+          const logPath = freshLogPath(root, buildDir, state === "off" ? "mrvc_power_off" : "mrvc_power_on", attempt);
+          const passArgs = preparePowerPass({ boardCfg, voltage, state, logPath });
+          const run = await runProcess(openocd, passArgs, root, [], 6e4, 64 * 1024);
+          const logText = fs23.existsSync(logPath) ? fs23.readFileSync(logPath, "utf-8") : "";
+          const verdict = powerPassVerdict(state, run.exitCode ?? void 0, logText, attempt);
+          if (verdict.action === "done") {
+            done = true;
+          } else if (verdict.action === "fail") {
+            const restored = state === "off" ? await restoreOff() : false;
+            throw new ToolError(
+              `power ${state} pass failed (exit ${run.exitCode}) \u2014 tail: ${run.tail.slice(-400)}` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
+            );
+          }
+          if (!done) await new Promise((r) => setTimeout(r, 500));
         }
-        if (!done) await new Promise((r) => setTimeout(r, 500));
+        if (!done) {
+          const restored = state === "off" ? await restoreOff() : false;
+          throw new ToolError(
+            `power ${state} pass failed after retries` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
+          );
+        }
+        if (state === "off") await new Promise((r) => setTimeout(r, delayMs));
       }
-      if (!done) throw new ToolError(`power ${state} pass failed after retries`);
-      if (state === "off") await new Promise((r) => setTimeout(r, delayMs));
+    } catch (e) {
+      if (offAttempted && !offRestored) {
+        try {
+          await restoreOff();
+        } catch {
+        }
+      }
+      throw e;
     }
     return {
       ok: true,
@@ -11816,14 +13891,14 @@ var handlers = {
         `the verified Power-Off Reset receipt was recorded at ${pAck.plan.voltage} \u2014 switching to ${rail} needs the user to run Power-Off Reset in the MRVC extension at ${rail} once first (each rail is anchored to its own manual verification)`
       );
     }
-    const openocdArg = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path22.resolve(args["openocdPath"].trim()) : install.openocdExe;
-    if (foldPathOnPlatform(path22.resolve(openocdArg)) !== foldPathOnPlatform(path22.resolve(pAck.plan.openocdExe))) {
+    const openocdArg = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path24.resolve(args["openocdPath"].trim()) : install.openocdExe;
+    if (foldPathOnPlatform(path24.resolve(openocdArg)) !== foldPathOnPlatform(path24.resolve(pAck.plan.openocdExe))) {
       throw new ToolError("the openocd binary differs from the verified one \u2014 recorded: " + describePowerFingerprint(pAck.plan));
     }
     const openocd = openocdArg;
-    if (!fs21.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
+    if (!fs23.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
     const boardCfg = selectBoardCfgHeadless(install, root, cp2, typeof args["openocdCfg"] === "string" ? args["openocdCfg"] : void 0);
-    if (!fs21.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
+    if (!fs23.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
     const reqFp = fingerprintPowerPlan({ voltage: rail, delayMs: pAck.plan.delayMs, boardCfg, openocdExe: openocd });
     if (!samePowerFingerprint(reqFp, pAck.plan)) {
       throw new ToolError("the power plan differs from the verified one \u2014 recorded: " + describePowerFingerprint(pAck.plan));
@@ -11838,24 +13913,50 @@ var handlers = {
     if (fw && fw.linkId !== void 0 && linkSupportsPowerOutput(fw.linkId) === false) {
       throw new ToolError(`${fw.linkName ?? "WCH-Link"} cannot switch the target power rail \u2014 only WCH-LinkE / DAPLink / LinkW can`);
     }
-    const buildDir = path22.join(root, cp2.configName);
-    for (const state of ["off", "on"]) {
-      let done = false;
-      for (let attempt = 0; attempt < 3 && !done; attempt++) {
-        const logPath = freshLogPath(root, buildDir, state === "off" ? "mrvc_rail_off" : "mrvc_rail_on", attempt);
-        const passArgs = preparePowerPass({ boardCfg, voltage: rail, state, logPath });
-        const run = await runProcess(openocd, passArgs, root, [], 6e4, 64 * 1024);
-        const logText = fs21.existsSync(logPath) ? fs21.readFileSync(logPath, "utf-8") : "";
-        const verdict = powerPassVerdict(state, run.exitCode ?? void 0, logText, attempt);
-        if (verdict.action === "done") {
-          done = true;
-        } else if (verdict.action === "fail") {
-          throw new ToolError(`power ${state} pass failed (exit ${run.exitCode}) \u2014 tail: ${run.tail.slice(-400)}`);
+    const buildDir = path24.join(root, cp2.configName);
+    let offAttempted = false;
+    let offRestored = false;
+    const restoreOff = async () => {
+      if (offRestored) return false;
+      offRestored = true;
+      return bestEffortPowerOn({ openocd, boardCfg, voltage: rail, root, buildDir, logBase: "mrvc_rail_on" });
+    };
+    try {
+      for (const state of ["off", "on"]) {
+        if (state === "off") offAttempted = true;
+        let done = false;
+        for (let attempt = 0; attempt < 3 && !done; attempt++) {
+          const logPath = freshLogPath(root, buildDir, state === "off" ? "mrvc_rail_off" : "mrvc_rail_on", attempt);
+          const passArgs = preparePowerPass({ boardCfg, voltage: rail, state, logPath });
+          const run = await runProcess(openocd, passArgs, root, [], 6e4, 64 * 1024);
+          const logText = fs23.existsSync(logPath) ? fs23.readFileSync(logPath, "utf-8") : "";
+          const verdict = powerPassVerdict(state, run.exitCode ?? void 0, logText, attempt);
+          if (verdict.action === "done") {
+            done = true;
+          } else if (verdict.action === "fail") {
+            const restored = state === "off" ? await restoreOff() : false;
+            throw new ToolError(
+              `power ${state} pass failed (exit ${run.exitCode}) \u2014 tail: ${run.tail.slice(-400)}` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
+            );
+          }
+          if (!done) await new Promise((r) => setTimeout(r, 500));
         }
-        if (!done) await new Promise((r) => setTimeout(r, 500));
+        if (!done) {
+          const restored = state === "off" ? await restoreOff() : false;
+          throw new ToolError(
+            `power ${state} pass failed after retries` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
+          );
+        }
+        if (state === "off") await new Promise((r) => setTimeout(r, delayMs));
       }
-      if (!done) throw new ToolError(`power ${state} pass failed after retries`);
-      if (state === "off") await new Promise((r) => setTimeout(r, delayMs));
+    } catch (e) {
+      if (offAttempted && !offRestored) {
+        try {
+          await restoreOff();
+        } catch {
+        }
+      }
+      throw e;
     }
     return {
       ok: true,
@@ -11886,21 +13987,69 @@ var handlers = {
     return response;
   }
 };
-async function callTool(name, args) {
+function toolErrorResult(extra) {
+  return { content: [{ type: "text", text: JSON.stringify(extra, null, 2) }], isError: true };
+}
+async function callTool(name, args, options) {
   const handler = handlers[name];
   if (!handler) {
     throw new ToolError(`unknown tool: ${name} (tools/list has the full set)`);
   }
-  const invoke = () => handler(args ?? {}).then(
-    (result) => ({ content: [{ type: "text", text: JSON.stringify(result, null, 2) }] }),
-    (e) => {
-      const message = e instanceof Error ? e.message : String(e);
-      return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: message }, null, 2) }], isError: true };
-    }
+  const invoke = () => currentCall.run(
+    options == null ? void 0 : options.signal,
+    () => handler(args ?? {}).then(
+      (result) => ({ content: [{ type: "text", text: JSON.stringify(result, null, 2) }] }),
+      (e) => {
+        const message = e instanceof Error ? e.message : String(e);
+        return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: message }, null, 2) }], isError: true };
+      }
+    )
   );
+  const cancelledIfAsked = () => {
+    var _a;
+    return ((_a = options == null ? void 0 : options.signal) == null ? void 0 : _a.aborted) ? toolErrorResult({ ok: false, error: CANCELLED_MESSAGE }) : void 0;
+  };
   try {
-    if (HARDWARE_TOOLS.has(name)) {
-      return await serializeHardware(invoke);
+    const cancelledEarly = cancelledIfAsked();
+    if (cancelledEarly) return cancelledEarly;
+    if (LINK_LOCK_TOOLS.has(name)) {
+      return await serializeHardware(() => {
+        const cancelled = cancelledIfAsked();
+        if (cancelled) return Promise.resolve(cancelled);
+        const lock = tryAcquireLinkLock({ owner: `mcp:${name}` });
+        if (!lock.acquired) {
+          const holder = lock.owner ? ` (${lock.owner}${lock.pid ? `, pid ${lock.pid}` : ""})` : "";
+          const error = lock.reason === "held" ? `another WCH-Link operation is already in progress${holder}; retry after it finishes (lock: ${lock.lockPath})` : `cannot acquire WCH-Link lock (${lock.lockPath}): ${lock.error ?? lock.reason}`;
+          return Promise.resolve(toolErrorResult({ ok: false, error }));
+        }
+        return invoke().finally(() => lock.handle.release());
+      });
+    }
+    if (SERIALIZED_TOOLS.has(name)) {
+      return await serializeHardware(() => {
+        const cancelled = cancelledIfAsked();
+        if (cancelled) return Promise.resolve(cancelled);
+        if (LINK_LOCK_PROBE_TOOLS.has(name)) {
+          const probe = probeLinkLock();
+          if (probe.held && probe.owner !== LINK_UTILITY_OWNER) {
+            const holder = `${probe.owner ?? "unknown owner"}${probe.pid ? `, pid ${probe.pid}` : ""}`;
+            const error = `another WCH-Link operation is already in progress (${holder}); retry after it finishes (lock: ${probe.lockPath})`;
+            return Promise.resolve(
+              toolErrorResult({
+                ok: false,
+                error,
+                linkOpBusyBy: {
+                  owner: probe.owner ?? null,
+                  pid: probe.pid ?? null,
+                  lockPath: probe.lockPath,
+                  reason: probe.reason ?? "held"
+                }
+              })
+            );
+          }
+        }
+        return invoke();
+      });
     }
     return await invoke();
   } catch (e) {
@@ -11912,7 +14061,7 @@ async function callTool(name, args) {
 // src/mcp/server.ts
 function packageVersion(file, expectName) {
   try {
-    const pkg = JSON.parse(fs22.readFileSync(file, "utf8"));
+    const pkg = JSON.parse(fs24.readFileSync(file, "utf8"));
     if (expectName && (!pkg || pkg.name !== expectName)) return void 0;
     return typeof pkg.version === "string" ? pkg.version : void 0;
   } catch {
@@ -11920,8 +14069,8 @@ function packageVersion(file, expectName) {
   }
 }
 var MRVC_FAMILY_PACKAGE_NAMES = ["mrvc", "mrvc-ai"];
-var parentPkg = path23.join(__dirname, "..", "package.json");
-var serverVersion = packageVersion(path23.join(__dirname, "package.json"), MCP_EXPORT_PACKAGE_NAME) ?? MRVC_FAMILY_PACKAGE_NAMES.map((n) => packageVersion(parentPkg, n)).find((v) => v !== void 0) ?? "0.0.0";
+var parentPkg = path25.join(__dirname, "..", "package.json");
+var serverVersion = packageVersion(path25.join(__dirname, "package.json"), MCP_EXPORT_PACKAGE_NAME) ?? MRVC_FAMILY_PACKAGE_NAMES.map((n) => packageVersion(parentPkg, n)).find((v) => v !== void 0) ?? "0.0.0";
 function send(payload) {
   process.stdout.write(JSON.stringify(payload) + "\n");
 }
@@ -11934,51 +14083,69 @@ function sendError(id, code, message) {
 var PARSE_ERROR = -32700;
 var METHOD_NOT_FOUND = -32601;
 var INVALID_PARAMS = -32602;
+var inFlight = /* @__PURE__ */ new Map();
 async function dispatch(msg) {
-  const id = msg.id ?? null;
+  var _a;
+  const id = msg.id;
+  const hasId = id !== void 0 && id !== null;
   const method = typeof msg.method === "string" ? msg.method : "";
   if (!method) {
-    if (msg.id !== void 0 && msg.id !== null) {
-      sendError(id, INVALID_PARAMS, "missing method");
-    }
+    if (hasId) sendError(id, INVALID_PARAMS, "missing method");
     return;
   }
   if (method === "initialize") {
+    if (hasId) {
+      sendResult(id, {
+        protocolVersion: SUPPORTED_PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        serverInfo: { name: "mrvc-mcp", version: serverVersion }
+      });
+    }
+    return;
+  }
+  if (method === "notifications/cancelled") {
     const params = msg.params ?? {};
-    const version = typeof params.protocolVersion === "string" && params.protocolVersion ? params.protocolVersion : SUPPORTED_PROTOCOL_VERSION;
-    sendResult(id, {
-      protocolVersion: version,
-      capabilities: { tools: {} },
-      serverInfo: { name: "mrvc-mcp", version: serverVersion }
-    });
+    const requestId = params.requestId;
+    if (typeof requestId === "string" || typeof requestId === "number") {
+      (_a = inFlight.get(String(requestId))) == null ? void 0 : _a.abort();
+    }
     return;
   }
   if (method.startsWith("notifications/")) {
     return;
   }
   if (method === "ping") {
-    sendResult(id, {});
+    if (hasId) sendResult(id, {});
     return;
   }
   if (method === "tools/list") {
-    sendResult(id, { tools: listTools() });
+    if (hasId) sendResult(id, { tools: listTools() });
     return;
   }
   if (method === "tools/call") {
+    if (!hasId) {
+      process.stderr.write("[mrvc-mcp] ignored a tools/call without an id (tool calls are requests, never notifications)\n");
+      return;
+    }
     const params = msg.params ?? {};
     if (typeof params.name !== "string" || !params.name) {
       sendError(id, INVALID_PARAMS, "tools/call requires a tool name");
       return;
     }
+    const controller = new AbortController();
+    const key = String(id);
+    inFlight.set(key, controller);
     try {
-      const result = await callTool(params.name, params.arguments ?? {});
+      const result = await callTool(params.name, params.arguments ?? {}, { signal: controller.signal });
       sendResult(id, result);
     } catch (e) {
       sendError(id, INVALID_PARAMS, e instanceof Error ? e.message : String(e));
+    } finally {
+      inFlight.delete(key);
     }
     return;
   }
-  if (msg.id !== void 0 && msg.id !== null) {
+  if (hasId) {
     sendError(id, METHOD_NOT_FOUND, `method not found: ${method}`);
   }
 }

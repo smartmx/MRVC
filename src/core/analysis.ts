@@ -151,38 +151,125 @@ export function isExpandDump(name: string): boolean {
 /**
  * Extract the call graph from GCC RTL expand dumps. Caller sections start
  * with a ";; Function <name>" header; within a section, lines containing
- * the word "call" (whitespace-bounded) carry the callee as the first
- * quoted string.
+ * the word "call" (whitespace-bounded) carry the callee.
  *
  * Real GCC (8 / 12 / 15 alike) writes the header as
- * `;; Function main (main, funcid=1)` — the bare function name is the
- * FIRST token; the parenthesised tail is GCC bookkeeping and must not
- * leak into the caller name (it would never match a .su record or the
- * UI's function list).
+ * `;; Function main (main, funcdef_no=1, …)` — the demangled name sits
+ * before the parenthesised `<mangled>, funcdef_no=|funcid=` bookkeeping.
+ * The name is NOT the first token: C++ spells `operator new`,
+ * `F::operator()` and `F::operator int` with spaces/parentheses, so the
+ * header is split at the LAST ` (` of that marker (round16 #68).
+ *
+ * Callees resolve the quoted symbol_ref's MANGLED spelling through the
+ * dump's own `<function>` headers first, so a C++ member/operator callee
+ * carries the same qualified name as its caller section (`NS::G::m`, not
+ * the short `m` GCC prints in `<function_decl>`); without a matching
+ * header the demangled short name from `<function_decl … NAME>` is used
+ * (`_Znwj` → `operator new`), and the quoted name is the fallback
+ * (round16 #70 and its follow-up).
+ *
+ * `seen` may be shared across dumps so merging several TUs does not count
+ * a `static inline` edge once per translation unit (round16 #69).
  */
-export function parseDumpCalls(dump: string): CallEdge[] {
+export function parseDumpCalls(dump: string, seen: Set<string> = new Set<string>(), names?: Map<string, string>): CallEdge[] {
   const calls: CallEdge[] = [];
+  const functionNames = names ?? (() => {
+    const m = new Map<string, string>();
+    collectFunctionNames(dump, m);
+    return m;
+  })();
   let caller = '';
-  const seen = new Set<string>();
   for (const line of dump.split(/\r?\n/)) {
     if (line.startsWith(FUNC_HEADER_MARK)) {
-      const header = line.slice(FUNC_HEADER_MARK.length).match(/^\s*([^\s(]+)/);
-      caller = header ? header[1] : '';
+      caller = parseDumpCaller(line.slice(FUNC_HEADER_MARK.length));
       continue;
     }
     if (!caller) continue;
     // RTL call lines open with "(call ..." — accept any non-alphanumeric
     // boundary around the word so tab-indented lines match too
     if (!hasWord(line, CALL_WORD)) continue;
-    const first = line.indexOf(QUOTE);
-    if (first === -1) continue;
-    const last = line.indexOf(QUOTE, first + 1);
-    if (last === -1) continue;
-    const callee = unquote(line.slice(first, last + 1));
+    const callee = calleeFromLine(line, functionNames);
+    if (!callee) continue;
     const key = caller + '\x00' + callee;
     if (seen.has(key)) continue;
     seen.add(key);
     calls.push({ caller, callee });
+  }
+  return calls;
+}
+
+/** split `;; Function <demangled> (<mangled>, funcdef_no=N|funcid=N, …)`
+ * into its two names; a bare `;; Function name` header has only the
+ * demangled one. */
+function headerParts(header: string): { demangled: string; mangled?: string } {
+  const bookkeeping = /,\s*(?:funcdef_no|funcdef|funcid)=\d+/.exec(header);
+  if (!bookkeeping) return { demangled: header.trim() };
+  const before = header.slice(0, bookkeeping.index);
+  const open = before.lastIndexOf(' (');
+  if (open <= 0) return { demangled: before.trim() };
+  const mangled = before.slice(open + 2).trim().replace(/\)$/, '');
+  return { demangled: before.slice(0, open).trim(), ...(mangled ? { mangled } : {}) };
+}
+
+/** `;; Function <demangled> (<mangled>, funcdef_no=N|funcid=N, …)` → the
+ * demangled name; a bare `;; Function name` header keeps the whole text. */
+function parseDumpCaller(header: string): string {
+  return headerParts(header).demangled;
+}
+
+/** mangled → demangled names of every function DEFINED in the dump (its
+ * section headers). Inside a section GCC prints only the SHORT demangled
+ * name in `<function_decl … NAME>` (`m` for `NS::G::m`, `__conv_op` for a
+ * conversion operator), so the quoted symbol_ref's mangled spelling is
+ * resolved through this map to give the callee the SAME qualified name its
+ * own caller section/.su record uses (round16 #70 follow-up). A function
+ * pulled in from a sibling TU resolves through mergeDumpCalls' shared map.
+ */
+function collectFunctionNames(dump: string, into: Map<string, string>): void {
+  for (const line of dump.split(/\r?\n/)) {
+    if (!line.startsWith(FUNC_HEADER_MARK)) continue;
+    const { demangled, mangled } = headerParts(line.slice(FUNC_HEADER_MARK.length));
+    if (mangled) into.set(mangled, demangled);
+  }
+}
+
+/** demangled NAME from `<function_decl 052c0400 operator new>` on a call
+ * line (GCC writes the short name after the node address) */
+const FUNCTION_DECL_RE = /<function_decl\s+\S+\s+([^<>]+?)\s*>/;
+
+function calleeFromLine(line: string, functionNames?: Map<string, string>): string | undefined {
+  const first = line.indexOf(QUOTE);
+  let quoted: string | undefined;
+  if (first !== -1) {
+    const last = line.indexOf(QUOTE, first + 1);
+    if (last !== -1) quoted = unquote(line.slice(first, last + 1));
+  }
+  // the mangled spelling resolves to the qualified demangled name the
+  // function's own header uses (`_ZN2NS1G1mEi` → `NS::G::m`); prefer it
+  // over the SHORT <function_decl> name (round16 #70 follow-up)
+  if (quoted !== undefined && functionNames) {
+    const qualified = functionNames.get(quoted);
+    if (qualified) return qualified;
+  }
+  const decl = FUNCTION_DECL_RE.exec(line);
+  if (decl) {
+    const name = decl[1].trim();
+    if (name) return name;
+  }
+  return quoted;
+}
+
+/** Parse several expand dumps as ONE call graph — the shared `seen` set
+ * keeps the dedupe effective across translation units (round16 #69), and
+ * the name map spans every dump so a callee defined in a sibling TU still
+ * gets its qualified name (round16 #70 follow-up). */
+export function mergeDumpCalls(dumps: readonly string[]): CallEdge[] {
+  const seen = new Set<string>();
+  const names = new Map<string, string>();
+  for (const dump of dumps) collectFunctionNames(dump, names);
+  const calls: CallEdge[] = [];
+  for (const dump of dumps) {
+    for (const edge of parseDumpCalls(dump, seen, names)) calls.push(edge);
   }
   return calls;
 }

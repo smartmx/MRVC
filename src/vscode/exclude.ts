@@ -38,17 +38,17 @@ export async function excludeFromBuild(store: ProjectStore, node?: TreeNode): Pr
     vscode.window.showErrorMessage(translate('excludeApplies'));
     return;
   }
-  if (isLogicExcluded(t.proj.cproject, t.logic)) {
-    vscode.window.showInformationMessage(translate('alreadyExcluded', t.label));
-    return;
-  }
   try {
-    // fresh-load .cproject before the read-modify-write: the store's cached
-    // model can be stale when the file changed since the last watcher event
-    // (MRS2 had it open, an external editor saved it) — writing the cached
-    // snapshot would clobber those edits. Same discipline as the property
-    // page and the sync page.
+    // ONE fresh load feeds BOTH the pre-check and the write (round16 P3
+    // #59): the pre-check used to read the store's cached model while the
+    // write re-read the file, so an .cproject changed externally since the
+    // last watcher event (SMB can lag seconds) produced a false "already
+    // excluded" and silently skipped the write the user asked for.
     const cp = Cproject.load(t.proj.root);
+    if (isLogicExcluded(cp, t.logic)) {
+      vscode.window.showInformationMessage(translate('alreadyExcluded', t.label));
+      return;
+    }
     cp.excludeResource(t.logic);
     cp.save();
   } catch (e) {
@@ -64,13 +64,14 @@ export async function includeFromBuild(store: ProjectStore, node?: TreeNode): Pr
     vscode.window.showErrorMessage(translate('includeApplies'));
     return;
   }
-  if (!isLogicExcluded(t.proj.cproject, t.logic)) {
-    vscode.window.showInformationMessage(translate('notExcluded', t.label));
-    return;
-  }
   try {
-    // fresh-load for the same reason as excludeFromBuild (no lost updates)
+    // fresh load for the same reason as excludeFromBuild — and the SAME
+    // snapshot decides "not excluded" and performs the write (round16 P3 #59)
     const cp = Cproject.load(t.proj.root);
+    if (!isLogicExcluded(cp, t.logic)) {
+      vscode.window.showInformationMessage(translate('notExcluded', t.label));
+      return;
+    }
     cp.includeResource(t.logic);
     cp.save();
   } catch (e) {

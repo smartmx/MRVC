@@ -9,7 +9,18 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
-import { applyMcpExport, compareVersions, isInsideDir, McpExportInstallPaths, mcpClientConfig, MCP_SERVER_FILE, planMcpExport, resolveMcpExportDest } from '../core/mcpExport';
+import {
+  applyMcpExport,
+  compareVersions,
+  isInsideDir,
+  McpExportApplyResult,
+  McpExportConsent,
+  McpExportInstallPaths,
+  mcpClientConfig,
+  MCP_SERVER_FILE,
+  planMcpExport,
+  resolveMcpExportDest,
+} from '../core/mcpExport';
 import { t } from '../core/i18n';
 
 /** globalState key: the folder of the last export (re-offered next time) */
@@ -60,36 +71,72 @@ export async function exportMcpServerCmd(context: vscode.ExtensionContext): Prom
     void vscode.window.showErrorMessage(t('mcpExportInsideExt'));
     return;
   }
+  // Confirmations gathered HERE are advisory: another window may change the
+  // destination before this export takes its lock. The core re-checks the
+  // marker version and the foreign flag INSIDE the lock and returns a
+  // structured confirmation request when they moved; this layer re-confirms
+  // with the user and retries (round16 P3 #38), so an old window can never
+  // silently overwrite a newer export.
+  const consent: McpExportConsent = {};
   if (dest.mode === 'foreign') {
     const yes = await vscode.window.showWarningMessage(t('mcpExportForeign', dest.dir), { modal: true }, t('overwrite'));
     if (yes !== t('overwrite')) return;
+    consent.foreign = true;
   }
   // the marker carries the version of the export it belongs to (0.3.7,
   // user request): the message can name the old→new step, and a DOWNGRADE —
   // the copy is NEWER than this extension, which means the extension was
   // rolled back — is the one overwrite that asks first
-  const prev = dest.mode === 'update' ? dest.version : undefined;
+  let prev = dest.mode === 'update' ? dest.version : undefined;
   if (prev && compareVersions(prev, plan.version) > 0) {
     const yes = await vscode.window.showWarningMessage(t('mcpExportDowngrade', dest.dir, prev, plan.version), { modal: true }, t('overwrite'));
     if (yes !== t('overwrite')) return;
+    consent.downgradeVersion = prev;
   }
 
-  let result;
+  let result: McpExportApplyResult | undefined;
   try {
-    result = applyMcpExport(plan, dest.dir);
+    for (let attempt = 0; ; attempt++) {
+      result = applyMcpExport(plan, dest.dir, consent);
+      const need = result.confirmationRequired;
+      if (!need) break;
+      if (attempt >= 2) {
+        // the destination kept changing under other windows — refuse rather
+        // than overwrite something the user never saw
+        void vscode.window.showErrorMessage(t('mcpExportFailed', 'the export destination kept changing while the export was being prepared — retry'));
+        return;
+      }
+      if (need.kind === 'foreign') {
+        const yes = await vscode.window.showWarningMessage(t('mcpExportForeign', dest.dir), { modal: true }, t('overwrite'));
+        if (yes !== t('overwrite')) return;
+        consent.foreign = true;
+      } else {
+        const yes = await vscode.window.showWarningMessage(t('mcpExportDowngrade', dest.dir, need.version ?? '', plan.version), { modal: true }, t('overwrite'));
+        if (yes !== t('overwrite')) return;
+        prev = need.version;
+        consent.downgradeVersion = need.version;
+      }
+    }
   } catch (e) {
     void vscode.window.showErrorMessage(t('mcpExportFailed', e instanceof Error ? e.message : String(e)));
     return;
   }
+  if (!result) return; // unreachable: the loop either breaks with a result or returns
   void context.globalState.update(LAST_DEST, dest.dir);
+  if (result.legacyUntrackedSkillFiles?.length) {
+    void vscode.window.showWarningMessage(t('mcpExportLegacySkills', result.legacyUntrackedSkillFiles.join(', ')));
+  }
 
   const serverPath = path.join(dest.dir, MCP_SERVER_FILE);
+  // prefer the version the marker held INSIDE the lock: an old window's
+  // pre-check may have seen an older one than the export actually replaced
+  const shownPrev = result.previousVersion ?? prev;
   const text =
     result.written === 0
       ? t('mcpExportSame', serverPath, plan.version)
-      : prev && prev !== plan.version
-        ? t('mcpExportUpgrade', serverPath, prev, plan.version, result.written)
-        : dest.mode === 'update'
+      : shownPrev && shownPrev !== plan.version
+        ? t('mcpExportUpgrade', serverPath, shownPrev, plan.version, result.written)
+        : result.previousVersion !== undefined || dest.mode === 'update'
           ? t('mcpExportUpdated', serverPath, plan.version, result.written)
           : t('mcpExported', serverPath);
   const action = await vscode.window.showInformationMessage(text, t('mcpExportCopyConfig'), t('cmakeOpenFolder'));

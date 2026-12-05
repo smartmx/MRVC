@@ -6,6 +6,7 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { createHash } from 'crypto';
 import { Cproject } from './cproject';
 import { toPosix } from './macros';
 import { listRemovedResources, unscannableLinkedTarget, readProjectFile, assertSafeLinkTarget } from './projectFile';
@@ -288,21 +289,30 @@ export function scanSources(cp: Cproject, opts?: { includeExcluded?: boolean }):
   // matching MRS2 marker semantics where the linked folder is scanned under
   // its link name and the physical path yields to it (round1 P2).
   const seenPhysical = new Map<string, { dir: string; logicName: string }>();
+  // per-logic-dir folded names: O(1) replacement for the old O(n²) arr.some
+  // scan of the result array (round16 perf P1; a flat dir with thousands of
+  // files was quadratic)
+  const seenNames = new Map<string, Set<string>>();
   let inLinkedWalk = false;
-  const physicalKey = (fullpath: string): string => {
-    try {
-      return fold(fs.realpathSync.native(fullpath));
-    } catch {
-      return fold(toPosix(fullpath));
-    }
+  const isRemovedFile = (logicName: string): boolean => {
+    const f = fold(toPosix(logicName));
+    // exact file filters, plus the self-match of a FOLDER filter whose name
+    // collides with a file on disk (a removed folder `X.c` later recreated
+    // as a file): O(1), no per-file prefix walk — subtrees stay pruned by
+    // walk()'s skipSubtree
+    return removedExact.has(f) || removedDirPrefixes.has(f + '/');
   };
 
-  const addFile = (logicName: string, fullpath: string) => {
+  const addFile = (logicName: string, fullpath: string, physical: string) => {
     const l = toPosix(logicName);
-    if (isRemoved(l)) return; // logically removed (filteredResources)
-    const realKey = physicalKey(fullpath);
+    // file-level removals are exact entries only: a removed FOLDER prunes its
+    // whole subtree in walk() via skipSubtree, so a per-file prefix scan here
+    // duplicated that work for every file (round16 perf P1)
+    if (isRemovedFile(l)) return;
+    const realKey = physical;
     const dir = path.posix.dirname(l);
     const key = dir === '.' ? '' : dir;
+    const foldedName = fold(l);
     const prev = seenPhysical.get(realKey);
     if (prev && inLinkedWalk) {
       // a linked folder re-covers a physical file first seen under another
@@ -314,6 +324,11 @@ export function scanSources(cp: Cproject, opts?: { includeExcluded?: boolean }):
         if (idx >= 0) oldArr.splice(idx, 1);
         if (!oldArr.length) result.delete(prev.dir);
       }
+      const oldNames = seenNames.get(prev.dir);
+      if (oldNames) {
+        oldNames.delete(fold(prev.logicName));
+        if (!oldNames.size) seenNames.delete(prev.dir);
+      }
       seenPhysical.set(realKey, { dir: key, logicName: l });
     } else if (prev && !inLinkedWalk) {
       // root walk re-encounter (case-variant spelling of the same dir) —
@@ -324,11 +339,17 @@ export function scanSources(cp: Cproject, opts?: { includeExcluded?: boolean }):
     }
     if (!result.has(key)) result.set(key, []);
     const arr = result.get(key)!;
+    let names = seenNames.get(key);
+    if (!names) {
+      names = new Set();
+      seenNames.set(key, names);
+    }
     // dedupe folded (win32): a hand-written .cproject may spell a real
     // folder's named entry with different case than the disk — the root
     // walk and the entry walk then produce both spellings of the same
     // file, which compiled twice and broke the link with duplicate symbols
-    if (arr.some((f) => fold(f.logicName) === fold(l))) return;
+    if (names.has(foldedName)) return;
+    names.add(foldedName);
     arr.push({
       logicName: l,
       fullpath: toPosix(fullpath),
@@ -346,8 +367,13 @@ export function scanSources(cp: Cproject, opts?: { includeExcluded?: boolean }):
     }
   }
 
+  // excluding tokens are folded ONCE per walk instead of per directory entry
+  // (round16 perf P1), and realpath is resolved once per DIRECTORY (see walk)
+  const realDirCache = new Map<string, string>();
+  const logicBasesF = logicBases.map(([base, toks]) => ({ base, baseF: fold(base), toksF: foldTokens(toks) }));
+
   // 1. real project tree (root entry tokens apply project-wide)
-  walk(cp.projectRoot, cp.projectRoot, '', rootTokens, configNames, isCpp, addFile, logicBases, includeExcluded, scanErrors, isRemoved);
+  walk(cp.projectRoot, cp.projectRoot, '', foldTokens(rootTokens), configNames, isCpp, addFile, logicBasesF, includeExcluded, scanErrors, isRemoved, realDirCache);
 
   // 1.5 real-folder named entries re-scan their subtree: a root entry that
   // excludes the folder (CH32V307 RT-Thread excludes 'Core') relies on the
@@ -378,7 +404,7 @@ export function scanSources(cp: Cproject, opts?: { includeExcluded?: boolean }):
     // unreadable directories (round26 follow-up)
     if (configNames.has(fold(segs[0]))) continue;
     if (isRemoved(base)) continue;
-    walk(dir, dir, base, entry.excluding, new Set<string>(), isCpp, addFile, [], includeExcluded, scanErrors, isRemoved);
+    walk(dir, dir, base, foldTokens(entry.excluding), new Set<string>(), isCpp, addFile, [], includeExcluded, scanErrors, isRemoved, realDirCache);
   }
 
   // 2. linked folders, always scanned (MRS scans basic.linkedFolders)
@@ -412,7 +438,7 @@ export function scanSources(cp: Cproject, opts?: { includeExcluded?: boolean }):
       }
     }
     const tokens = [...rootTokens.filter((t) => !(fold(t) === fold(name) && named.has(fold(name)))), ...linkedTokens];
-    walk(target, target, name, tokens, linkedOutputNames(target), isCpp, addFile, [], includeExcluded, scanErrors, isRemoved);
+    walk(target, target, name, foldTokens(tokens), linkedOutputNames(target), isCpp, addFile, [], includeExcluded, scanErrors, isRemoved, realDirCache);
   }
   inLinkedWalk = false;
 
@@ -434,18 +460,22 @@ function walk(
   fsRoot: string,
   dir: string,
   logicPrefix: string,
-  excluded: string[],
+  /** excluding tokens, ALREADY folded by the caller */
+  excludedF: string[],
   configNames: Set<string>,
   isCpp: boolean,
-  add: (logicName: string, fullpath: string) => void,
-  logicBases: Array<[string, string[]]> = [],
+  add: (logicName: string, fullpath: string, physical: string) => void,
+  /** named-entry token bases: raw base (for slicing), folded base, folded tokens */
+  logicBasesF: Array<{ base: string; baseF: string; toksF: string[] }> = [],
   includeExcluded = false,
   errors: Array<{ dir: string; message: string }> = [],
   /** when the DIRECTORY's logic path is logically removed (filteredResources)
    *  the recursion is skipped entirely — add() would drop its files anyway,
    *  but descending would still surface unreadable directories under the
    *  removed tree as scan failures (round26 Low) */
-  skipSubtree?: (logic: string) => boolean
+  skipSubtree?: (logic: string) => boolean,
+  /** directory -> canonical realpath, shared by every walk of one scan */
+  realDirCache: Map<string, string> = new Map()
 ): void {
   let entries: fs.Dirent[];
   try {
@@ -453,6 +483,19 @@ function walk(
   } catch (e) {
     errors.push({ dir, message: e instanceof Error ? e.message : String(e) });
     return;
+  }
+  // One realpath per DIRECTORY (round16 perf P1): walk() only hands regular
+  // files to add() — Dirent reports symlinked files and junctioned directories
+  // as links, so they never enter the tree — and for a regular file
+  // realpath(dir)/name is exactly what the old per-file realpath returned.
+  let realDir = realDirCache.get(dir);
+  if (realDir === undefined) {
+    try {
+      realDir = fs.realpathSync.native(dir);
+    } catch {
+      realDir = '';
+    }
+    realDirCache.set(dir, realDir);
   }
   for (const ent of entries) {
     const full = path.join(dir, ent.name);
@@ -463,10 +506,12 @@ function walk(
     // token may spell a project path, StdPeriphDriver/CH58x_usbhostClass.c
     // CH587 EVT style); a named entry's tokens apply below THAT folder (a
     // linked folder's tokens are relative to the link's own root)
-    let excludedHere = isExcluded(relPosix, excluded) || isExcluded(logic, excluded);
+    const relF = fold(relPosix);
+    const logicF = fold(logic);
+    let excludedHere = isExcludedFolded(relF, excludedF) || isExcludedFolded(logicF, excludedF);
     if (!excludedHere) {
-      for (const [base, toks] of logicBases) {
-        if (fold(logic + '/').startsWith(fold(base)) && isExcluded(logic.slice(base.length), toks)) {
+      for (const b of logicBasesF) {
+        if ((logicF + '/').startsWith(b.baseF) && isExcludedFolded(fold(logic.slice(b.base.length)), b.toksF)) {
           excludedHere = true;
           break;
         }
@@ -479,14 +524,17 @@ function walk(
       // `User/obj` or `Lib/Vendor/obj`) must remain scannable.
       if (ent.name.startsWith('.') || SKIP_DIRS.has(ent.name) || (dir === fsRoot && configNames.has(fold(ent.name)))) continue;
       if (skipSubtree?.(logic)) continue; // logically removed — do not descend
-      walk(fsRoot, full, logic, excluded, configNames, isCpp, add, logicBases, includeExcluded, errors, skipSubtree);
+      walk(fsRoot, full, logic, excludedF, configNames, isCpp, add, logicBasesF, includeExcluded, errors, skipSubtree, realDirCache);
     } else if (ent.isFile()) {
       const cl = classifySourceExt(ent.name);
       if (!cl) continue;
       // a plain C project has no C++ tool: cpp-kind files are not part of
       // its build (same as the old c/s/S list for isCpp=false)
       if (!isCpp && cl.kind === 'cpp') continue;
-      add(logic, full);
+      // the physical dedupe key: canonical DIRECTORY + the on-disk name;
+      // fall back to the logical path when the directory realpath failed
+      const physical = realDir ? fold(path.join(realDir, ent.name)) : fold(toPosix(full));
+      add(logic, full, physical);
     }
   }
 }
@@ -537,6 +585,26 @@ function isExcluded(relPosix: string, tokens: string[]): boolean {
   return false;
 }
 
+/** fold excluding tokens once per walk instead of once per directory entry
+ *  (round16 perf P1; empty tokens are dropped exactly like isExcluded does) */
+function foldTokens(tokens: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const t of tokens) {
+    const f = fold(t);
+    if (f) out.push(f);
+  }
+  return out;
+}
+
+/** isExcluded against an already-folded haystack and token list — the walk
+ *  fast path; the matching rule is byte-identical to isExcluded */
+function isExcludedFolded(hay: string, tokens: readonly string[]): boolean {
+  for (const tok of tokens) {
+    if (hay === tok || hay.startsWith(tok + '/')) return true;
+  }
+  return false;
+}
+
 export interface ExclusionTokens {
   /** tokens from the root entry (name=""), project-root relative */
   rootTokens: string[];
@@ -561,11 +629,29 @@ export function exclusionTokens(cp: Cproject): ExclusionTokens {
 
 /** Configuration output directory names of a linked folder when its target
  *  is itself a CDT/MRS project root (has a parseable `.cproject`, regardless
- *  of `.wvproj`); plain non-project linked directories return an empty set. */
+ *  of `.wvproj`); plain non-project linked directories return an empty set.
+ *  Cached by target + the .cproject CONTENT hash (round16 perf P1): one Build
+ *  scans the tree once now, and isOutputDirLogicPath re-checks the same link
+ *  — a full Cproject.load (project read + XML + implicit-link existsSync
+ *  storm) must not run per check. Hashing the few-KB file is far cheaper than
+ *  loading it, and unlike mtime+size it cannot go stale on FAT/SMB or on a
+ *  timestamp-preserving copy. Only the <cconfiguration> names are used. */
+const LINKED_OUTPUT_CACHE = new Map<string, Set<string>>();
 function linkedOutputNames(target: string): Set<string> {
-  if (!fs.existsSync(path.join(target, '.cproject'))) return new Set<string>();
+  let raw: string;
   try {
-    return new Set(Cproject.load(target, { repairProject: false }).configurationNames.map((n) => fold(n)));
+    raw = fs.readFileSync(path.join(target, '.cproject'), 'utf-8');
+  } catch {
+    return new Set<string>();
+  }
+  const key = `${fold(path.resolve(target))}|${createHash('sha256').update(raw).digest('hex')}`;
+  const cached = LINKED_OUTPUT_CACHE.get(key);
+  if (cached) return cached;
+  try {
+    const names = new Set(Cproject.configurationNamesFromSource(raw).map((n) => fold(n)));
+    if (LINKED_OUTPUT_CACHE.size >= 64) LINKED_OUTPUT_CACHE.clear();
+    LINKED_OUTPUT_CACHE.set(key, names);
+    return names;
   } catch {
     return new Set<string>();
   }
@@ -602,6 +688,14 @@ export function isOutputDirLogicPath(cp: Cproject, logic: string): boolean {
  * at their link name) be skipped by scanSources? Mirrors the token
  * application in scanSources/walk exactly — used by the UI to show and
  * toggle the Exclude From Build state.
+ *
+ * Real-folder named sourceEntries are a UNION: every entry whose folder
+ * contains the path walks that subtree again with ONLY its own tokens, so a
+ * file stays excluded only when EVERY covering entry excludes it (an outer
+ * entry with no matching token re-includes what a nested entry excludes —
+ * verified against scanSources). The old model only looked at the FIRST
+ * path segment, so a nested entry like "src/foo" was never consulted and
+ * the tree showed "included" for a file the build skips (round16 P3-24).
  */
 export function isLogicExcluded(cp: Cproject, logic: string): boolean {
   const { rootTokens, dirTokens } = exclusionTokens(cp);
@@ -639,14 +733,52 @@ export function isLogicExcluded(cp: Cproject, logic: string): boolean {
     const tokens = [...rootTokens.filter((t) => fold(t) !== fold(top)), ...dirTokensFor(top)];
     return isExcluded(rel, tokens) || isExcluded(logic, tokens);
   }
-  if (named.has(fold(top)) && fs.existsSync(path.join(cp.projectRoot, top))) {
-    // real folder with its own named entry: the root walk prunes the folder
-    // (its root token is a marker) and the entry walk re-scans it with only
-    // the entry's own tokens, so those are all that decide inside the folder
-    const toks = dirTokensFor(top);
-    return isExcluded(rel, toks) || isExcluded(logic, toks);
+
+  const logicSegs = logic.split('/');
+  // the real-folder entries scanSources actually re-walks (step 1.5): named,
+  // existing on disk, and not a linked folder (links have their own walk)
+  const realEntries: Array<{ segs: string[]; tokens: string[] }> = [];
+  for (const entry of cp.sourceEntries) {
+    if (entry.name === '' || cp.linkedFolders.has(entry.name)) continue;
+    if (!fs.existsSync(path.join(cp.projectRoot, entry.name))) continue;
+    realEntries.push({ segs: entry.name.split('/'), tokens: dirTokensFor(entry.name) });
   }
-  return isExcluded(logic, rootTokens);
+  const coverings = realEntries.filter(
+    (e) => e.segs.length <= logicSegs.length && e.segs.every((s, i) => fold(s) === fold(logicSegs[i]))
+  );
+  // Emulate the scanner exactly (round16 follow-up): the ROOT walk adds every
+  // file unless a root token or a real entry's folder-relative token prunes
+  // its subtree; a named entry's own walk can only ADD files under an
+  // otherwise-pruned subtree. So a file the root walk keeps is part of the
+  // build no matter what a named entry excludes, and a file the root walk
+  // prunes is part of it only when some covering entry re-adds it.
+  let rootPruned = false;
+  for (let i = 1; i <= logicSegs.length && !rootPruned; i++) {
+    if (isExcluded(logicSegs.slice(0, i).join('/'), rootTokens)) rootPruned = true;
+  }
+  for (const e of realEntries) {
+    if (rootPruned) break;
+    if (e.segs.length > logicSegs.length || !e.segs.every((s, i) => fold(s) === fold(logicSegs[i]))) continue;
+    const below = logicSegs.slice(e.segs.length);
+    for (let i = 1; i <= below.length; i++) {
+      if (isExcluded(below.slice(0, i).join('/'), e.tokens)) {
+        rootPruned = true;
+        break;
+      }
+    }
+  }
+  if (!rootPruned) return false; // the root walk keeps it — the build compiles it
+  if (!coverings.length) return true;
+  // excluded only when EVERY covering entry's walk also skips the file; a
+  // walk tests the entry-relative path and the project-relative logic path
+  return coverings.every((e) => {
+    for (let i = 1; i <= logicSegs.length - e.segs.length; i++) {
+      const relPrefix = logicSegs.slice(e.segs.length, e.segs.length + i).join('/');
+      const fullPrefix = logicSegs.slice(0, e.segs.length + i).join('/');
+      if (isExcluded(relPrefix, e.tokens) || isExcluded(fullPrefix, e.tokens)) return true;
+    }
+    return false;
+  });
 }
 
 /**
@@ -662,6 +794,21 @@ export function exclusionFsPaths(cp: Cproject, projectRoot: string): string[] {
   const out: string[] = [];
   const bare: string[] = [];
   const named = namedEntryNames(cp);
+  /** a root-entry token whose path lies under a real named sourceEntry is
+   *  only a "don't double-scan" marker: that entry's walk re-includes the
+   *  subtree with its own tokens alone (round16 P3-25). Links are NOT
+   *  markers — the linked walk still applies root tokens. */
+  const coveredByRealEntry = (segs: string[]): boolean => {
+    for (const entry of cp.sourceEntries) {
+      if (entry.name === '') continue;
+      const es = entry.name.split('/');
+      if (es.length > segs.length) continue;
+      if (findLink(cp, entry.name)) continue;
+      if (!es.every((s, i) => fold(s) === fold(segs[i]))) continue;
+      if (fs.existsSync(path.join(projectRoot, entry.name))) return true;
+    }
+    return false;
+  };
   for (const entry of cp.sourceEntries) {
     for (const tok of entry.excluding) {
       const segs = tok.split('/');
@@ -675,6 +822,8 @@ export function exclusionFsPaths(cp: Cproject, projectRoot: string): string[] {
           out.push(segs.length === 1 ? linkLoc : path.join(linkLoc, ...segs.slice(1)));
         } else if (segs.length === 1 && named.has(fold(segs[0]))) {
           continue; // marker: a named sourceEntry re-includes this folder
+        } else if (coveredByRealEntry(segs)) {
+          continue; // marker under a (possibly deeper) real named entry
         } else {
           out.push(path.join(projectRoot, ...segs));
           if (segs.length === 1) bare.push(tok); // may also name linked content

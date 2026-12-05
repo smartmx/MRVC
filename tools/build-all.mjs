@@ -13,13 +13,27 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { spawnSync } from 'child_process';
+import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-const root = process.argv[2] ?? 'F:/CH585/EVT/V1_2/EXAM';
+// NEVER default to a real tree: this tool rewrites obj/ in place. Always
+// require an explicit CLI path pointing at an isolated copy.
+const root = process.argv[2];
+if (!root) {
+  console.error('usage: node tools/build-all.mjs <EXAM root of an ISOLATED copy> [concurrency]');
+  process.exit(2);
+}
+if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+  console.error(`[build-all] root is not an existing directory: ${root}`);
+  process.exit(2);
+}
 const concurrency = Number(process.argv[3] ?? 3);
+if (!Number.isInteger(concurrency) || concurrency <= 0) {
+  console.error(`[build-all] concurrency must be a positive integer, got: ${process.argv[3]}`);
+  process.exit(2);
+}
 
 const projects = [];
 (function walk(dir, depth) {
@@ -40,25 +54,49 @@ const projects = [];
 })(root, 0);
 
 console.log(`[build-all] ${projects.length} projects under ${root}, concurrency ${concurrency}`);
+if (projects.length === 0) {
+  console.error(`[build-all] no projects found under ${root} — zero projects is NOT a pass`);
+  process.exit(2);
+}
 
 const results = [];
 let index = 0;
 
 function runOne(dir) {
-  const r = spawnSync(process.execPath, [path.join(here, 'build-test.mjs'), dir], {
-    encoding: 'utf-8',
-    timeout: 300000,
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [path.join(here, 'build-test.mjs'), dir], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let combined = '';
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill('SIGTERM'); } catch {}
+    }, 300000);
+    child.stdout.on('data', (chunk) => { combined += chunk.toString('utf-8'); });
+    child.stderr.on('data', (chunk) => { combined += chunk.toString('utf-8'); });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      resolve({ dir, code: -1, elf: '', err: String(e.message || e).slice(0, 300) });
+    });
+    child.on('close', (status) => {
+      clearTimeout(timer);
+      const code = timedOut ? -1 : (status ?? -1);
+      const out = combined.split(/\r?\n/);
+      const elf = out.find((l) => l.startsWith('[product]') && l.includes('.elf')) ?? '';
+      const err = timedOut
+        ? 'timeout after 300s'
+        : (out.find((l) => /rror/i.test(l)) ?? out.filter((l) => l.trim()).slice(-2).join(' | '));
+      resolve({ dir, code, elf, err: code === 0 ? '' : err.slice(0, 300) });
+    });
   });
-  const out = ((r.stdout ?? '') + (r.stderr ?? '')).split(/\r?\n/);
-  const elf = out.find((l) => l.startsWith('[product]') && l.includes('.elf')) ?? '';
-  const err = out.find((l) => /rror/i.test(l)) ?? out.filter((l) => l.trim()).slice(-2).join(' | ');
-  return { dir, code: r.status ?? -1, elf, err: r.status === 0 ? '' : err.slice(0, 300) };
 }
 
 async function worker() {
   while (index < projects.length) {
     const dir = projects[index++];
-    const res = runOne(dir);
+    const res = await runOne(dir);
     results.push(res);
     console.log(`${res.code === 0 ? 'OK  ' : 'FAIL'} ${path.relative(root, dir).replace(/\\/g, '/')}  ${res.code === 0 ? res.elf.replace('[product] ', '') : res.err}`);
   }
@@ -66,6 +104,10 @@ async function worker() {
 
 await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
+if (results.length !== projects.length) {
+  console.error(`[build-all] expected ${projects.length} build results, got ${results.length}`);
+  process.exit(2);
+}
 const failed = results.filter((r) => r.code !== 0);
 console.log(`\n[build-all] ${results.length - failed.length}/${results.length} projects built OK`);
 if (failed.length) {

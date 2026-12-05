@@ -1,13 +1,14 @@
 /* Round-trip tests for config write-back and linked folders (scratch copies). */
 const path = require('path');
 const fs = require('fs');
+const testEnv = require('./test-env.js');
 const { Cproject } = require('../out/core/cproject.js');
 const { addLinkedFolder, removeLinkedFolder, readProjectFile, setCppNature, hasLegacyCppNature } = require('../out/core/projectFile.js');
 const { setProjectCpp, migrateLegacyCppNature } = require('../out/core/projectType.js');
 
 const scratch = path.join(__dirname, '..', '.scratch', 'roundtrip');
-// real EVT tree: prefer the local TEST copy, fall back to the F:/ layout
-const LED_PROJ = ['E:/Projects/MRS_VSCODE/TEST/CH585EVT/EXAM/LED', 'F:/CH585/EVT/V1_2/EXAM/LED', 'E:/WORK/CH585/V1_7/EXAM/LED'].find((r) => fs.existsSync(r));
+// real EVT tree resolved through the shared environment contract
+const LED_PROJ = testEnv.evtProject('CH585', 'LED');
 if (!LED_PROJ) {
   console.log('SKIP: LED project not found (no real EVT tree)');
   process.exit(0);
@@ -74,7 +75,12 @@ const link = addLinkedFolder(scratch, 'TestLink', target);
 check('link created', !!link);
 const pf = readProjectFile(scratch);
 check('link parses back', pf.linkedResources.some((l) => l.name === 'TestLink' && l.location === path.normalize(target)));
-check('URI uses PARENT form', pf.linkedResources.find((l) => l.name === 'TestLink').locationUri.startsWith('PARENT-'));
+const crossDrive = path.isAbsolute(path.relative(scratch, target));
+const linkUri = pf.linkedResources.find((l) => l.name === 'TestLink').locationUri;
+check(
+  crossDrive ? 'URI uses file: form across drives' : 'URI uses PARENT form',
+  crossDrive ? linkUri.startsWith('file:') : linkUri.startsWith('PARENT-')
+);
 
 removeLinkedFolder(scratch, 'TestLink');
 check('link removed', !readProjectFile(scratch).linkedResources.some((l) => l.name === 'TestLink'));
@@ -455,8 +461,16 @@ check('outputPrefix read back from the linker tool', cp.outputPrefix === 'out_')
 check('prebuild survives reload', cp.prebuildStep === 'echo hello');
 check('artifactExtension survives reload', cp.artifactExtension === 'axf');
 genMakefiles2(cp, tcStub2);
-let mk = fs.readFileSync(path.join(scratch, 'obj', 'makefile'), 'utf8');
-check('makefile runs pre-build command', mk.includes('-echo hello'));
+// structural assertions: the generator writes MRS2's CRLF mix, so normalize
+// before matching (the byte-exact expectations live in the golden check)
+let mk = fs.readFileSync(path.join(scratch, 'obj', 'makefile'), 'utf8').replace(/\r\n/g, '\n');
+check(
+  'makefile runs pre-build via dedicated target before main-build without - prefix (round13 P2 #3)',
+  mk.includes('\t$(MAKE) --no-print-directory pre-build\n\t$(MAKE) --no-print-directory main-build') &&
+    mk.includes('\npre-build:\n\t-@echo pre note\n\techo hello\n') &&
+    !mk.includes('-echo hello') &&
+    mk.includes('.PHONY: all clean dependents pre-build main-build')
+);
 check('makefile runs post-build command', mk.includes('-python post.py'));
 check('makefile honours output prefix + custom extension', mk.includes('out_LED.axf') && !mk.includes('LED.elf'));
 cp.setBuildIdentity({ artifactType: 'staticLib' });
@@ -550,6 +564,44 @@ check('makefile switches to static-lib rule', mk.includes('out_LED.a: $(OBJS)'))
   fs.writeFileSync(path.join(prj, '.template'), template(''), 'utf-8');
   check('heal: empty target untouched', healTargetPath(prj, ownHex) === undefined);
   fs.rmSync(prj, { recursive: true, force: true });
+}
+
+// --- round13 P3 #16: bare ${project} macro resolves to projectRoot ---
+{
+  const { convertLogicToFullPath } = require('../out/core/macros.js');
+  const rootM = path.resolve(scratch, '..', 'macro-bare-root');
+  check('round13 P3 #16: bare ${project} resolves to projectRoot', convertLogicToFullPath(rootM, 'App', '${project}', new Map()) === rootM);
+  check('round13 P3 #16: ${project}/inc resolves under projectRoot', convertLogicToFullPath(rootM, 'App', '${project}/inc', new Map()) === path.join(rootM, 'inc'));
+}
+
+// --- round13 P3 #14: setProjectCpp rolls back / keeps .project untouched if .cproject save fails ---
+{
+  const { setProjectCpp } = require('../out/core/projectType.js');
+  const ptDir = path.join(scratch, '..', 'roundtrip-cpp-rollback');
+  fs.rmSync(ptDir, { recursive: true, force: true });
+  fs.mkdirSync(ptDir, { recursive: true });
+  const projXml = '<?xml version="1.0" encoding="UTF-8"?>\n<projectDescription>\n\t<name>PT</name>\n\t<natures>\n\t\t<nature>org.eclipse.cdt.core.cnature</nature>\n\t</natures>\n</projectDescription>\n';
+  const cpXml = '<?xml version="1.0" encoding="UTF-8"?>\n<cproject><cconfiguration id="x" name="obj"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="x" name="obj"><folderInfo><toolChain superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release"><tool id="c" name="GNU RISC-V Cross C Compiler" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.tool.c.compiler"/><tool id="cpp" name="GNU RISC-V Cross C++ Compiler" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.tool.cpp.compiler"/></toolChain></folderInfo></configuration></storageModule></cconfiguration></cproject>\n';
+  fs.writeFileSync(path.join(ptDir, '.project'), projXml, 'utf8');
+  fs.writeFileSync(path.join(ptDir, '.cproject'), cpXml, 'utf8');
+  const origWrite = fs.writeFileSync;
+  fs.writeFileSync = function (file, ...rest) {
+    if (String(file).endsWith('.cproject')) throw new Error('disk full simulated');
+    return origWrite.call(fs, file, ...rest);
+  };
+  let threw14 = false;
+  try {
+    setProjectCpp(ptDir, true);
+  } catch {
+    threw14 = true;
+  } finally {
+    fs.writeFileSync = origWrite;
+  }
+  check(
+    'round13 P3 #14: setProjectCpp failure leaves .project nature and .cproject untouched',
+    threw14 && fs.readFileSync(path.join(ptDir, '.project'), 'utf8') === projXml && fs.readFileSync(path.join(ptDir, '.cproject'), 'utf8') === cpXml
+  );
+  fs.rmSync(ptDir, { recursive: true, force: true });
 }
 
 console.log(failures ? `\n${failures} FAILURES` : '\nall round-trip checks passed');

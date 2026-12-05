@@ -69,6 +69,87 @@ const tc = require('../out/core/toolchain.js');
   check('call report: empty safe', a.callReport([]).includes('(no call edges found)'));
 }
 
+// ---------- 3b. C++ headers, demangled callees, cross-TU dedupe ----------
+// (round16 #68/#69/#70; fixtures copied from real GCC12 RISC-V expand dumps)
+{
+  const dumpA = [
+    ';; Function F::operator() (_ZN1FclEi, funcdef_no=5, decl_uid=1847, cgraph_uid=6, symbol_order=5)',
+    '\t(call (mem:SI (symbol_ref:SI ("_Z5twicei") [flags 0x3]  <function_decl 06e6b180 twice>) [0 twice S4 A32])',
+    '',
+    ';; Function F::operator int (_ZNK1FcviEv, funcdef_no=6, decl_uid=1850, cgraph_uid=7, symbol_order=6)',
+    '\t(call (mem:SI (symbol_ref:SI ("_Znwj") [flags 0x41]  <function_decl 06e40400 operator new>) [0 operator new S4 A32])',
+    '',
+    ';; Function operator new (_Znwj, funcdef_no=9, decl_uid=1914, cgraph_uid=10, symbol_order=10)',
+    '\t(call (mem:SI (symbol_ref:SI ("_ZdlPv") [flags 0x3]) [0 S4 A32]))',
+  ].join('\r\n');
+  const callsA = a.parseDumpCalls(dumpA);
+  check('dump: `F::operator()` caller keeps its parentheses', callsA.some((e) => e.caller === 'F::operator()' && e.callee === 'twice'), JSON.stringify(callsA));
+  check('dump: conversion-operator caller keeps the full name', callsA.some((e) => e.caller === 'F::operator int' && e.callee === 'operator new'), JSON.stringify(callsA));
+  check('dump: `operator new` caller keeps both words', callsA.some((e) => e.caller === 'operator new' && e.callee === '_ZdlPv'), JSON.stringify(callsA));
+  check('dump: distinct operator functions are no longer merged into one caller', new Set(callsA.map((e) => e.caller)).size === 3, JSON.stringify(callsA));
+
+  // member / conversion-operator callees: inside a section GCC prints only
+  // the SHORT demangled name in <function_decl> (`m`, `__conv_op`); the
+  // section header carries the qualified name, reached through the quoted
+  // mangled symbol (round16 #70 follow-up)
+  const memberDump = [
+    ';; Function main (main, funcdef_no=0, decl_uid=1, cgraph_uid=1, symbol_order=0)',
+    '\t(call (mem:SI (symbol_ref:SI ("_ZN2NS1G1mEi") [flags 0x3]  <function_decl 0662 m>) [0 m S4 A32])',
+    ';; Function NS::G::m (_ZN2NS1G1mEi, funcdef_no=1, decl_uid=2, cgraph_uid=2, symbol_order=1)',
+    '\t(call (mem:SI (symbol_ref:SI ("_ZNK1HcviEv") [flags 0x3]  <function_decl 0663 __conv_op>) [0 __conv_op S4 A32])',
+    ';; Function H::operator int (_ZNK1HcviEv, funcdef_no=2, decl_uid=3, cgraph_uid=3, symbol_order=2)',
+  ].join('\r\n');
+  const memberCalls = a.parseDumpCalls(memberDump);
+  check(
+    'dump: a member callee takes the QUALIFIED name from its defining section',
+    memberCalls.some((e) => e.caller === 'main' && e.callee === 'NS::G::m'),
+    JSON.stringify(memberCalls)
+  );
+  check(
+    'dump: a conversion-operator callee resolves through the mangled name',
+    memberCalls.some((e) => e.caller === 'NS::G::m' && e.callee === 'H::operator int'),
+    JSON.stringify(memberCalls)
+  );
+  // a callee defined in a SIBLING dump (mergeDumpCalls' shared name map)
+  const crossTu = a.mergeDumpCalls([
+    [';; Function main (main, funcid=1)', '\t(call (mem:SI (symbol_ref:SI ("_ZN2NS1G1mEi") [flags 0x3]  <function_decl 0662 m>) [0 m S4 A32])'].join('\n'),
+    [';; Function NS::G::m (_ZN2NS1G1mEi, funcdef_no=1, decl_uid=2)', '\t(call (mem:SI (symbol_ref:SI ("sink") [flags 0x3]) ()))'].join('\n'),
+  ]);
+  check(
+    'dump: mergeDumpCalls resolves a name defined in a sibling TU',
+    crossTu.some((e) => e.caller === 'main' && e.callee === 'NS::G::m'),
+    JSON.stringify(crossTu)
+  );
+
+  // no <function_decl> attribute on the call line: fall back to the quoted
+  // symbol_ref name
+  const fallback = a.parseDumpCalls(
+    [';; Function main (main, funcid=1)', '\t(call (mem:SI (symbol_ref:SI ("plain_sym") [flags 0x3]) ()))'].join('\n')
+  );
+  check('dump: quoted symbol is the fallback when function_decl is absent', fallback.some((e) => e.caller === 'main' && e.callee === 'plain_sym'), JSON.stringify(fallback));
+
+  // a static inline function is emitted into every TU that inlines it; the
+  // merged graph must count each caller+callee edge once
+  const tu = [
+    ';; Function outer (outer, funcdef_no=0, decl_uid=1, cgraph_uid=1, symbol_order=0)',
+    '\t(call (mem:SI (symbol_ref:SI ("_ZL6clampvi") [flags 0x3]  <function_decl 06e6b200 clampv>) [0 clampv S4 A32])',
+    ';; Function clampv (clampv, funcdef_no=1, decl_uid=2, cgraph_uid=2, symbol_order=1)',
+    '\t(call (mem:SI (symbol_ref:SI ("sink") [flags 0x3]  <function_decl 06e6b300 sink>) [0 sink S4 A32])',
+  ].join('\n');
+  const perDump = [...a.parseDumpCalls(tu), ...a.parseDumpCalls(tu)];
+  const merged = a.mergeDumpCalls([tu, tu]);
+  check('dump: independently parsed dumps double-count a cross-TU edge (fixture)', perDump.length === 4);
+  check(
+    'dump: mergeDumpCalls dedupes caller+callee across TUs',
+    merged.length === 2 && merged.every((e) => (e.caller === 'outer' && e.callee === 'clampv') || (e.caller === 'clampv' && e.callee === 'sink')),
+    JSON.stringify(merged)
+  );
+  const seen = new Set();
+  const first = a.parseDumpCalls(tu, seen);
+  const second = a.parseDumpCalls(tu, seen);
+  check('dump: a shared seen set suppresses already-emitted edges', first.length === 2 && second.length === 0);
+}
+
 // ---------- 4. analysis flags ----------
 check('flags: stack usage + rtl expand', JSON.stringify(a.analysisFlags()) === JSON.stringify(['-fstack-usage', '-fdump-rtl-expand']));
 

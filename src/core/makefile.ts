@@ -8,8 +8,9 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
+import { createHash } from 'crypto';
 import { ansiArtifactEncoding, decodeArtifact, encodeArtifact } from './platformEncoding';
-import { recordWrittenFiles } from './outputHistory';
+import { recordWrittenFilesWithHashes } from './outputHistory';
 import { analysisFlags } from './analysis';
 import { Cproject } from './cproject';
 import { LogicDirMap, dirGroups, extGroups, scanSources, assertScannableLinkedFolders } from './scan';
@@ -36,7 +37,104 @@ const HEADER = (tool: string) => RULE + `# ${tool}\n# Automatically-generated fi
 
 const POSIX = (p: string) => toPosix(p);
 /** escape spaces for make */
-const ESC = (p: string) => toPosix(p).replace(/\$/g, '$$$$').split(' ').join('\\ ');
+const ESC = (p: string) => toPosix(p).replace(/\$/g, '$$$$').replace(/#/g, '\\#').split(' ').join('\\ ');
+/** escape paths on the TARGET side of explicit make rules where `%` is a pattern wildcard */
+const ESC_RULE_TARGET = (p: string) => ESC(p).replace(/%/g, '\\%');
+
+/** GNU make function names — a reference to one of them executes code while
+ *  make reads the file. Used by the write-side guard (MCP option lists), which
+ *  must accept MRVC's own macro spellings (${workspace_loc:...}, ${ProjName})
+ *  but never let project data smuggle a function through. */
+const MAKE_FUNCTION_NAMES = new Set([
+  'shell', 'eval', 'call', 'foreach', 'if', 'or', 'and', 'wildcard', 'file',
+  'origin', 'flavor', 'abspath', 'realpath', 'guile', 'value', 'error',
+  'warning', 'info', 'let',
+]);
+
+/** Why a value that may legitimately contain MRVC macros cannot be stored at
+ *  all (round16 P2 #15, write side): it names a make FUNCTION, or carries a
+ *  make-escaped shell substitution that the recipe shell would execute.
+ *  Plain variable references and ${workspace_loc:...}/${ProjName} macros
+ *  pass. */
+export function makeFunctionCallProblem(s: string): string | undefined {
+  // A run of TWO OR MORE dollars before "(" is make's escape for a literal
+  // "$" followed by an opening parenthesis: make folds the pairs left to
+  // right, and a `$(` survives to the recipe's shell — command substitution.
+  // (`$$(cmd)` looks harmless at the make layer but executes `cmd` in sh;
+  // round16 follow-up.)
+  if (/\$\$+\(/.test(s)) {
+    return 'shell command substitution "$(...)" (make folds "$$" into "$" before the recipe shell)';
+  }
+  const re = /\$[({]\s*([A-Za-z_][A-Za-z0-9_-]*)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s)) !== null) {
+    if (MAKE_FUNCTION_NAMES.has(m[1].toLowerCase())) return `make function "${m[1]}"`;
+  }
+  return undefined;
+}
+
+/** number of `$` characters immediately before index `i` */
+function dollarsBefore(s: string, i: number): number {
+  let k = 0;
+  while (i - 1 - k >= 0 && s[i - 1 - k] === '$') k++;
+  return k;
+}
+
+/** make references that are safe to leave to make: automatic variables
+ *  written with parentheses (`$(@)`) and substitution references
+ *  (`$(VAR:.c=.o)`), in addition to plain variable names. */
+const MAKE_SAFE_REF = /^(?:[A-Za-z_][A-Za-z0-9_.-]*|[<@^*?])(?::[^)$]*)?$/;
+
+/**
+ * Explain why a value may not be written into a generated makefile, or
+ * undefined when it is safe (round16 P2 #15). Project data may reference
+ * plain make variables, automatic variables and substitution references, but
+ * every make FUNCTION — `$(shell …)`, `$(eval …)`, `$(call …)`,
+ * `$(foreach …)`, `$(file …)`, `$(wildcard …)`, … — executes while make reads
+ * the file or runs the recipe, i.e. project data would run commands at build
+ * time without any user action. Anything whose `$(…)`/`${…}` body is none of
+ * the safe forms is rejected by name.
+ *
+ * The dollar run BEFORE the parenthesis decides what make does (round16
+ * follow-up): make pairs `$$` left to right, so a reference exists only when
+ * an EVEN number of dollars precede it. `$$(…)`, `$$$$(…)` are literal for
+ * make — but the folded text still reaches the recipe's shell, where the
+ * remaining `$(` performs COMMAND SUBSTITUTION. In OPTION text (flags,
+ * paths) that is command execution from project data, so it is refused.
+ * Only a build-step SCRIPT (`mode.shellText`) may keep `$$(…)`: there it is
+ * the standard spelling for an intended shell substitution.
+ */
+export interface MakeTextMode {
+  /** the text is shell script inserted into a recipe (pre/post build step,
+   *  announce text): `$$(…)` stays allowed */
+  shellText?: boolean;
+}
+
+export function makeFunctionProblem(s: string, mode: MakeTextMode = {}): string | undefined {
+  const re = /\$[({]([^)}]*)[)}]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s)) !== null) {
+    const before = dollarsBefore(s, m.index);
+    if (before % 2 === 1) {
+      // the parenthesis is literal to make (a preceding `$$` pair); only a
+      // shell script may carry that as its own substitution. Resume INSIDE
+      // the opener: `$${a$(shell …)}` is an escaped brace followed by a REAL
+      // make reference, and the match above swallowed everything up to the
+      // first inner `)`/`}` — skipping just the opener (which strictly
+      // advances lastIndex) lets the nested reference be scanned and judged.
+      if (!mode.shellText && s[m.index + 1] === '(') {
+        return 'shell command substitution "$$(...)" (make folds "$$" into "$" before the recipe shell)';
+      }
+      re.lastIndex = m.index + 2;
+      continue;
+    }
+    if (MAKE_SAFE_REF.test(m[1])) continue;
+    const inner = m[1].trim();
+    const fn = inner.split(/[\s,]+/)[0];
+    return `make function or non-plain variable reference "${m[0]}"${fn && fn !== m[0] ? ` (${fn})` : ''}`;
+  }
+  return undefined;
+}
 
 /**
  * Escape a literal `$` for the makefile level, leaving make-syntax tokens
@@ -50,9 +148,118 @@ const ESC = (p: string) => toPosix(p).replace(/\$/g, '$$$$').split(' ').join('\\
  * names the .lst after `$@`, and doubling it to `$$@` makes the shell see
  * an empty `$@`, so every listing silently collapses onto a bare ".lst"
  * (and the bytes stop matching MRS2's single-$ output).
+ *
+ * Only PLAIN variable references survive (round16 P2 #15): a make function
+ * call in project data would be expanded by every build (dry-run included),
+ * so it is refused here with the offending token named.
+ *
+ * A bare user `$` (not part of any make token) is emitted as `\$$` (round16
+ * P3 #75): the recipe text keeps a single `$$` for make, which becomes
+ * `\$` for the sh that runs the recipe — the sh prints one literal `$`.
+ * Doubling it alone (`$$`) only got the dollar past make; the sh then
+ * expanded `$name` and silently truncated the path. A backslash directly
+ * before such a `$` cannot be represented through both layers and is
+ * refused with a readable error instead of producing a wrong path.
  */
 export function escapeMakeDollars(s: string): string {
-  return s.replace(/\$(?![<@^*?({])/g, '$$$$');
+  const problem = makeFunctionProblem(s);
+  if (problem) {
+    throw new Error(
+      `unsafe make option text: ${problem} — project data must not run make functions or shell command ` +
+        `substitutions at build time (only plain variable references like $(NAME) are allowed)`
+    );
+  }
+  if (/\\\$/.test(s)) {
+    throw new Error('unsafe make option text: a backslash directly before a literal "$" cannot be carried through ' +
+      'the make and shell layers — rename the path/option');
+  }
+  // The right make-level escape depends on the shell quoting around the
+  // value (round16 follow-up): inside single quotes the sh takes `$`
+  // literally, so only make needs its doubling (`$$`); anywhere else the
+  // sh would expand `$name`, so the value needs `\$$` (make emits `\$`,
+  // the sh prints one literal `$`). A `$$` pair the user already wrote is
+  // make's own escape and is left untouched.
+  let out = '';
+  let quote: '' | '"' | "'" = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '"' && quote !== "'") {
+      quote = quote === '"' ? '' : '"';
+      out += ch;
+      continue;
+    }
+    if (ch === "'" && quote !== '"') {
+      quote = quote === "'" ? '' : "'";
+      out += ch;
+      continue;
+    }
+    if (ch !== '$') {
+      out += ch;
+      continue;
+    }
+    const next = s[i + 1] ?? '';
+    if (next === '$') {
+      out += '$$';
+      i++;
+      continue;
+    }
+    if (/[<@^*?({]/.test(next)) {
+      out += ch; // make token / validated variable reference
+      continue;
+    }
+    out += quote === "'" ? '$$' : '\\$$';
+  }
+  return out;
+}
+
+/**
+ * Refuse make FUNCTION calls in build-step script text (round16 P2 #15). A
+ * pre/post-build step is a script by design — its `$` text is not dollar-
+ * escaped — but make expands the whole recipe when the target runs, so a
+ * `$(shell …)`/`$(eval …)` written in project data would execute with the
+ * user's privileges on every build (the dry-run `make -n` included). Plain
+ * variable references stay allowed; the offending token is named.
+ */
+function rejectMakeFunctionText(label: string, text: string): void {
+  const problem = makeFunctionProblem(text, { shellText: true });
+  if (!problem) return;
+  throw new Error(
+    `unsafe ${label}: ${problem} — build steps are inserted into the generated makefile's recipes, so a make ` +
+      `function would execute at build time; write plain shell text instead (a literal "$" for the shell ` +
+      `must be spelled "$$" for make)`
+  );
+}
+
+/**
+ * Emit a build-step script as one tab-indented recipe line per non-empty
+ * line (round16 P3 #74). The step text can carry newlines (a hand-edited or
+ * MRS-written `.cproject` stores them as `&#10;`), and the old single-line
+ * insertion left the later lines without a leading tab — `make` then failed
+ * with "missing separator". A single-line step is byte-identical to the old
+ * output. `ignoreErrors` keeps the `-` (ignore-error) recipe prefix the
+ * post-build step always had.
+ */
+function buildStepRecipeLines(step: string, ignoreErrors: boolean): string {
+  return step
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line) => `\t${ignoreErrors ? '-' : ''}${line}\n`)
+    .join('');
+}
+
+/** Announce text may carry newlines in an externally edited .cproject (the
+ *  properties page folds them). One echo per non-empty line keeps the
+ *  makefile parseable instead of emitting a tab-less continuation line
+ *  (round16 P3 #74 follow-up). */
+function announceRecipeLines(text: string | undefined, fallback: string): string {
+  const source = text && text.trim() ? text : fallback;
+  return source
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line) => `\t-@echo ${line}\n`)
+    .join('');
 }
 
 /** join a block: "VAR += \\\n a \\\n b \n\n" (last entry loses its backslash) */
@@ -74,6 +281,11 @@ export interface GenerateResult {
   files: string[];
   dirs: string[];
   sourceCount: number;
+  /** Every candidate output file this generation can produce — the exact set
+   *  `buildOutputFiles` derives from the same scan. The build paths reuse it
+   *  for the post-build output history instead of scanning the tree a second
+   *  time (round16 perf P1). */
+  outputs: string[];
 }
 
 /** Reject any write target that escapes the build directory. */
@@ -165,10 +377,49 @@ export function generateMakefiles(
   // F7 / Build All / Rebuild All parity with the MCP gate)
   assertScannableLinkedFolders(cp);
   const map: LogicDirMap = scanSources(cp);
+  // A `$` (or backtick) in a scanned source path cannot be carried through
+  // both the make and the shell layer: the recipe's "$@" / "$<" expansion
+  // hands the raw name to the sh, which command-substitutes `$(…)` and
+  // expands `$x` (round16 follow-up; the artifact identity guard covers
+  // targets, this covers source/linked paths). Refuse with the path named
+  // instead of compiling the wrong file or running a command at build time.
+  const unsafePath = (p: string): boolean => /[$`]/.test(p);
+  for (const [dir, files] of map) {
+    if (dir && unsafePath(dir)) {
+      throw new Error(`unsafe source directory "${dir}" — "$" and backticks cannot be carried through the build recipes; rename the folder`);
+    }
+    for (const f of files) {
+      if (unsafePath(f.logicName)) {
+        throw new Error(`unsafe source file "${f.logicName}" — "$" and backticks cannot be carried through the build recipes; rename the file`);
+      }
+    }
+  }
+  for (const name of cp.linkedFolders.keys()) {
+    if (unsafePath(name)) {
+      throw new Error(`unsafe linked folder name "${name}" — "$" and backticks cannot be carried through the build recipes; rename the link`);
+    }
+  }
   const dirsDesc = [...map.keys()].sort((a, b) => (a > b ? -1 : 1));
   const dirsAsc = [...map.keys()].sort((a, b) => (a > b ? 1 : -1));
 
   const target = cp.outputPrefix + cp.targetName;
+  const elfExtCheck = cp.artifactType === 'exe' ? cp.artifactExtension || 'elf' : 'a';
+  // `=` and `:` in a target turn makefile words into variable assignments /
+  // static-pattern rules: `a=b.elf` yields "recipe commences before first
+  // target", `a:b.elf` yields "target pattern contains no '%'" (round16 P2 #2
+  // / P3 #26). Existing/hand-edited .cproject files can carry them even when
+  // the property page and MCP now validate new input, so refuse generation
+  // with a readable error instead of writing a makefile make cannot parse.
+  if (/[\r\n\0\\/`$;&|'"<>=:]/.test(target) || /[\r\n\0\\/`$;&|'"<>#:%\s=]/.test(elfExtCheck)) {
+    throw new Error(
+      `unsafe build artifact identity (${target}.${elfExtCheck}) — cannot generate safe makefile: ` +
+        `the artifact name/output prefix must not contain CR, LF, NUL, a backslash, "/", a backtick, "$", ` +
+        `";", "&", "|", quotes, "<", ">", "=" or ":", and the artifact extension additionally rejects ` +
+        `"#", "%" and whitespace`
+    );
+  }
+  const mkTarget = ESC_RULE_TARGET(target);
+  const prereqTarget = ESC(target);
   const compilerC = path.basename(tc.compilerC);
   const compilerCpp = path.basename(tc.compilerCpp);
   const linker = isCpp ? path.basename(tc.linkerCpp) : path.basename(tc.linkerC);
@@ -253,7 +504,9 @@ export function generateMakefiles(
   const wchLibs = wchLibsOptions(cp, tc.name);
 
   const written: string[] = [];
-  const writtenRels: string[] = [];
+  /** rel -> SHA-256 of the exact bytes written (round16 perf P1: the
+   *  generator used to read every makefile back from disk to hash it) */
+  const writtenHashes = new Map<string, string>();
   let sourceCount = 0;
 
   const writeMk = (rel: string, content: string) => {
@@ -293,22 +546,38 @@ export function generateMakefiles(
     // every #include fails with "No such file or directory" (MRS2 writes
     // them in the platform encoding for the same reason). GBK is an ASCII
     // superset — pure-ASCII content stays byte-identical.
-    fs.writeFileSync(file, encodeArtifact(native));
+    const encoded = encodeArtifact(native);
+    fs.writeFileSync(file, encoded);
     written.push(file);
-    writtenRels.push(toPosix(rel));
+    writtenHashes.set(toPosix(rel), createHash('sha256').update(encoded).digest('hex'));
   };
 
   const canonicalGroups = extGroups(isCpp);
+  // Dependency-file target quoting (round16 P3 #27): `-MT"$(@)"` writes the
+  // target VERBATIM — a `#` in a source path makes the .d file unparseable on
+  // the next build ("missing separator") and a `%` in a directory/file name
+  // turns the .d target into a pattern rule, so the explicit rule is never
+  // matched and the object stays stale. `-MQ` applies make quoting itself
+  // (`#` → `\#`, `$` → `$$`) and the `$(subst %,\%,$(@))` argument pre-escapes
+  // the one character -MQ leaves alone, so make reads a literal explicit
+  // target in every case. (The .d file CONTENT is unchanged for ordinary
+  // paths; only the generated recipe line differs from MRS's own makefile.)
   const recipeFor = (g: (typeof canonicalGroups)[number]): string => {
     const compiler = g.isCppFile ? compilerCpp : compilerC;
     const toolOpts = g.isAsm ? asmOpts : g.isCppFile ? cppOpts : cOpts;
+    // Only targets that actually carry `#` or `%` need -MQ (round16 P3 #27):
+    // MRS's own makefiles use -MT, so ordinary paths keep the golden bytes;
+    // a group with such a name gets -MQ for every file in it.
+    const depTarget = (g as { files?: Array<{ logicName: string }> }).files?.some((f) => /[#%]/.test(f.logicName))
+      ? '-MQ"$(subst %,\\%,$(@))"'
+      : '-MT"$(@)"';
     if (mrs2Style) {
       // 2.x goldens: single @ prefix and NO tail line — `common` (built in
       // the 2.x style) already carries -fmax-errors=20 and the verbatim
       // target.other spacing
-      return `\t@\t${compiler}${common}${toolOpts} -MMD -MP -MF"$(@:%.o=%.d)" -MT"$(@)" -c -o "$@" "$<"\n`;
+      return `\t@\t${compiler}${common}${toolOpts} -MMD -MP -MF"$(@:%.o=%.d)" ${depTarget} -c -o "$@" "$<"\n`;
     }
-    return `\t@\t@\t${compiler}${common}${toolOpts} -MMD -MP -MF"$(@:%.o=%.d)" -MT"$(@)" -c -o "$@" "$<"\n\t@\t@\n`;
+    return `\t@\t@\t${compiler}${common}${toolOpts} -MMD -MP -MF"$(@:%.o=%.d)" ${depTarget} -c -o "$@" "$<"\n\t@\t@\n`;
   };
 
   // ---------------- subdir.mk per logic dir (descending order) ----------------
@@ -387,15 +656,21 @@ export function generateMakefiles(
           // unescaped space splits the prerequisite list); `$` doubles to
           // keep make from reading it as a variable reference. Paths without
           // either are byte-identical to the goldens.
-          rules += `${ESC(obj)}: ${ESC(f.fullpath)}\n${recipeFor(g)}`;
+          rules += `${ESC_RULE_TARGET(obj)}: ${ESC(f.fullpath)}\n${recipeFor(g)}`;
+        }
+      } else if (dir.includes('%')) {
+        // GNU Make pattern rules cannot match when the directory itself carries a literal `%`
+        // alongside the stem `%` — emit explicit per-file rules (target side `%` escaped, prereq unescaped).
+        for (const f of group) {
+          rules += `${ESC_RULE_TARGET(stripExt(f.logicName))}.o: ${ESC(path.posix.join('..', f.logicName))}\n${recipeFor(g)}`;
         }
       } else {
         const prereqDir = ESC(path.posix.normalize(path.posix.join('..', dir)));
-        const pat = dir ? `${dir}/%.o: ${prereqDir}/%.${g.ext}` : `%.o: ${prereqDir}/%.${g.ext}`;
+        const pat = dir ? `${ESC(dir)}/%.o: ${prereqDir}/%.${g.ext}` : `%.o: ${prereqDir}/%.${g.ext}`;
         rules += `${pat}\n${recipeFor(g)}`;
         for (const f of group) {
-          if (f.logicName.includes(' ')) {
-            rules += `${ESC(stripExt(f.logicName))}.o: ${ESC(path.posix.join('..', f.logicName))}\n${recipeFor(g)}`;
+          if (f.logicName.includes(' ') || f.logicName.includes('%')) {
+            rules += `${ESC_RULE_TARGET(stripExt(f.logicName))}.o: ${ESC(path.posix.join('..', f.logicName))}\n${recipeFor(g)}`;
           }
         }
       }
@@ -499,7 +774,7 @@ export function generateMakefiles(
     }
     t += '\n# Every subdirectory with source files must be described here\nSUBDIRS := \\\n';
     for (const d of dirsAsc) {
-      t += `${POSIX(d)} \\\n`;
+      t += `${ESC(d)} \\\n`;
     }
     // 2.x golden ends right after the last SUBDIRS entry (no blank line)
     if (!mrs2Style) t += '\n';
@@ -552,7 +827,7 @@ export function generateMakefiles(
       '# All of the sources participating in the build are defined here\n' +
       '-include sources.mk\n';
     for (const d of dirsDesc) {
-      t += d ? `-include ${POSIX(d)}/subdir.mk\n` : '-include subdir.mk\n';
+      t += d ? `-include ${ESC(d)}/subdir.mk\n` : '-include subdir.mk\n';
     }
     // the root dir ('' sorts last descending) already emitted its include
     // above — only add it when the project has no root-level sources
@@ -569,13 +844,13 @@ export function generateMakefiles(
       if (flashVar) {
         t += 'SECONDARY_FLASH += \\\n';
         for (const ext of flashExts) {
-          t += `${target}.${ext} \\\n`;
+          t += `${prereqTarget}.${ext} \\\n`;
         }
         t += '\n';
       }
-      if (listVar) t += `SECONDARY_LIST += \\\n${target}.lst \\\n\n`;
+      if (listVar) t += `SECONDARY_LIST += \\\n${prereqTarget}.lst \\\n\n`;
       if (sizeVar) {
-        t += goldenSizTarget ? `SECONDARY_SIZE += \\\n${target}.siz \\\n\n` : `SECONDARY_SIZE += mrvc-print-size\n\n`;
+        t += goldenSizTarget ? `SECONDARY_SIZE += \\\n${prereqTarget}.siz \\\n\n` : `SECONDARY_SIZE += mrvc-print-size\n\n`;
       }
     }
 
@@ -587,27 +862,44 @@ export function generateMakefiles(
     // a main-build rule naming .elf with NO recipe for it.
     const elfExt = isExe ? cp.artifactExtension || 'elf' : 'a';
     const elfTarget = `${target}.${elfExt}`;
+    const mkElfTarget = `${mkTarget}.${elfExt}`;
+    const prereqElfTarget = `${prereqTarget}.${elfExt}`;
     const pre = cp.prebuildStep.trim();
     const post = cp.postbuildStep.trim();
-    if (mrs2Style) {
+    // build-step scripts and their announce lines are user/project text that
+    // lands verbatim in recipes — make functions are refused before insertion
+    // (round16 P2 #15); newline-separated steps become one recipe line each
+    // (round16 P3 #74)
+    if (pre) {
+      rejectMakeFunctionText('pre-build step (prebuildStep)', pre);
+      rejectMakeFunctionText('pre-build announce text (preannouncebuildStep)', cp.prebuildAnnounce);
+    }
+    if (post) {
+      rejectMakeFunctionText('post-build step (postbuildStep)', post);
+      rejectMakeFunctionText('post-build announce text (postannouncebuildStep)', cp.postbuildAnnounce);
+    }
+    if (pre) {
+      t += `\n# All Target\nall: \n\t\$(MAKE) --no-print-directory pre-build\n\t\$(MAKE) --no-print-directory main-build${mrs2Style ? ' ' : ''}\n`;
+      t += `\npre-build:\n${announceRecipeLines(cp.prebuildAnnounce, 'Executing pre-build steps')}${buildStepRecipeLines(pre, false)}`;
+      t += `\nmain-build: ${prereqElfTarget}${hasSecondaries ? ' secondary-outputs' : ''}\n`;
+    } else if (mrs2Style) {
       // MRS 2.x generation: `all` delegates to a main-build sub-target via a
       // recursive make call (CDT's newer all/main-build template); the
       // recipe line carries a trailing space and the header blank line
       // doubles, matching the 2.1.0 goldens
       t += `\n# All Target\nall: \n\t\$(MAKE) --no-print-directory main-build \n`;
-      t += `\nmain-build: ${elfTarget}${hasSecondaries ? ' secondary-outputs' : ''}\n`;
+      t += `\nmain-build: ${prereqElfTarget}${hasSecondaries ? ' secondary-outputs' : ''}\n`;
     } else {
       // MRS 1.x generation: `all` hangs directly off the elf
-      t += `\n# All Target\nall: ${elfTarget}${hasSecondaries ? ' secondary-outputs' : ''}\n`;
+      t += `\n# All Target\nall: ${prereqElfTarget}${hasSecondaries ? ' secondary-outputs' : ''}\n`;
     }
     // echo the announce the user typed on the Build Steps page (MRS2 emits
     // the same property); the CDT default applies when it's unset
-    if (pre) t += `\t-@echo ${cp.prebuildAnnounce || 'Executing pre-build steps'}\n\t-${pre}\n`;
-    if (post) t += `\t-@echo ${cp.postbuildAnnounce || 'Executing post-build steps'}\n\t-${post}\n`;
+    if (post) t += `${announceRecipeLines(cp.postbuildAnnounce, 'Executing post-build steps')}${buildStepRecipeLines(post, true)}`;
     t += `\n# Tool invocations\n`;
 
     if (isExe) {
-      t += `${elfTarget}: $(OBJS) $(USER_OBJS)\n`;
+      t += `${mkElfTarget}: $(OBJS) $(USER_OBJS)\n`;
       // the WCH helper libs (-lIQmath_RV32 / -lprintf / -lprintfloat) sit on
       // the recipe right after `$(LIBS)`, not inside objects.mk — MRS2 2.5.0
       // and the 1.9.2 goldens agree (e.g. `$(OBJS) $(LIBS) -lprintf`)
@@ -619,10 +911,13 @@ export function generateMakefiles(
         t += `\t@\t@\n`;
       }
       if (flashVar) {
-        const copyOpts = objCopyOptions(cp);
+        // createflash "other"/section list text is project data: same
+        // `$`-escaping / make-function contract as every compiler/linker
+        // option string (round16 P2 #15)
+        const copyOpts = escMakeDollars(objCopyOptions(cp));
         for (const ext of flashExts) {
           const objcopyFlag = ext === 'bin' ? '-O binary' : '-O ihex';
-          t += `${target}.${ext}: ${elfTarget}\n`;
+          t += `${mkTarget}.${ext}: ${prereqElfTarget}\n`;
           // 1.9.2 keeps the golden's double space between the arguments;
           // 2.x emits a single one; 2.x has no tail line
           t += mrs2Style
@@ -632,19 +927,21 @@ export function generateMakefiles(
         }
       }
       if (listVar) {
-        t += `${target}.lst: ${elfTarget}\n`;
-        t += `\t@\t${objdump}${listingOptions(cp)} "${elfTarget}" > "${target}.lst"\n`;
+        // createlisting "other" text is project data (round16 P2 #15)
+        t += `${mkTarget}.lst: ${prereqElfTarget}\n`;
+        t += `\t@\t${objdump}${escMakeDollars(listingOptions(cp))} "${elfTarget}" > "${target}.lst"\n`;
         if (!mrs2Style) t += `\t@\t@\n`;
       }
       if (sizeVar) {
-        const fmt = cp.optionEnum('printsize.format') ?? 'berkeley';
+        // printsize format/other are project data too (round16 P2 #15)
+        const fmt = escMakeDollars(cp.optionEnum('printsize.format') ?? 'berkeley');
         let szFlags = `--format=${fmt}`;
         if (cp.optionBool('printsize.hex')) szFlags += ' -x';
         if (cp.optionBool('printsize.totals')) szFlags += ' --totals';
         const szOther = cp.optionValue('printsize.other')?.trim();
-        if (szOther) szFlags += ` ${szOther}`;
+        if (szOther) szFlags += ` ${escMakeDollars(szOther)}`;
         if (goldenSizTarget) {
-          t += `${target}.siz: ${elfTarget}\n`;
+          t += `${mkTarget}.siz: ${prereqElfTarget}\n`;
           if (mrs2Style) {
             // 2.x: no @ on the size line (it echoes in the build output —
             // visible in MRS2's own build records) and the tail is an empty line
@@ -655,12 +952,12 @@ export function generateMakefiles(
           }
         } else {
           // print-size writes to terminal stdout only, never creating a .siz file
-          t += `.PHONY: mrvc-print-size\nmrvc-print-size: ${elfTarget}\n`;
+          t += `.PHONY: mrvc-print-size\nmrvc-print-size: ${prereqElfTarget}\n`;
           t += mrs2Style ? `\t${sizeTool} ${szFlags} "${elfTarget}"\n\n` : `\t@\t${sizeTool} ${szFlags} "${elfTarget}"\n\t@\t@\n`;
         }
       }
     } else {
-      t += `${elfTarget}: $(OBJS) $(USER_OBJS)\n`;
+      t += `${mkElfTarget}: $(OBJS) $(USER_OBJS)\n`;
       t += `\t@\t@\t${ar} -cr "${elfTarget}" $(OBJS) $(USER_OBJS)\n`;
       t += `\t@\t@\n`;
     }
@@ -680,7 +977,7 @@ export function generateMakefiles(
           : '$(ASM_UPPER_DEPS)$(OBJS)$(SECONDARY_FLASH)$(SECONDARY_LIST)$(SECONDARY_SIZE)$(ASM_DEPS)$(S_DEPS)$(S_UPPER_DEPS)$(C_DEPS)') +
       extraCleanVars;
     const cleanFileVars = goldenSizTarget ? cleanVars : cleanVars.replace(/\$\(SECONDARY_SIZE\)/g, '');
-    t += `# Other Targets\nclean:\n\t-$(RM) ${cleanFileVars} ${elfTarget}\n`;
+    t += `# Other Targets\nclean:\n\t-$(RM) ${cleanFileVars} ${ESC(elfTarget)}\n`;
     // 2.x golden: the clean tail is an empty line, not "\t-@"
     t += mrs2Style ? `\n` : `\t-@\n`;
     if (hasSecondaries) {
@@ -691,14 +988,14 @@ export function generateMakefiles(
       ].filter(Boolean);
       t += `secondary-outputs: ${secs.join(' ')}\n`;
     }
-    t += `\n.PHONY: all clean dependents\n\n-include ../makefile.targets`;
+    t += pre ? `\n.PHONY: all clean dependents pre-build main-build\n\n-include ../makefile.targets` : `\n.PHONY: all clean dependents\n\n-include ../makefile.targets`;
     // 2.x golden ends the file right after the targets include — no newline
     if (!mrs2Style) t += '\n';
     writeMk('makefile', t);
   }
 
-  recordWrittenFiles(cp.projectRoot, buildDir, writtenRels, ansiArtifactEncoding());
-  return { files: written, dirs: dirsAsc, sourceCount };
+  recordWrittenFilesWithHashes(cp.projectRoot, buildDir, writtenHashes, ansiArtifactEncoding());
+  return { files: written, dirs: dirsAsc, sourceCount, outputs: claimedOutputFiles(cp, map) };
 }
 
 function stripExt(logicName: string): string {
@@ -734,6 +1031,52 @@ export function objectTargetFor(logicName: string): string {
 export function imageKeepNames(targetName: string, outputPrefix: string): string[] {
   const stem = `${outputPrefix}${targetName}`;
   return [`${stem}.hex`, `${stem}.bin`, `${targetName}.hex`, `${targetName}.bin`];
+}
+
+function resolveOutputDirKey(projectRoot: string, configName: string): string {
+  const resolved = path.resolve(projectRoot, configName);
+  const fold = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  try {
+    return fold(fs.realpathSync.native(resolved));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return fold(resolved);
+    throw err;
+  }
+}
+
+/** Keep-image set and target union across all configurations whose output
+ *  directory resolves to the active configuration's physical directory
+ *  (round13 P2 #1; round14 P3 #1 fail-closed & P3 #2 shared targets). */
+export function activeDirSharedOutput(
+  projectRoot: string,
+  activeCp: Cproject
+): { keep: string[]; targets: string[] } {
+  const activeDir = resolveOutputDirKey(projectRoot, activeCp.configName);
+  const kept = new Set<string>(imageKeepNames(activeCp.targetName, activeCp.outputPrefix));
+  const targets = new Set<string>([activeCp.outputPrefix + activeCp.targetName]);
+  const names = activeCp.configurationNames;
+  const activeIdx = activeCp.root.findAll((e) => e.name === 'cconfiguration').indexOf(activeCp.config);
+  for (let i = 0; i < names.length; i++) {
+    if (i === activeIdx) continue;
+    if (resolveOutputDirKey(projectRoot, names[i]) !== activeDir) continue;
+    let sibling: Cproject;
+    try {
+      sibling = Cproject.loadConfigAt(projectRoot, i, { repairProject: false });
+    } catch (err) {
+      throw new Error(
+        `cannot inspect sibling configuration "${names[i]}" sharing output directory "${activeCp.configName}": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    for (const n of imageKeepNames(sibling.targetName, sibling.outputPrefix)) kept.add(n);
+    targets.add(sibling.outputPrefix + sibling.targetName);
+  }
+  return { keep: [...kept], targets: [...targets] };
+}
+
+/** Keep-image set across all configurations whose output directory folds to
+ *  the active configuration's physical directory (round13 P2 #1). */
+export function activeDirImageKeepNames(projectRoot: string, activeCp: Cproject): string[] {
+  return activeDirSharedOutput(projectRoot, activeCp).keep;
 }
 
 /**
@@ -834,7 +1177,14 @@ export function productsFor(
  * gate is what refuses).
  */
 export function buildOutputFiles(cp: Cproject): string[] {
-  const map = scanSources(cp);
+  return claimedOutputFiles(cp, scanSources(cp));
+}
+
+/** Candidate output set derived from an ALREADY-computed source map — the
+ *  build paths reuse the generation scan this way instead of scanning the
+ *  tree a second time (round16 perf P1). The set is byte-identical to what
+ *  `buildOutputFiles` returns for the same project/map. */
+export function claimedOutputFiles(cp: Cproject, map: LogicDirMap): string[] {
   const rels = new Set<string>(['makefile', 'sources.mk', 'objects.mk']);
   for (const [dir, files] of map) {
     rels.add(dir ? `${toPosix(dir)}/subdir.mk` : 'subdir.mk');
@@ -904,11 +1254,19 @@ export function legacyPrintSizeCleanOverride(buildDir: string): string[] {
 export function singleFileMakeArg(
   target: string,
   platform: NodeJS.Platform = process.platform
-): { arg?: string; error?: 'quote' } {
+): { arg?: string; error?: 'quote' | 'invalid' } {
+  if (!target || target.includes('=') || target.includes('\0') || target.startsWith('-')) return { error: 'invalid' };
   if (platform === 'win32') {
     if (/["\r\n]/.test(target)) return { error: 'quote' };
     return { arg: `"${target.replace(/%/g, '%%')}"` };
   }
   if (/[\r\n]/.test(target)) return { error: 'quote' };
   return { arg: "'" + target.replace(/'/g, `'\\''`) + "'" };
+}
+
+/** Unquoted make goal for direct argv `spawn` (no shell): never adds shell
+ *  quotes or doubles `%` (round13 P2 #2). */
+export function singleFileSpawnArg(target: string): { arg?: string; error?: 'invalid' } {
+  if (!target || /[\r\n\0=]/.test(target) || target.startsWith('-')) return { error: 'invalid' };
+  return { arg: target };
 }

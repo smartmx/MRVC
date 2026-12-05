@@ -11,6 +11,7 @@
  *   <dest>/package.json             marker: name mrvc-mcp-server + version +
  *                                   provenance + install paths + gen pin
  *   <dest>/README.md               client config + upgrade guide (Chinese)
+ *   <dest>/mrvc-skills/...          bundled mrvc-skills (when present in ext)
  *   <dest>/node_modules/koffi/...   POSIX only — the FFI runtime of the
  *                                   hardware bridge (Windows drives the WCH
  *                                   library through P/Invoke and needs none)
@@ -20,13 +21,20 @@
  *
  * Writes use temp + rename and are additive: a byte-identical file is
  * skipped, so a re-export over a running client neither observes a
- * half-written file nor leaves the folder half-deleted. Nothing is ever
- * deleted. The marker is written LAST — it is the commit marker: a failed
- * export never leaves a new-version marker over an old bundle.
+ * half-written file nor leaves the folder half-deleted. Exports serialize per
+ * destination with `.mrvc-export.lock` (placed at the destination's real
+ * path). The one removal is the skill-file prune before committing the
+ * marker: files the PREVIOUS export recorded (`mrvc.skillFiles`) that this
+ * one no longer carries — never an unrecorded file, never through a link.
+ * The marker is the commit marker and is written after the payload and the
+ * prune (the README, which states the version, follows the marker), so a
+ * failed export never leaves a new-version marker over an old bundle or a
+ * README claiming a version the marker does not.
  */
 import * as fs from 'fs';
 import * as path from 'path';
 import { foldPathOnPlatform } from './cproject';
+import { tryAcquireLinkLock } from './linkLock';
 import { MrsInstall, selectInstall } from './toolchain';
 
 /** package name of the marker the export writes (and the server looks for) */
@@ -36,6 +44,69 @@ export const MCP_EXPORT_PACKAGE_NAME = 'mrvc-mcp-server';
  *  folder that is itself named mrvc-mcp uses it directly — no nesting. */
 export const MCP_EXPORT_SUBDIR = 'mrvc-mcp';
 export const MCP_SERVER_FILE = 'mcp-server.js';
+export const MCP_SKILL_DIR = 'mrvc-skills';
+
+/** the export serialization lock file inside the destination */
+const EXPORT_LOCK_FILE = '.mrvc-export.lock';
+/** lease of the export lock: exports run FULLY SYNCHRONOUSLY, so the
+ *  linkLock renewal interval cannot fire inside them — the holder renews the
+ *  lease explicitly at phase boundaries, and a long single phase must not
+ *  expire while it runs (round16 P3 #36) */
+const EXPORT_LOCK_LEASE_MS = 30 * 60 * 1000;
+/** explicit renewals inside long copy/prune loops: one per this many files */
+const EXPORT_RENEW_EVERY = 16;
+
+/** a confirmation the destination state needs INSIDE the export lock but the
+ *  caller had not obtained (yet): nothing was written; the caller re-confirms
+ *  with the user and retries with the matching `McpExportConsent`
+ *  (round16 P3 #38). */
+export interface McpExportConfirmation {
+  kind: 'foreign' | 'downgrade';
+  /** the marker version standing in the destination now (downgrade only) */
+  version?: string;
+}
+
+/** what the user confirmed BEFORE the export ran. The export re-checks the
+ *  state inside its lock and only honours consent that still matches it. */
+export interface McpExportConsent {
+  /** exporting into a non-empty folder that is not a previous export */
+  foreign?: boolean;
+  /** the exact marker version the user was shown when confirming a
+   *  downgrade — a different version found under the lock re-asks */
+  downgradeVersion?: string;
+}
+
+function collectSkillFiles(extRoot: string): McpExportFile[] {
+  const skillRoot = path.join(extRoot, MCP_SKILL_DIR);
+  try {
+    const lst = fs.lstatSync(skillRoot);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return [];
+  } catch {
+    return [];
+  }
+  const out: McpExportFile[] = [];
+  const walk = (dir: string, relBase: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (e.name.startsWith('.') || e.name === '__pycache__' || e.name.endsWith('.pyc') || e.name.endsWith('.pyo')) continue;
+      if (e.isSymbolicLink()) continue;
+      const full = path.join(dir, e.name);
+      const rel = relBase ? path.join(relBase, e.name) : e.name;
+      if (e.isDirectory()) {
+        walk(full, rel);
+      } else if (e.isFile()) {
+        out.push({ src: full, rel: path.join(MCP_SKILL_DIR, rel) });
+      }
+    }
+  };
+  walk(skillRoot, '');
+  return out;
+}
 
 /** koffi files an export carries besides the prebuilds: the JS entry, its
  *  loader, the package manifest and the licence (the .d.ts is compile-time
@@ -124,6 +195,7 @@ export function planMcpExport(
       if (e.isDirectory()) add(path.join('build', 'koffi', e.name, 'koffi.node'));
     }
   }
+  files.push(...collectSkillFiles(extRoot));
   const clean: McpExportInstallPaths = {};
   for (const [k, v] of Object.entries(installPaths ?? {})) {
     const s = typeof v === 'string' ? v.trim() : '';
@@ -253,6 +325,14 @@ export interface McpExportApplyResult {
   written: number;
   /** files already byte-identical (untouched) */
   skipped: number;
+  /** pre-existing untracked files preserved on first upgrade from a marker without mrvc.skillFiles */
+  legacyUntrackedSkillFiles?: string[];
+  /** the version the destination's marker carried when the export ran (for
+   *  the old→new message); undefined for a fresh destination */
+  previousVersion?: string;
+  /** nothing was written: the destination changed since the caller's
+   *  pre-check. Re-confirm with the user and retry with `consent`. */
+  confirmationRequired?: McpExportConfirmation;
 }
 
 /** true when the file on disk holds exactly these bytes */
@@ -265,110 +345,396 @@ function sameBytes(file: string, bytes: Buffer): boolean {
   }
 }
 
+function sanitizeRecordedSkillFiles(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item || item.includes('\0')) continue;
+    const norm = item.split('\\').join('/');
+    if (!norm.startsWith(`${MCP_SKILL_DIR}/`)) continue;
+    const segs = norm.split('/');
+    if (segs.some((s) => !s || s === '.' || s === '..')) continue;
+    out.push(norm);
+  }
+  return out;
+}
+
+/** whether a plan entry lands in the skills folder: by its first path
+ *  segment, case-folded where the filesystem is. A `MRVC-Skills/…` entry is
+ *  written into `mrvc-skills/` on Windows, so it has to count as kept there
+ *  — otherwise the prune deletes what the export has just written. Only a
+ *  hand-made plan spells the folder that way (the plan builder uses the
+ *  constant), which is why this is a guard rather than a feature. `rel` uses
+ *  forward slashes. */
+function inSkillsDir(rel: string): boolean {
+  return foldPathOnPlatform(rel.split('/')[0]) === foldPathOnPlatform(MCP_SKILL_DIR);
+}
+
+/** lstat every path component from `root` (inclusive) down to `target`: the
+ *  directories on the way must be REAL directories and the last element a real
+ *  directory (`leafIsDir`) or a real regular file — never a symbolic link or
+ *  junction. A link anywhere in the chain means `unlinkSync` / `rmdirSync`
+ *  would act INSIDE its target, i.e. outside the export (round15 P2 #7). */
+function plainChain(root: string, target: string, leafIsDir: boolean): boolean {
+  try {
+    let st = fs.lstatSync(root);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    const segments = path.relative(root, target).split(path.sep).filter(Boolean);
+    let cur = root;
+    for (let i = 0; i < segments.length; i++) {
+      cur = path.join(cur, segments[i]);
+      st = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) return false;
+      const leaf = i === segments.length - 1;
+      if (leaf ? (leafIsDir ? !st.isDirectory() : !st.isFile()) : !st.isDirectory()) return false;
+    }
+    return segments.length > 0;
+  } catch {
+    return false; // missing — nothing to act on
+  }
+}
+
+/** strictly below `root` by lexical path (both are built from the same
+ *  constant directory name, so their spelling agrees) */
+function strictlyUnder(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return !!rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+/** physical identity of a file: volume + inode, exact (bigint — NTFS file
+ *  ids do not always fit a double). undefined when the volume numbers its
+ *  files 0 (FAT, some FUSE drivers): such an "identity" fits every file. */
+function fileId(file: string): string | undefined {
+  try {
+    const st = fs.statSync(file, { bigint: true });
+    return st.ino === 0n ? undefined : `${st.dev}:${st.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function collectKeptSkillIdentities(
+  destDir: string,
+  nextSkillFiles: string[]
+): { nextSet: Set<string>; nextReal: Set<string>; nextIds: Set<string> } {
+  const nextSet = new Set(nextSkillFiles);
+  const nextReal = new Set<string>();
+  const nextIds = new Set<string>();
+  for (const rel of nextSkillFiles) {
+    const file = path.resolve(destDir, rel);
+    try {
+      nextReal.add(fs.realpathSync.native(file));
+    } catch {
+      // not written — nothing to protect
+    }
+    const id = fileId(file);
+    if (id) nextIds.add(id);
+  }
+  return { nextSet, nextReal, nextIds };
+}
+
+function scanLegacyUntrackedSkillFiles(
+  destDir: string,
+  nextSet: Set<string>,
+  nextReal: Set<string>,
+  nextIds: Set<string>,
+  renew?: () => void
+): string[] {
+  const skillRoot = path.resolve(destDir, MCP_SKILL_DIR);
+  try {
+    const lst = fs.lstatSync(skillRoot);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return [];
+  } catch {
+    return [];
+  }
+  const skillReal = foldPathOnPlatform(physicalPath(skillRoot)) + path.sep;
+  const untracked: string[] = [];
+  let processed = 0;
+  const walk = (dir: string, relBase: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      if (renew && ++processed % EXPORT_RENEW_EVERY === 0) renew();
+      if (e.isSymbolicLink()) continue;
+      const full = path.join(dir, e.name);
+      const relPosix = relBase ? `${relBase}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        if (!strictlyUnder(skillRoot, full) || !plainChain(skillRoot, full, true)) continue;
+        walk(full, relPosix);
+      } else if (e.isFile()) {
+        const rel = `${MCP_SKILL_DIR}/${relPosix}`;
+        if (nextSet.has(rel)) continue;
+        if (!strictlyUnder(skillRoot, full) || !plainChain(skillRoot, full, false)) continue;
+        let real: string;
+        try {
+          real = fs.realpathSync.native(full);
+        } catch {
+          continue;
+        }
+        if (!foldPathOnPlatform(real).startsWith(skillReal)) continue;
+        const id = fileId(full);
+        if (nextReal.has(real) || (id !== undefined && nextIds.has(id))) continue;
+        untracked.push(rel);
+      }
+    }
+  };
+  walk(skillRoot, '');
+  return untracked;
+}
+
+function pruneStaleSkillFiles(
+  destDir: string,
+  prevSkillFiles: string[],
+  nextSet: Set<string>,
+  nextReal: Set<string>,
+  nextIds: Set<string>,
+  renew?: () => void
+): void {
+  const skillRoot = path.resolve(destDir, MCP_SKILL_DIR);
+  const skillReal = foldPathOnPlatform(physicalPath(skillRoot)) + path.sep;
+  const removedDirs = new Set<string>();
+  const failedRemovals: Array<{ rel: string; error: string }> = [];
+  let processed = 0;
+  for (const rel of prevSkillFiles) {
+    if (renew && ++processed % EXPORT_RENEW_EVERY === 0) renew();
+    if (nextSet.has(rel)) continue;
+    const abs = path.resolve(destDir, rel);
+    // inside the skills root, a real regular file reached through real
+    // directories only — never through a junction/symlink (round15 P2 #7).
+    // Residual, same as output.ts: with plain Node path APIs a directory
+    // swapped for a link between this check and unlinkSync cannot be excluded.
+    if (!strictlyUnder(skillRoot, abs) || !plainChain(skillRoot, abs, false)) continue;
+    let real: string;
+    try {
+      real = fs.realpathSync.native(abs);
+    } catch {
+      continue; // vanished
+    }
+    // and PHYSICALLY inside it, whatever spelling the record used
+    if (!foldPathOnPlatform(real).startsWith(skillReal)) continue;
+    const id = fileId(abs);
+    if (nextReal.has(real) || (id !== undefined && nextIds.has(id))) continue; // the new export keeps this very file under its new spelling
+    try {
+      fs.unlinkSync(abs);
+      for (let dir = path.dirname(abs); strictlyUnder(skillRoot, dir); dir = path.dirname(dir)) {
+        removedDirs.add(dir);
+      }
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        for (let dir = path.dirname(abs); strictlyUnder(skillRoot, dir); dir = path.dirname(dir)) {
+          removedDirs.add(dir);
+        }
+        continue;
+      }
+      failedRemovals.push({ rel, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  for (const d of [...removedDirs].sort((a, b) => b.length - a.length)) {
+    if (!plainChain(skillRoot, d, true)) continue;
+    try {
+      fs.rmdirSync(d); // empty only — a directory holding anything else refuses
+    } catch {
+      // Non-empty (e.g. holds user files) or absent; leave untouched.
+    }
+  }
+  if (failedRemovals.length) {
+    const list = failedRemovals.map((f) => `${f.rel} (${f.error})`).join('; ');
+    throw new Error(`failed to prune stale skill file(s) before committing marker: ${list}`);
+  }
+}
+
 /**
  * Write the export into destDir. Temp + rename and additive — see the header.
  * Throws on the first file that cannot be written (a locked native module,
- * a read-only folder); whatever was written before stays, and nothing is
- * removed, so the folder never ends up emptier than it started.
+ * a read-only folder) or if stale skill pruning fails. Serialized at the
+ * destination's REAL path with `.mrvc-export.lock` so concurrent exports
+ * cannot interleave marker reads and prunes (a junctioned/symlinked export
+ * folder is therefore supported — round16 P3 #35).
+ *
+ * The caller's foreign/downgrade confirmations are re-checked INSIDE the
+ * lock (round16 P3 #38): when the destination changed in the meantime the
+ * export writes nothing and returns `confirmationRequired` for a fresh
+ * confirmation; pass the user's answer back as `consent`.
  */
-export function applyMcpExport(plan: McpExportPlan, destDir: string): McpExportApplyResult {
-  fs.mkdirSync(destDir, { recursive: true });
-  const marker = JSON.stringify(
-    {
-      name: MCP_EXPORT_PACKAGE_NAME,
-      version: plan.version,
-      private: true,
-      description: 'MRVC MCP server, exported by the MRVC VS Code extension. Re-export after upgrading the extension (Project Explorer ... > Export AI MCP Server).',
-      // provenance + the MRS install locations configured in the exporting
-      // VS Code (the headless copy cannot read VS Code settings; tools.ts
-      // falls back to installPaths when the conventional locations miss).
-      // Keys mirror the settings names — a human reading the marker sees
-      // exactly what the extension's settings page holds. mrsVersion is the
-      // generation pin: without it a copy exported from an MRS2-pinned
-      // machine would auto-pick MRS3 when both installs are present.
-      mrvc: {
-        exportedFrom: plan.exportedFrom,
-        ...(plan.installPaths
-          ? {
-              installPaths: {
-                ...(plan.installPaths.mrs2 ? { mrs2InstallPath: plan.installPaths.mrs2 } : {}),
-                ...(plan.installPaths.mrs3 ? { mrs3InstallPath: plan.installPaths.mrs3 } : {}),
-                ...(plan.installPaths.toolchainOnly ? { toolchainOnlyPath: plan.installPaths.toolchainOnly } : {}),
-              },
-            }
-          : {}),
-        ...(plan.mrsVersion ? { mrsVersion: plan.mrsVersion } : {}),
-      },
-    },
-    null,
-    2
-  ) + '\n';
-  let written = 0;
-  let skipped = 0;
-  const put = (target: string, bytes: Buffer): void => {
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    if (fs.existsSync(target) && sameBytes(target, bytes)) {
-      skipped++;
-      return;
-    }
-    // temp + rename, never an in-place write: the rename swaps the directory
-    // entry atomically, so a reader (the exported server running under an
-    // MCP client) can never observe a half-written file — and on POSIX an
-    // in-place write over a MAPPED native module (koffi.node loaded by a
-    // running client) could corrupt the mapped image. Windows rename over an
-    // OPEN file throws instead — the export then reports failure rather than
-    // half-updating a running copy.
-    const temp = `${target}.${process.pid}.mrvc-tmp`;
-    try {
-      fs.writeFileSync(temp, bytes);
-      fs.renameSync(temp, target);
-    } catch (e) {
-      try {
-        fs.unlinkSync(temp);
-      } catch {
-        // the temp was never created — nothing to clean
-      }
-      throw e;
-    }
-    written++;
-  };
-  // payload FIRST, marker LAST — the marker is the commit marker: a failed
-  // export must never leave a new-version marker standing over an old or
-  // missing bundle (0.3.7 round3 P3.1). All payloads are read before the
-  // first write, so an unreadable source throws without touching the
-  // destination at all.
+export function applyMcpExport(plan: McpExportPlan, destDir: string, consent?: McpExportConsent): McpExportApplyResult {
+  // Pre-read all payloads BEFORE creating destDir or taking the lock, so an
+  // unreadable source throws without touching the destination at all.
   const payloads = plan.files.map((f) => ({ target: path.join(destDir, f.rel), bytes: fs.readFileSync(f.src) }));
-  for (const p of payloads) put(p.target, p.bytes);
-  // a small README (0.3.7, user request: the folder carries "some
-  // configuration" too): what this folder is, the client config for THIS
-  // server, the env vars, and how upgrades work. Content-only — it changes
-  // with the version/provenance and is written BEFORE the commit marker.
-  const readme = [
-    '# MRVC MCP 服务器',
-    '',
-    `本目录由 MRVC 扩展的「导出 AI MCP 服务器」命令生成（扩展版本 ${plan.version}）。`,
-    '',
-    '## MCP 客户端配置',
-    '',
-    '```json',
-    JSON.stringify({ command: 'node', args: [path.join(destDir, MCP_SERVER_FILE)] }, null, 2),
-    '```',
-    '',
-    '## 可选环境变量',
-    '',
-    '- `MRVC_MRS_INSTALL_PATH` — MRS 安装根（未设置时依次尝试惯例位置与本目录 package.json 记录的路径）',
-    '- `MRVC_MCP_DEFAULT_ROOT` — `mrvc_discover_projects` 的默认扫描根',
-    '',
-    '## 升级',
-    '',
-    'MRVC 扩展更新后，在 Project Explorer 的 `…` 菜单重新执行「导出 AI MCP 服务器」并选择同一位置即可更新本目录（只重写有变化的文件，从不删除）。',
-    '',
-    `导出来源：${plan.exportedFrom}`,
-    '',
-  ].join('\n');
-  put(path.join(destDir, 'README.md'), Buffer.from(readme, 'utf8'));
-  put(path.join(destDir, 'package.json'), Buffer.from(marker, 'utf8'));
-  return { written, skipped };
+  fs.mkdirSync(destDir, { recursive: true });
+  // The lock must stand at the PHYSICAL destination when the picked folder is
+  // itself a junction/symlink (shared-drive setups; linkLock refuses a
+  // symlinked lock directory — round16 P3 #35). A plain directory keeps the
+  // caller's spelling: rewriting it to a realpath would make this process's
+  // own held-lock registry (keyed by lock path spelling) miss the lock it
+  // already holds on an SMB share, where realpath returns a UNC spelling.
+  let lockDir = destDir;
+  try {
+    if (fs.lstatSync(destDir).isSymbolicLink()) lockDir = fs.realpathSync.native(destDir);
+  } catch {
+    // just created / unreadable: any remaining problem is reported by the lock
+  }
+  const exportLock = tryAcquireLinkLock({
+    lockPath: path.join(lockDir, EXPORT_LOCK_FILE),
+    owner: 'mrvc:mcpExport',
+    staleMs: EXPORT_LOCK_LEASE_MS,
+  });
+  if (!exportLock.acquired) {
+    if (exportLock.reason === 'symlink') {
+      throw new Error(
+        `cannot export to "${destDir}": the export lock path is a link (junction/symlink) that cannot be used for locking: ${exportLock.error ?? exportLock.reason}`
+      );
+    }
+    const who = exportLock.owner ? ` (${exportLock.owner}${exportLock.pid ? `, pid ${exportLock.pid}` : ''})` : '';
+    const detail = exportLock.error ?? exportLock.reason;
+    throw new Error(`another MCP export to "${destDir}" is in progress or lock unavailable${who}: ${detail}`);
+  }
+  // A synchronous export blocks the renewal interval, so renew explicitly at
+  // every phase boundary (and inside long loops) — round16 P3 #36.
+  const renew = (): void => exportLock.handle.renew();
+  try {
+    renew();
+    const prevMarker = readMarker(destDir);
+    const prevVersion = prevMarker?.version;
+    if (prevMarker === undefined) {
+      // a non-empty folder that is not a previous export needs the user's
+      // explicit confirmation — re-checked here, inside the lock
+      const foreign = fs.readdirSync(destDir).some((n) => n !== EXPORT_LOCK_FILE && !n.includes('.mrvc-tmp'));
+      if (foreign && !consent?.foreign) {
+        return { written: 0, skipped: 0, confirmationRequired: { kind: 'foreign' } };
+      }
+    } else if (prevVersion && compareVersions(prevVersion, plan.version) > 0 && consent?.downgradeVersion !== prevVersion) {
+      // the marker is NEWER than this extension's build — a downgrade; the
+      // consent must name the exact version standing under this lock
+      return { written: 0, skipped: 0, previousVersion: prevVersion, confirmationRequired: { kind: 'downgrade', version: prevVersion } };
+    }
+    const prevMrvc = prevMarker?.mrvc as Record<string, unknown> | undefined;
+    const hasRecordedSkillFiles = prevMrvc !== undefined && Array.isArray(prevMrvc.skillFiles);
+    const prevSkillFiles = sanitizeRecordedSkillFiles(prevMrvc?.skillFiles);
+    const nextSkillFiles = plan.files.map((f) => f.rel.split('\\').join('/')).filter(inSkillsDir);
+    const marker = JSON.stringify(
+      {
+        name: MCP_EXPORT_PACKAGE_NAME,
+        version: plan.version,
+        private: true,
+        description: 'MRVC MCP server, exported by the MRVC VS Code extension. Re-export after upgrading the extension (Project Explorer ... > Export AI MCP Server).',
+        // provenance + the MRS install locations configured in the exporting
+        // VS Code (the headless copy cannot read VS Code settings; tools.ts
+        // falls back to installPaths when the conventional locations miss).
+        // Keys mirror the settings names — a human reading the marker sees
+        // exactly what the extension's settings page holds. mrsVersion is the
+        // generation pin: without it a copy exported from an MRS2-pinned
+        // machine would auto-pick MRS3 when both installs are present.
+        mrvc: {
+          exportedFrom: plan.exportedFrom,
+          ...(plan.installPaths
+            ? {
+                installPaths: {
+                  ...(plan.installPaths.mrs2 ? { mrs2InstallPath: plan.installPaths.mrs2 } : {}),
+                  ...(plan.installPaths.mrs3 ? { mrs3InstallPath: plan.installPaths.mrs3 } : {}),
+                  ...(plan.installPaths.toolchainOnly ? { toolchainOnlyPath: plan.installPaths.toolchainOnly } : {}),
+                },
+              }
+            : {}),
+          ...(plan.mrsVersion ? { mrsVersion: plan.mrsVersion } : {}),
+          ...(nextSkillFiles.length ? { skillFiles: nextSkillFiles } : {}),
+        },
+      },
+      null,
+      2
+    ) + '\n';
+    let written = 0;
+    let skipped = 0;
+    let sinceRenew = 0;
+    const put = (target: string, bytes: Buffer): void => {
+      // long payload loops must keep the lease fresh too (round16 P3 #36)
+      if (++sinceRenew >= EXPORT_RENEW_EVERY) {
+        sinceRenew = 0;
+        renew();
+      }
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      if (fs.existsSync(target) && sameBytes(target, bytes)) {
+        skipped++;
+        return;
+      }
+      // temp + rename, never an in-place write: the rename swaps the directory
+      // entry atomically, so a reader (the exported server running under an
+      // MCP client) can never observe a half-written file — and on POSIX an
+      // in-place write over a MAPPED native module (koffi.node loaded by a
+      // running client) could corrupt the mapped image. Windows rename over an
+      // OPEN file throws instead — the export then reports failure rather than
+      // half-updating a running copy.
+      const temp = `${target}.${process.pid}.mrvc-tmp`;
+      try {
+        fs.writeFileSync(temp, bytes);
+        fs.renameSync(temp, target);
+      } catch (e) {
+        try {
+          fs.unlinkSync(temp);
+        } catch {
+          // the temp was never created — nothing to clean
+        }
+        throw e;
+      }
+      written++;
+    };
+    // payload FIRST, prune SECOND, marker THIRD, README LAST — the marker is
+    // the commit marker: a failed payload write OR a failed prune leaves the
+    // previous marker intact so retrying keeps the previous skillFiles list,
+    // and the README (which states the version) only claims the new export
+    // after the marker committed (round16 P3 #37).
+    for (const p of payloads) put(p.target, p.bytes);
+    renew(); // payload phase done
+    const hasSkills = plan.files.some((f) => inSkillsDir(f.rel.split('\\').join('/')));
+    const readme = [
+      '# MRVC MCP 服务器',
+      '',
+      `本目录由 MRVC 扩展的「导出 AI MCP 服务器」命令生成（扩展版本 ${plan.version}）。`,
+      '',
+      '## MCP 客户端配置',
+      '',
+      '```json',
+      JSON.stringify({ command: 'node', args: [path.join(destDir, MCP_SERVER_FILE)] }, null, 2),
+      '```',
+      ...(hasSkills
+        ? [
+            '',
+            '## 附带技能（`mrvc-skills`）',
+            '',
+            `本目录同时导出了 \`${MCP_SKILL_DIR}/\`（含 \`SKILL.md\`、\`references/\` 与 \`scripts/mrs2.py\`），可将其复制或软链接到 AI 客户端的 skills 目录（如 \`~/.claude/skills/${MCP_SKILL_DIR}\` 或 \`~/.zcode/skills/${MCP_SKILL_DIR}\`）。`,
+          ]
+        : []),
+      '',
+      '## 可选环境变量',
+      '',
+      '- `MRVC_MRS_INSTALL_PATH` — MRS 安装根（未设置时依次尝试惯例位置与本目录 package.json 记录的路径）',
+      '- `MRVC_MCP_DEFAULT_ROOT` — `mrvc_discover_projects` 的默认扫描根',
+      '',
+      '## 升级',
+      '',
+      'MRVC 扩展更新后，在 Project Explorer 的 `…` 菜单重新执行「导出 AI MCP 服务器」并选择同一位置即可更新本目录（只重写有变化的文件；在写入新标记前仅清理上一次导出记录过、本次已不再附带的 `mrvc-skills/` 文件，其它文件不会被删除）。',
+      '',
+      `导出来源：${plan.exportedFrom}`,
+      '',
+    ].join('\n');
+    const { nextSet, nextReal, nextIds } = collectKeptSkillIdentities(destDir, nextSkillFiles);
+    if (prevSkillFiles.length) pruneStaleSkillFiles(destDir, prevSkillFiles, nextSet, nextReal, nextIds, renew);
+    renew(); // prune phase done
+    const legacyUntracked =
+      prevMarker && !hasRecordedSkillFiles ? scanLegacyUntrackedSkillFiles(destDir, nextSet, nextReal, nextIds, renew) : [];
+    renew(); // legacy scan done
+    put(path.join(destDir, 'package.json'), Buffer.from(marker, 'utf8'));
+    renew(); // marker committed
+    put(path.join(destDir, 'README.md'), Buffer.from(readme, 'utf8'));
+    return legacyUntracked.length
+      ? { written, skipped, previousVersion: prevVersion, legacyUntrackedSkillFiles: legacyUntracked }
+      : { written, skipped, previousVersion: prevVersion };
+  } finally {
+    exportLock.handle.release();
+  }
 }
 
 /** the stdio server entry every MCP client config embeds under a name of

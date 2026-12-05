@@ -21,7 +21,7 @@ export async function renameProjectCmd(store: ProjectStore, node?: TreeNode): Pr
     prompt: t('renameProjectTitle', oldName),
     value: oldName,
     placeHolder: t('newProjectName'),
-    validateInput: (v) => (!v || /[\\/:*?"<>|\s]/.test(v) ? t('invalidProjectName') : undefined),
+    validateInput: (v) => (!v || /[\\/:*?"<>|\s&;=$`']/.test(v) ? t('invalidProjectName') : undefined),
   });
   if (!name || name === oldName) return;
   try {
@@ -50,7 +50,7 @@ export async function syncProjectNameFromFolder(store: ProjectStore, node?: Tree
     vscode.window.showWarningMessage(t('syncFolderSpaces'));
     return;
   }
-  if (/[\\/:*?"<>|]/.test(folderName)) {
+  if (/[\\/:*?"<>|&;=$`']/.test(folderName)) {
     vscode.window.showWarningMessage(t('folderNameInvalid', folderName));
     return;
   }

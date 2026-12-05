@@ -33,8 +33,10 @@ import * as os from 'os';
 import * as path from 'path';
 import { ProjectStore, MrsProject, getInstall } from './projects';
 import { waitTaskProcess } from './taskRunner';
+import { beginExternalBuild, anyBuildActive } from './tasks';
 import { installLauncherPath } from '../core/toolchain';
 import { wvprojPath } from './openMrs';
+import { probeLinkLock, LINK_UTILITY_OWNER } from '../core/linkLock';
 import {
   sessionMainLog,
   sessionExthostLog,
@@ -65,9 +67,40 @@ export function setTimeoutOverrideForTests(seconds: number | undefined): void {
   timeoutOverrideForTests = seconds;
 }
 
-/** the effective timeout (fractional test override beats the setting) */
+/** hard bounds for the two MRS timeout settings (seconds) */
+const MIN_TIMEOUT_SEC = 30;
+const MAX_TIMEOUT_SEC = 3600;
+
+/**
+ * Defensive read of one MRS timeout setting (round16 P3 #49). settings.json
+ * is hand-editable user input: `setTimeout(NaN)` fires immediately, so a
+ * string/NaN value would make EVERY validate/build "time out" at once, and
+ * a value past Node's 32-bit timer range is run as 1 ms. Finite numbers are
+ * clamped into [30, 3600]; anything else falls back to `fallback` — both
+ * paths warn (naming the setting), so a mistyped value is never silent.
+ */
+export function readTimeoutSetting(key: string, fallback: number): number {
+  const raw: unknown = vscode.workspace.getConfiguration('mrvc').get<unknown>(key, fallback);
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const clamped = Math.min(MAX_TIMEOUT_SEC, Math.max(MIN_TIMEOUT_SEC, raw));
+    if (clamped !== raw) {
+      vscode.window.showWarningMessage(
+        `MRVC: "mrvc.${key}" is outside ${MIN_TIMEOUT_SEC}-${MAX_TIMEOUT_SEC} seconds (${raw}) — clamped to ${clamped} s.`
+      );
+    }
+    return clamped;
+  }
+  const shown = typeof raw === 'string' ? JSON.stringify(raw) : String(raw);
+  vscode.window.showWarningMessage(
+    `MRVC: "mrvc.${key}" must be a number of seconds (got ${shown}) — using the default ${fallback} s (valid: ${MIN_TIMEOUT_SEC}-${MAX_TIMEOUT_SEC}).`
+  );
+  return fallback;
+}
+
+/** the effective timeout (fractional test override beats the setting); the
+ *  clamp is a second line of defense for a caller that skipped the read */
 function effectiveTimeoutSec(setting: number): number {
-  return timeoutOverrideForTests ?? Math.max(30, setting);
+  return timeoutOverrideForTests ?? Math.min(MAX_TIMEOUT_SEC, Math.max(MIN_TIMEOUT_SEC, setting));
 }
 
 /** the per-generation flavor of the CURRENT install ('mrs2' fallback) */
@@ -638,6 +671,34 @@ function acquireMrsSlot(flavor: 'mrs2' | 'mrs3'): MrsLock | null {
   return null;
 }
 
+/**
+ * Refuse an MRS silent run while an MRVC build path is already building the
+ * SAME project, or while a WCH-Link operation holds the cross-process link
+ * lock (round16 P3 #99). The MRS silent run rewrites the makefile and
+ * compiles into the same <config> obj tree as F7 / Build All / MCP builds,
+ * and a flash/download reads that makefile and the artifacts while holding
+ * the link lock — starting on top of either corrupts the shared output. The
+ * WCH-LinkUtility owner is ignored: that GUI keeps the lock only while its
+ * window is open and never writes the project tree (the same rule as the
+ * MCP build-side probe, round16 P3 #17). Returns true when the caller must
+ * not start; the reason has already been shown.
+ */
+export function mrsRunRefused(root: string, projectName: string): boolean {
+  if (anyBuildActive(root)) {
+    vscode.window.showWarningMessage(t('buildAlreadyRunning', projectName));
+    return true;
+  }
+  const probe = probeLinkLock();
+  if (!probe.held || probe.owner === LINK_UTILITY_OWNER) return false;
+  if (probe.reason === 'symlink' || probe.reason === 'io_error') {
+    vscode.window.showErrorMessage(t('linkLockError', probe.lockPath, probe.error ?? probe.reason));
+  } else {
+    const holder = probe.owner ? `${probe.owner}${probe.pid ? `, pid ${probe.pid}` : ''}` : '';
+    vscode.window.showWarningMessage(holder ? t('linkOpBusyBy', holder) : t('linkOpBusy'));
+  }
+  return true;
+}
+
 function describe(v: MrsSilentResult, name: string): string {
   switch (v.verdict) {
     case 'built':
@@ -662,9 +723,11 @@ export async function mrsValidateCmd(store: ProjectStore, item?: { project?: unk
     return;
   }
   store.setActive(project);
-  const timeoutSec = vscode.workspace.getConfiguration('mrvc').get<number>('mrsValidate.timeoutSec', 180);
+  const timeoutSec = readTimeoutSetting('mrsValidate.timeoutSec', 180);
+  if (mrsRunRefused(project.root, project.projectName)) return;
   const lock = acquireMrsSlot(flavorOf());
   if (!lock) return;
+  const releaseExternal = beginExternalBuild(project.root);
   try {
     await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: t('mrsValidateProgress', project.projectName), cancellable: true },
@@ -688,6 +751,7 @@ export async function mrsValidateCmd(store: ProjectStore, item?: { project?: unk
       }
     );
   } finally {
+    releaseExternal();
     lock.release();
   }
 }
@@ -710,7 +774,14 @@ export async function mrsValidateAllCmd(store: ProjectStore): Promise<void> {
     vscode.window.showErrorMessage(t('mrsValidateNoIde', install.root));
     return;
   }
-  const timeoutSec = vscode.workspace.getConfiguration('mrvc').get<number>('mrsValidate.timeoutSec', 180);
+  // one gate preflight for the WHOLE batch (round16 P3 #99): a busy project
+  // or a live flash refuses the batch with ONE readable message instead of
+  // one popup per project (a build/flash starting later is still caught by
+  // the per-project check inside the loop)
+  for (const p of projects) {
+    if (mrsRunRefused(p.root, p.projectName)) return;
+  }
+  const timeoutSec = readTimeoutSetting('mrsValidate.timeoutSec', 180);
   const lock = acquireMrsSlot(flavorOf());
   if (!lock) return;
   const started = Date.now();
@@ -730,7 +801,21 @@ export async function mrsValidateAllCmd(store: ProjectStore): Promise<void> {
           }
           const p = projects[i];
           progress.report({ message: `(${i + 1}/${projects.length}) ${p.projectName}`, increment: 100 / projects.length });
-          const v = await runMrsSilent(p, 'build', timeoutSec, token, `MRVC MRS validate - ${p.projectName}`);
+          // per-project coordination with the MRVC build paths (round16 P3
+          // #99): a busy project is skipped — no verdict for it — while the
+          // rest of the batch continues; a flash starting later is caught by
+          // the next iteration's probe.
+          if (mrsRunRefused(p.root, p.projectName)) {
+            inconclusive++;
+            continue;
+          }
+          const releaseExternal = beginExternalBuild(p.root);
+          let v: MrsSilentResult;
+          try {
+            v = await runMrsSilent(p, 'build', timeoutSec, token, `MRVC MRS validate - ${p.projectName}`);
+          } finally {
+            releaseExternal();
+          }
           out().appendLine(`[${v.verdict}] ${p.projectName}${v.detail ? ' — ' + v.detail : ''} (${v.seconds}s)`);
           if (v.verdict === 'built') built++;
           else if (v.verdict === 'parsed') parsed++;
@@ -775,10 +860,12 @@ export async function buildWithMrsCmd(
     return;
   }
   store.setActive(project);
-  const timeoutSec = vscode.workspace.getConfiguration('mrvc').get<number>('mrsBuild.timeoutSec', 600);
+  const timeoutSec = readTimeoutSetting('mrsBuild.timeoutSec', 600);
   const titleKey = action === 'rebuild' ? 'mrsBuildTitleRebuild' : action === 'clean' ? 'mrsBuildTitleClean' : 'mrsBuildTitleBuild';
+  if (mrsRunRefused(project.root, project.projectName)) return;
   const lock = acquireMrsSlot(flavorOf());
   if (!lock) return;
+  const releaseExternal = beginExternalBuild(project.root);
   try {
     await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: t(titleKey, project.projectName), cancellable: true },
@@ -793,6 +880,9 @@ export async function buildWithMrsCmd(
           case 'compile-failed':
             vscode.window.showErrorMessage(t('mrsBuildCompileFailed', project.projectName));
             break;
+          case 'clean-failed':
+            vscode.window.showErrorMessage(t('mrsBuildCleanFailed', project.projectName));
+            break;
           case 'rejected':
             vscode.window.showErrorMessage(t('mrsValidateRejected', project.projectName, v.detail ?? ''));
             break;
@@ -805,6 +895,7 @@ export async function buildWithMrsCmd(
       }
     );
   } finally {
+    releaseExternal();
     lock.release();
   }
 }

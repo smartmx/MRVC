@@ -22,6 +22,12 @@ import { t } from '../core/i18n';
 /** the one live monitor terminal (a second start replaces it) */
 let terminal: vscode.Terminal | undefined;
 let pty: SdiPrintPty | undefined;
+/** a start is between the entry guard and the terminal hand-off — a second
+ *  start in that window must be a no-op, never a second pty (round16 P3 #63) */
+let starting = false;
+/** bumps on every stop so a start suspended in an await can see it was
+ *  cancelled and must not create a terminal */
+let startGeneration = 0;
 
 /** pty wrapper: bridges serialport's events into terminal writes */
 class SdiPrintPty implements vscode.Pseudoterminal {
@@ -30,6 +36,11 @@ class SdiPrintPty implements vscode.Pseudoterminal {
   private readonly closeEmitter = new vscode.EventEmitter<number | undefined>();
   readonly onDidClose = this.closeEmitter.event;
   private port: SerialPortLike | undefined;
+  private _dead = false;
+
+  get dead(): boolean {
+    return this._dead;
+  }
 
   constructor(
     private readonly mod: SerialportModule,
@@ -58,14 +69,17 @@ class SdiPrintPty implements vscode.Pseudoterminal {
       this.fail(t('sdiOpenError', err.message));
     });
     port.on('close', () => {
+      this._dead = true;
       this.writeEmitter.fire(`\r\n[MRVC] ${t('sdiClosed')}\r\n`);
     });
   }
 
   /** report a failure WITHOUT closing the terminal: firing close here would
    *  dispose the terminal and hide the reason (held port / unplugged link)
-   *  before the user could read it — the user closes the tab or retries */
+   *  before the user could read it — mark `_dead` so a subsequent launch
+   *  replaces this terminal instead of refocusing a dead session (round13 P3 #8) */
   private fail(message: string): void {
+    this._dead = true;
     this.writeEmitter.fire(`\r\n[MRVC] ${message}\r\n`);
     if (/denied|busy|占用/i.test(message)) this.writeEmitter.fire(`[MRVC] ${t('sdiPortBusyHint')}\r\n`);
   }
@@ -100,62 +114,90 @@ export function initSdiMonitor(context: vscode.ExtensionContext): void {
 
 /** start (or focus) the SDI PRINT monitor terminal */
 export async function sdiPrintMonitorCmd(): Promise<void> {
+  // ONE start at a time (round16 P3 #63): the terminal guard below is
+  // separated from the terminal creation by awaits (port enumeration, the
+  // multi-link quick pick). A second invocation in that window used to pass
+  // the guard too, build a second pty + terminal, and leave the first one —
+  // and its COM handle — untracked, so Stop disposed only the second.
+  if (starting) return;
   if (terminal) {
-    terminal.show(true);
-    return;
-  }
-  const mod = resolveSerialPortModule();
-  if (!mod) {
-    vscode.window.showErrorMessage(t('sdiSerialMissing'));
-    return;
-  }
-  const cfg = vscode.workspace.getConfiguration('mrvc');
-  let portPath = cfg.get<string>('sdiPrint.port', '').trim();
-  let label = portPath;
-  if (!portPath) {
-    let ports;
-    try {
-      ports = listWchLinkSerialPorts(await mod.SerialPort.list());
-    } catch (e) {
-      vscode.window.showErrorMessage(t('sdiListError', e instanceof Error ? e.message : String(e)));
+    if (pty && !pty.dead) {
+      terminal.show(true);
       return;
     }
-    if (!ports.length) {
-      // no link present: any remembered "enabled" state is no longer current
-      // (an unplug clears the link's SDI switch), so the Info row degrades
-      // to unknown instead of lying
-      resetSdiPrintfStatus();
-      vscode.window.showErrorMessage(t('sdiNoPort'));
-      return;
-    }
-    let chosen = ports[0];
-    if (ports.length > 1) {
-      const pick = await vscode.window.showQuickPick(
-        ports.map((p) => ({ label: p.label, description: p.path, port: p })),
-        { title: t('sdiPickTitle') }
-      );
-      if (!pick) return;
-      chosen = pick.port;
-    }
-    portPath = chosen.path;
-    label = chosen.label;
-  }
-  const baud = cfg.get<number>('sdiPrint.baud', 115200);
-  pty = new SdiPrintPty(mod, portPath, baud);
-  pty.onDidClose(() => {
-    // port closed by the OS/driver/unplug — retire the terminal entry
-    terminal?.dispose();
+    // Clear references BEFORE dispose so async onDidCloseTerminal cannot clear a newly opened session
+    const stale = terminal;
     settleTerminal();
-  });
-  terminal = vscode.window.createTerminal({
-    name: `SDI PRINT - ${label}`,
-    pty,
-  });
-  terminal.show(true);
+    stale.dispose();
+  }
+  starting = true;
+  const gen = ++startGeneration;
+  // re-checked after EVERY await: a Stop (or a superseding start) retires
+  // this attempt, so a cancelled start never creates a terminal
+  const current = (): boolean => starting && gen === startGeneration;
+  try {
+    const mod = resolveSerialPortModule();
+    if (!mod) {
+      vscode.window.showErrorMessage(t('sdiSerialMissing'));
+      return;
+    }
+    const cfg = vscode.workspace.getConfiguration('mrvc');
+    let portPath = cfg.get<string>('sdiPrint.port', '').trim();
+    let label = portPath;
+    if (!portPath) {
+      let ports;
+      try {
+        ports = listWchLinkSerialPorts(await mod.SerialPort.list());
+      } catch (e) {
+        vscode.window.showErrorMessage(t('sdiListError', e instanceof Error ? e.message : String(e)));
+        return;
+      }
+      if (!current()) return;
+      if (!ports.length) {
+        // no link present: any remembered "enabled" state is no longer current
+        // (an unplug clears the link's SDI switch), so the Info row degrades
+        // to unknown instead of lying
+        resetSdiPrintfStatus();
+        vscode.window.showErrorMessage(t('sdiNoPort'));
+        return;
+      }
+      let chosen = ports[0];
+      if (ports.length > 1) {
+        const pick = await vscode.window.showQuickPick(
+          ports.map((p) => ({ label: p.label, description: p.path, port: p })),
+          { title: t('sdiPickTitle') }
+        );
+        if (!current()) return;
+        if (!pick) return;
+        chosen = pick.port;
+      }
+      portPath = chosen.path;
+      label = chosen.label;
+    }
+    const baud = cfg.get<number>('sdiPrint.baud', 115200);
+    pty = new SdiPrintPty(mod, portPath, baud);
+    pty.onDidClose(() => {
+      // port closed by the OS/driver/unplug — retire the terminal entry
+      terminal?.dispose();
+      settleTerminal();
+    });
+    terminal = vscode.window.createTerminal({
+      name: `SDI PRINT - ${label}`,
+      pty,
+    });
+    terminal.show(true);
+  } finally {
+    // only the attempt that OWNS the flag may clear it — a start cancelled by
+    // Stop followed by a fresh start must not clear the new one's flag
+    if (gen === startGeneration) starting = false;
+  }
 }
 
 /** stop the running monitor (the terminal entry disappears with it) */
 export function sdiPrintStopCmd(): void {
+  // a start suspended in the port-list/dialog await sees this as cancelled
+  startGeneration++;
+  starting = false;
   if (!terminal) {
     vscode.window.showInformationMessage(t('sdiStopNone'));
     return;
