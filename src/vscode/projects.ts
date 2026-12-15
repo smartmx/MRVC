@@ -5,7 +5,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Cproject } from '../core/cproject';
+import { Cproject, foldPathOnPlatform } from '../core/cproject';
 import { isOutsideRelPath } from '../core/macros';
 import { MrsProjectFile, readProjectFile, linkedFolderMap, watchableLinkedDirs } from '../core/projectFile';
 import { migrateLegacyCppNature } from '../core/projectType';
@@ -13,7 +13,7 @@ import { readTemplate, TemplateData } from '../core/templateFile';
 import { selectInstall, InstallSelection, InstallFieldCheck, flavorLabel, launcherFileNames, mergeCustomToolchains, CustomToolchain, MrsInstall, selectToolchain, toolchainArchProblem, ToolchainInfo } from '../core/toolchain';
 import { findProjectRoots, isLegalProjectRoot } from '../core/discover';
 import { parseSolution } from '../core/solution';
-import { SOURCE_WATCHER_GLOB } from '../core/scan';
+import { SOURCE_WATCHER_GLOB, classifySourceExt } from '../core/scan';
 import { t } from '../core/i18n';
 
 export class MrsProject {
@@ -85,6 +85,25 @@ export class MrsProject {
     );
     if (!link) return undefined;
     return path.join(link.name, path.relative(link.location, fsPath)).split(path.sep).join('/');
+  }
+
+  /**
+   * True when a path belongs to this project for source-set change tracking:
+   * inside the root, inside an explicit `.project` link (both `logicPathOf`),
+   * or inside an IMPLICIT linked folder. Newer EVT projects keep their shared
+   * folders (Startup / Core / Ld / …) only in the MRS2 model, so they exist
+   * solely as Cproject-resolved sourceEntries links — the linked-dir watcher
+   * covers them, `logicPathOf` does not, and their file events were dropped.
+   * Linked folders are compared case-folded: watcher events carry the
+   * editor's path spelling, which need not match the stored link text.
+   */
+  ownsSourcePath(fsPath: string, folded = foldPathOnPlatform(path.resolve(fsPath))): boolean {
+    if (this.logicPathOf(fsPath)) return true;
+    for (const dir of this.cproject.linkedFolders.values()) {
+      const base = foldPathOnPlatform(path.resolve(dir));
+      if (folded === base || folded.startsWith(base + path.sep)) return true;
+    }
+    return false;
   }
 
   get hexPath(): string {
@@ -209,6 +228,13 @@ export class MrsSolution {
   }
 }
 
+export interface ProjectChangeEvent {
+  /** specific project roots affected (when omitted or `all: true`, every
+   *  loaded project should be treated as invalidated) */
+  roots?: string[];
+  all?: boolean;
+}
+
 export class ProjectStore implements vscode.Disposable {
   private projects = new Map<string, MrsProject>(); // key: root path (lowercase on win)
   private solutions = new Map<string, MrsSolution>(); // key: .wvsln path (lowercase on win)
@@ -232,6 +258,13 @@ export class ProjectStore implements vscode.Disposable {
   private treeDirsTimer: NodeJS.Timeout | undefined;
   private readonly _onDidChange = new vscode.EventEmitter<void>();
   readonly onDidChange = this._onDidChange.event;
+  /** fires ONLY when the project set, project configuration, or compilable
+   *  source-file set changed — NOT on pure active-project selection changes
+   *  (setActive). Carries the affected project root(s) when known so
+   *  IntelliSense and asmNavigation caches can invalidate O(1) affected
+   *  projects instead of rescanning the entire workspace (Batch 3). */
+  private readonly _onDidChangeProjects = new vscode.EventEmitter<ProjectChangeEvent>();
+  readonly onDidChangeProjects = this._onDidChangeProjects.event;
 
   constructor(private context: vscode.ExtensionContext) {
     this.watchWorkspaceSources();
@@ -281,6 +314,32 @@ export class ProjectStore implements vscode.Disposable {
     this.treeRefreshSuspendCount = Math.max(0, this.treeRefreshSuspendCount - 1);
     if (this.treeRefreshSuspendCount === 0 && this.pendingTreeDirs.size) {
       this.scheduleTreeDirsFlush();
+    }
+  }
+
+  /** record a source-file creation/deletion: always refreshes the scoped tree
+   *  dir, and notifies IntelliSense listeners when the file has a compilable
+   *  source extension (so new/deleted .c/.cpp/.S files reach compile_commands
+   *  without needing a build or a full-store fire). */
+  private noteSourceFileChange(uri: vscode.Uri): void {
+    this.noteTreeDirs(path.dirname(uri.fsPath));
+    if (classifySourceExt(uri.fsPath)) {
+      // locate EVERY loaded project owning this path (root, explicit OR
+      // implicit linked folder) so incremental IntelliSense / asmNavigation
+      // caches invalidate only the affected projects — and ignore unrelated
+      // files outside all projects
+      const affected: string[] = [];
+      const folded = foldPathOnPlatform(path.resolve(uri.fsPath));
+      for (const p of this.projects.values()) {
+        try {
+          if (p.ownsSourcePath(uri.fsPath, folded)) affected.push(p.root);
+        } catch {
+          // ignore unreadable project
+        }
+      }
+      if (affected.length) {
+        this._onDidChangeProjects.fire({ roots: affected });
+      }
     }
   }
 
@@ -465,6 +524,7 @@ export class ProjectStore implements vscode.Disposable {
       this.saveState();
       this.watchProject(root);
       this._onDidChange.fire();
+      this._onDidChangeProjects.fire({ roots: [proj.root] });
       return proj;
     } catch (e) {
       vscode.window.showErrorMessage(t('openProjectFailed', msg(e)));
@@ -495,6 +555,7 @@ export class ProjectStore implements vscode.Disposable {
     }
     this.saveState();
     this._onDidChange.fire();
+    this._onDidChangeProjects.fire({ all: true });
     return sol;
   }
 
@@ -503,6 +564,7 @@ export class ProjectStore implements vscode.Disposable {
     if (this.solutions.delete(MrsSolution.key(file))) {
       this.saveState();
       this._onDidChange.fire();
+      this._onDidChangeProjects.fire({ all: true });
     }
   }
 
@@ -514,6 +576,7 @@ export class ProjectStore implements vscode.Disposable {
     }
     this.saveState();
     this._onDidChange.fire();
+    this._onDidChangeProjects.fire({ roots: [root] });
   }
 
   /**
@@ -536,6 +599,7 @@ export class ProjectStore implements vscode.Disposable {
     // 2026-11-12: deleted flattened logs stayed in the tree across refreshes).
     // Fire unconditionally: the tree re-reads every folder in getChildren.
     this._onDidChange.fire();
+    this._onDidChangeProjects.fire({ all: true });
   }
 
   reloadActive(): void {
@@ -549,6 +613,7 @@ export class ProjectStore implements vscode.Disposable {
       }
     }
     this._onDidChange.fire();
+    this._onDidChangeProjects.fire(p ? { roots: [p.root] } : { all: true });
   }
 
   /** re-parse the active project WITHOUT firing a tree refresh — used by the
@@ -584,6 +649,7 @@ export class ProjectStore implements vscode.Disposable {
       }
     }
     this._onDidChange.fire();
+    this._onDidChangeProjects.fire(proj ? { roots: [proj.root] } : { all: true });
   }
 
   /**
@@ -666,6 +732,7 @@ export class ProjectStore implements vscode.Disposable {
         this.syncLinkedWatchers(p);
         this.syncOutputWatchers(p);
         this._onDidChange.fire();
+        this._onDidChangeProjects.fire({ roots: [p.root] });
       }
     };
     const onDelete = () => {
@@ -682,7 +749,7 @@ export class ProjectStore implements vscode.Disposable {
     // watchWorkspaceSources cannot see them). Content EDITS don't change the
     // tree (same entry, same flags) — only create/delete do.
     const srcWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root, SOURCE_WATCHER_GLOB));
-    const srcBump = (uri: vscode.Uri) => this.noteTreeDirs(path.dirname(uri.fsPath));
+    const srcBump = (uri: vscode.Uri) => this.noteSourceFileChange(uri);
     this.watchers.set(key, [
       watcher,
       watcher.onDidChange(onChange),
@@ -738,7 +805,7 @@ export class ProjectStore implements vscode.Disposable {
       if (perKey.has(dir)) continue;
       if (!fs.existsSync(dir)) continue;
       const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(dir, SOURCE_WATCHER_GLOB));
-      const bump = (uri: vscode.Uri) => this.noteTreeDirs(path.dirname(uri.fsPath));
+      const bump = (uri: vscode.Uri) => this.noteSourceFileChange(uri);
       perKey.set(dir, [w, w.onDidCreate(bump), w.onDidDelete(bump)]);
     }
   }
@@ -795,7 +862,7 @@ export class ProjectStore implements vscode.Disposable {
     if (this.srcWatchers.length) return;
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
       const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, SOURCE_WATCHER_GLOB));
-      const bump = (uri: vscode.Uri) => this.noteTreeDirs(path.dirname(uri.fsPath));
+      const bump = (uri: vscode.Uri) => this.noteSourceFileChange(uri);
       this.srcWatchers.push(watcher, watcher.onDidCreate(bump), watcher.onDidDelete(bump));
     }
   }
@@ -838,6 +905,7 @@ export class ProjectStore implements vscode.Disposable {
     this.outputWatchGlob.clear();
     if (this.treeDirsTimer) clearTimeout(this.treeDirsTimer);
     this._onDidChange.dispose();
+    this._onDidChangeProjects.dispose();
     this._onTreeDirsChanged.dispose();
   }
 }
@@ -1130,4 +1198,43 @@ function reportSettingWriteFailure(key: string, e: unknown): void {
   void vscode.window.showErrorMessage(
     `MRVC: writing ${key} failed — ${msg(e)}. Change the value in Settings manually.`
   );
+}
+
+/**
+ * Resolve the single MRS project owning `fsPath` (2026-12-11 R-2 / sup-7):
+ * checks `ownsSourcePath` (project root + explicit `.project` links + implicit
+ * `.cproject` `linkedFolders`) when present, falling back to `logicPathOf` for
+ * lightweight test doubles.
+ *
+ * Tie-breaking when multiple projects share the same linked file:
+ *  1. The active project, if it is among the matches;
+ *  2. A unique physical owner (file resides under `p.root`, not merely linked);
+ *  3. Otherwise `null` — never guess via `matches[0]`, `store.active`, or
+ *     `store.all[0]` when a file is outside every project or ambiguously shared.
+ */
+export function resolveProjectOwner(
+  store: Pick<ProjectStore, 'all' | 'active'>,
+  fsPath: string
+): MrsProject | null {
+  const folded = foldPathOnPlatform(path.resolve(fsPath));
+  const matches: MrsProject[] = [];
+  for (const p of store.all) {
+    try {
+      const owns =
+        typeof p.ownsSourcePath === 'function' ? p.ownsSourcePath(fsPath, folded) : !!p.logicPathOf(fsPath);
+      if (owns) matches.push(p);
+    } catch {
+      // an unreadable .project must not break navigation/dimming
+    }
+  }
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0];
+  const active = store.active;
+  const activeMatch = active ? matches.find((p) => p === active) : undefined;
+  if (activeMatch) return activeMatch;
+  const physical = matches.filter((p) => {
+    const rel = path.relative(foldPathOnPlatform(path.resolve(p.root)), folded);
+    return rel === '' || !isOutsideRelPath(rel);
+  });
+  return physical.length === 1 ? physical[0] : null;
 }

@@ -1,4 +1,4 @@
-# MRVC MCP 服务器（`mrvc-mcp`，V0.3.9 二十七个工具）
+# MRVC MCP 服务器（`mrvc-mcp`，V0.4.0 二十九个工具）
 
 当 AI 客户端通过 stdio 挂载了 `mrvc-mcp`（由 MRVC 扩展导出的独立 MCP 服务器，零 `vscode` 依赖）时，**优先使用 `mrvc_*` MCP 工具**完成工程发现、读写、构建、分析、导出与硬件烧录控制——无需手改 `.cproject`/`.project` XML 或手拼命令行。
 
@@ -8,7 +8,7 @@
 
 ```
 <导出位置>/mrvc-mcp/
-├── mcp-server.js          # 独立 stdio JSON-RPC MCP 服务器（27 工具）
+├── mcp-server.js          # 独立 stdio JSON-RPC MCP 服务器（29 工具）
 ├── package.json           # 导出标记（name=mrvc-mcp-server、version、mrvc.installPaths、mrsVersion）
 ├── README.md              # 客户端配置说明与环境变量指南
 ├── mrvc-skills/           # 随导出的同名 Skill 包（可直接复制/链接到 AI 客户端 skills 目录）
@@ -37,14 +37,15 @@ MCP 客户端（Claude Code / ZCode / OpenCode / Cursor 等）标准配置：
 - `MRVC_LINK_LOCK_PATH`：覆盖跨进程 WCH-Link 咨询锁文件路径（缺省为 `~/.mrvc/link-op.lock`，与 VS Code 扩展下载/掉电复位/属性页硬件操作/WCH-LinkUtility 及 MCP 的 4 个硬件工具共享互斥；构建/清理/重构类 MCP 工具走进程内串行互斥，并只读探测跨进程链路锁以避开进行中的烧录/复位，WCH-LinkUtility 会话豁免）。
 - 导出目录下的 `package.json` 会记录 `mrvc.skillFiles`，重新导出在目标真实路径的 `.mrvc-export.lock`（30 分钟租期并显式续租）下按 `payload → prune → marker → README` 顺序执行，并在锁内复核 foreign/降级确认；单次删除失败会保留旧标记供下次重试，升级自无记录旧导出时保守保留原有文件并提示手动检查。
 
-## 二十七个工具清单（按工作流分组）
+## 二十九个工具清单（按工作流分组）
 
-### 1. 工程发现与只读检查（10 个，严格零写入）
+### 1. 工程发现与只读检查（11 个，严格零写入）
 
 | 工具 | 用途 |
 |---|---|
 | `mrvc_discover_projects` | 递归发现合法工程（必须同时具备 `*.wvproj` + `.project` + `.cproject`，跟随 junction/符号链接并防环），返回摘要 |
 | `mrvc_get_install_info` | 解析当前生效 MRS 安装（MRS2/MRS3/纯工具链）、可用工具链列表、make 与 OpenOCD 路径 |
+| `mrvc_list_project_templates` | 列出 MRS 安装自带的新建工程模板（SDK 模板树，按系列 → RTOS → 芯片分组）；`series`/`rtos` 按名称匹配（Windows 不区分大小写）、`chip` 不区分大小写子串过滤，未命中回列可用项；严格只读 |
 | `mrvc_get_project_config` | 读取活动配置、全部配置名、C/C++ 模式、工具链、产物名、链接目录与真实 `-I/-D` 编译示例行（并提示悬空 sourceEntry） |
 | `mrvc_audit_project` | 只读体检全部 `<cconfiguration>`（无 value 的枚举选项、非法 `.template` Address、`rvGcc` 形态、XML 结构、`.cproject` 解析失败归入可修复 `project-xml`、`.project`/`.cproject` 同名及陈旧链接）；`ok` 仅按可修复项计数判定，report-only 单列 |
 | `mrvc_check_preprocessor` | 检查活动配置 C / C++ / Assembler 三份 `-D` 列表的同名异值分歧（只读报告） |
@@ -68,7 +69,13 @@ MCP 客户端（Claude Code / ZCode / OpenCode / Cursor 等）标准配置：
 | `mrvc_change_linked_folder_target` | 改写已有链接的 `locationURI` 为 `PARENT-N-PROJECT_LOC`（不改链接名）；禁止自环、祖先目录与工程根；目标可暂不存在但响应附 warning |
 | `mrvc_remove_linked_folder` | 按链接名删除 `.project` 链接并遍历全部配置同步清理 `.cproject` 引用（C/C++/Asm include、命名 `sourceEntry`、根排除标记） |
 
-### 3. 构建、单文件编译、清理与导出（5 个）
+### 3. 新建工程（1 个，只新建目录、不走备份壳）
+
+| 工具 | 用途与关键约束 |
+|---|---|
+| `mrvc_create_project` | 按 `series`/`rtos`/`chip` 选模板（拼写以 `mrvc_list_project_templates` 为准，Windows 上不区分大小写），在 `parentDir`（须为绝对路径）下新建 `<name>` 工程目录；`artifactType=lib` 建静态库工程。只新建目录、从不覆盖已有目录；名称非法、模板未知、参数不全时不动磁盘，解压失败时清理半成品目录；走进程内串行互斥（不探测链路锁）。解压阶段同步执行（数秒），期间不响应取消通知；返回 `projectRoot`，可直接 `mrvc_build` |
+
+### 4. 构建、单文件编译、清理与导出（5 个）
 
 | 工具 | 用途与关键约束 |
 |---|---|
@@ -78,16 +85,16 @@ MCP 客户端（Claude Code / ZCode / OpenCode / Cursor 等）标准配置：
 | `mrvc_export_cmake` | 生成 `CMakeLists.txt`（已存在时需传 `overwrite: true`）；C++ 工程使用 C++ 链接选项，纳入 `USER_OBJS` 与 WCH 辅助库，`-T`/`-L`/`-Wl,-Map` 映射进导出树相对路径，跨盘链接导出为 `Shared/...`，全部写入值拒绝反引号 |
 | `mrvc_generate_intellisense_db` | 生成 `.vscode/compile_commands.json`（包含已排除文件以便编辑器跳转）；先经 `resolveContainedMetaDir` / `assertContainedMetaFile` 校验 `.vscode` 非符号链接/junction 且路径受限于工程根内，再原子 `.tmp` + `rename` 写盘 |
 
-### 4. 硬件操作与强安全门禁（3 个）
+### 5. 硬件操作与强安全门禁（3 个）
 
 | 工具 | 门禁条件 |
 |---|---|
-| `mrvc_flash` | 必须存在本机由扩展**手动下载成功**后写入的 `.vscode/mrvc/flash-verified.json`，且 `.template` SHA-256 与整套 FlashPlan 指纹（固件路径/地址/verify/reset/eraseAll/banks/board cfg 路径与内容哈希/openocd 路径/powerOn 轨）**逐字段一致**（允许重新编译同路径固件，改动参数未重新手动下载即拒绝并回列期望指纹） |
+| `mrvc_flash` | 必须存在本机由扩展**手动下载成功**后写入的 `.vscode/mrvc/flash-verified.json`，且 `.template` SHA-256 与整套 FlashPlan 指纹（固件路径/地址/verify/reset/eraseAll/banks/board cfg 路径与内容哈希/openocd 路径/powerOn 轨）**逐字段一致**（烧录脚本哈希对转小写后的脚本内容计算、Windows 上路径比较不区分大小写——工程 `root` 用另一种盘符/目录大小写拼写不算偏离；脚本含大写或扩展/导出 MCP 副本版本不一致时需在扩展里重新手动下载一次并重新导出 MCP 副本；允许重新编译同路径固件，改动参数未重新手动下载即拒绝，回列期望指纹并点名不一致的字段）。没有有效凭据（缺失、失效、旧格式或参数不一致）时返回 `needsUserConfirmation`（附 `unverified` 原因与本次参数摘要）：**先问用户**选「在扩展里手动下载一次生成凭据」还是「强制烧录」；只有用户明确选择强制后才带 `force: true` 重调——强制烧录成功即写入凭据（之后同参数不再提示），失败不写；凭据有效且一致时 `force` 无效果 |
 | `mrvc_power_off_reset` | 使用独立凭据 `.vscode/mrvc/power-verified.json`（需先在扩展手动执行过 Power-Off Reset），严格校验电压（仅 `3v3`/`5v`）及延时/board cfg/openocd 指纹；电源日志写至 `.vscode/mrvc/power/`；OFF 阶段失败或取消时尽力恢复 ON；普通 WCH-Link 拒绝（仅 LinkE/DAPLink/LinkW） |
 | `mrvc_set_power_output` | 立即切换电源轨（off → 延时 → on，不做会话状态锁存）；严格校验电压（仅 `3v3`/`5v`），同样绑定 `power-verified.json` 与支持电源控制的 Link 型号门禁，OFF 失败/取消时尽力恢复 ON |
 
 ## 安全与并发契约要点
 
-- **写保护壳（`withBackup`）**：所有 9 个写工具在修改前将触及的 `.cproject`/`.project`/`<name>.wvproj`/`.template`/`*.launch` 备份至 `.vscode/mrvc/mcp-backup/<stamp>/`（戳含毫秒与序号防同秒碰撞），写后重新解析 `.cproject`/`.template`，任何校验失败自动恢复原文件。
+- **写保护壳（`withBackup`）**：所有 9 个写工具在修改前将触及的 `.cproject`/`.project`/`<name>.wvproj`/`.template`/`*.launch` 备份至 `.vscode/mrvc/mcp-backup/<stamp>/`（戳含毫秒与序号防同秒碰撞），写后重新解析 `.cproject`/`.template`，任何校验失败自动恢复原文件。新建工程的 `mrvc_create_project` 不走该壳——它只新建目录、从不修改既有工程。
 - **`.gitignore` fail-closed**：所有 `.vscode/mrvc/` 元数据写盘（`flash-verified.json`、`power-verified.json`、`output-history.json`）都通过跨进程历史锁先确认同目录 `.gitignore` 已包含对应忽略规则；若 `.gitignore` 为链接/目录或写入确认失败，则拒绝写盘并保证旧文件与临时文件不残留。
 - **协议、互斥与取消清理**：仅对带 `id` 的 JSON-RPC 请求应答，`initialize` 固定应答受支持协议版本；构建与硬件工具共用进程内互斥锁并支持 `notifications/cancelled` 取消（通过 `AsyncLocalStorage` 传递取消信号并终止子进程树；Windows 超时与取消调用 `taskkill /PID /T /F` 清理整棵进程树，Linux/macOS 杀进程组）。

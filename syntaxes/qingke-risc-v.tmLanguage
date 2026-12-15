@@ -35,21 +35,183 @@
       <string>comment.block.riscv</string>
     </dict>
 
-    <!-- C preprocessor lines (.S files run through cpp): known keywords
-         only, so `# comment` still falls through to the comment rule. Only
-         the directive itself is captured — the rest of the line (the
-         #include path string, a trailing // note) stays with its own rules -->
+    <!-- C preprocessor lines (.S files run through cpp). The directive word
+         carries the SAME scope family the C/C++ grammar uses —
+         keyword.control.directive.* on the word, punctuation.definition on
+         the # — so every theme colours it the way it colours C: the single
+         `meta.preprocessor` scope the old rule put on the prefix matches no
+         rule of the mainstream themes and stayed uncoloured. `# comment`
+         still falls through to the comment rule: only whole directive words
+         match, case-sensitively like cpp's. The conditional line is a
+         begin/end context that closes at the end of the line; a line that
+         ends with a backslash keeps it open for the continued expression -->
     <dict>
       <key>comment</key>
-      <string>C preprocessor directive</string>
-      <key>match</key>
-      <string>^[ \t]*(#[ \t]*(?:include|include_next|define|undef|if|ifdef|ifndef|elif|else|endif|pragma|line|error|warning)\b)</string>
+      <string>C preprocessor conditional line (directive + expression): every identifier on the line is a macro name</string>
+      <key>begin</key>
+      <string>^[ \t]*(#)[ \t]*(ifdef|ifndef|elifdef|elifndef|elif|if)\b</string>
+      <key>end</key>
+      <string>(?<!\\)(?=\n)</string>
       <key>captures</key>
       <dict>
         <key>1</key>
         <dict>
           <key>name</key>
-          <string>meta.preprocessor.riscv</string>
+          <string>punctuation.definition.directive.riscv</string>
+        </dict>
+        <key>2</key>
+        <dict>
+          <key>name</key>
+          <string>keyword.control.directive.conditional.riscv</string>
+        </dict>
+      </dict>
+      <key>patterns</key>
+      <array>
+        <dict>
+          <key>comment</key>
+          <string>block comment</string>
+          <key>begin</key>
+          <string>/\*</string>
+          <key>end</key>
+          <string>\*/</string>
+          <key>name</key>
+          <string>comment.block.riscv</string>
+        </dict>
+        <dict>
+          <key>comment</key>
+          <string>line comment (//) — honours C backslash line-continuation so a trailing \ keeps comment scope instead of leaking macro scope onto the next line</string>
+          <key>begin</key>
+          <string>//</string>
+          <key>end</key>
+          <string>(?<!\\)(?=\n)</string>
+          <key>name</key>
+          <string>comment.line.double-slash.riscv</string>
+        </dict>
+        <dict>
+          <key>comment</key>
+          <string>double-quoted string</string>
+          <key>match</key>
+          <string>"(?:[^"\\]|\\.)*"?</string>
+          <key>name</key>
+          <string>string.quoted.double.riscv</string>
+        </dict>
+        <dict>
+          <key>comment</key>
+          <string>character literal</string>
+          <key>match</key>
+          <string>'(?:\\.|[^\\'])'</string>
+          <key>name</key>
+          <string>constant.character.riscv</string>
+        </dict>
+        <dict>
+          <key>comment</key>
+          <string>hex/binary/decimal number</string>
+          <key>match</key>
+          <string>-?\b(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+)\b</string>
+          <key>name</key>
+          <string>constant.numeric.riscv</string>
+        </dict>
+        <dict>
+          <key>comment</key>
+          <string>the defined operator</string>
+          <key>match</key>
+          <string>\bdefined\b</string>
+          <key>name</key>
+          <string>keyword.control.definition.riscv</string>
+        </dict>
+        <dict>
+          <key>comment</key>
+          <string>macro name</string>
+          <key>match</key>
+          <string>\b[A-Za-z_][A-Za-z0-9_]*\b</string>
+          <key>name</key>
+          <string>entity.name.function.preprocessor.riscv</string>
+        </dict>
+      </array>
+    </dict>
+    <dict>
+      <key>comment</key>
+      <string>C preprocessor conditional branch without expression</string>
+      <key>match</key>
+      <string>^[ \t]*(#)[ \t]*(else|endif)\b</string>
+      <key>captures</key>
+      <dict>
+        <key>1</key>
+        <dict>
+          <key>name</key>
+          <string>punctuation.definition.directive.riscv</string>
+        </dict>
+        <key>2</key>
+        <dict>
+          <key>name</key>
+          <string>keyword.control.directive.conditional.riscv</string>
+        </dict>
+      </dict>
+    </dict>
+    <dict>
+      <key>comment</key>
+      <string>C preprocessor #define / #undef (the macro name is capture 4)</string>
+      <key>match</key>
+      <string>^[ \t]*(#)[ \t]*(?:(define)|(undef))\b[ \t]*([A-Za-z_][A-Za-z0-9_]*)?</string>
+      <key>captures</key>
+      <dict>
+        <key>1</key>
+        <dict>
+          <key>name</key>
+          <string>punctuation.definition.directive.riscv</string>
+        </dict>
+        <key>2</key>
+        <dict>
+          <key>name</key>
+          <string>keyword.control.directive.define.riscv</string>
+        </dict>
+        <key>3</key>
+        <dict>
+          <key>name</key>
+          <string>keyword.control.directive.undef.riscv</string>
+        </dict>
+        <key>4</key>
+        <dict>
+          <key>name</key>
+          <string>entity.name.function.preprocessor.riscv</string>
+        </dict>
+      </dict>
+    </dict>
+    <dict>
+      <key>comment</key>
+      <string>C preprocessor #include / #include_next (the path string is coloured by the string rule)</string>
+      <key>match</key>
+      <string>^[ \t]*(#)[ \t]*(include_next|include)\b</string>
+      <key>captures</key>
+      <dict>
+        <key>1</key>
+        <dict>
+          <key>name</key>
+          <string>punctuation.definition.directive.riscv</string>
+        </dict>
+        <key>2</key>
+        <dict>
+          <key>name</key>
+          <string>keyword.control.import.include.riscv</string>
+        </dict>
+      </dict>
+    </dict>
+    <dict>
+      <key>comment</key>
+      <string>C preprocessor #pragma / #line / #error / #warning</string>
+      <key>match</key>
+      <string>^[ \t]*(#)[ \t]*(pragma|line|error|warning)\b</string>
+      <key>captures</key>
+      <dict>
+        <key>1</key>
+        <dict>
+          <key>name</key>
+          <string>punctuation.definition.directive.riscv</string>
+        </dict>
+        <key>2</key>
+        <dict>
+          <key>name</key>
+          <string>keyword.control.directive.riscv</string>
         </dict>
       </dict>
     </dict>
@@ -65,9 +227,11 @@
     </dict>
     <dict>
       <key>comment</key>
-      <string>line comment (//)</string>
-      <key>match</key>
-      <string>//.*</string>
+      <string>line comment (//) — honours C backslash line-continuation so a trailing \ keeps comment scope onto the continued line</string>
+      <key>begin</key>
+      <string>//</string>
+      <key>end</key>
+      <string>(?<!\\)(?=\n)</string>
       <key>name</key>
       <string>comment.line.double-slash.riscv</string>
     </dict>
@@ -166,21 +330,40 @@
       <string>variable.other.register.riscv</string>
     </dict>
 
-    <!-- assembler directives: data-emitting -->
+    <!-- assembler directives. Both name lists are the union of the directives
+         the GNU as of the WCH toolchains accepts (each candidate was assembled
+         by the installed GCC8/GCC12/GCC15 assemblers; "unknown pseudo-op"
+         means not a directive — e.g. `.float16` is accepted by GCC15's
+         riscv32-wch-elf-as). The lookbehind keeps symbol-suffix dots such
+         as foo.size uncoloured. Two names stay listed although no installed
+         assembler takes them: inst (another assembler's spelling of insn) and
+         rodata (GNU as spells it `.section .rodata`). Data-emitting first -->
     <dict>
       <key>comment</key>
       <string>data directives</string>
       <key>match</key>
-      <string>(?i)(?<![A-Za-z0-9_$.])\.(?:byte|half|word|dword|2byte|4byte|8byte|short|long|quad|float|double|ascii|asciz|string|zero|space|skip|incbin|inst|sleb128|uleb128)\b</string>
+      <string>(?i)(?<![A-Za-z0-9_$.])\.(?:byte|2byte|4byte|8byte|half|hword|short|word|long|int|quad|dword|octa|float|double|single|float16|ascii|asciz|string8|string16|string32|string64|string|zero|space|skip|fill|sleb128|uleb128|dtprelword|dtpreldword|incbin|inst|dc(?:\.a|\.b|\.d|\.l|\.s|\.w|\.x)?|dcb(?:\.b|\.d|\.l|\.s|\.w|\.x)?|ds(?:\.b|\.d|\.l|\.p|\.s|\.w|\.x)?)\b</string>
       <key>name</key>
       <string>storage.type.riscv</string>
     </dict>
-    <!-- assembler directives: sections/symbols/flow -->
+    <!-- assembler directives: sections, symbols, alignment, layout, macros
+         and repetition, conditional assembly, diagnostics, debug, listing -->
     <dict>
       <key>comment</key>
       <string>assembler control directives</string>
       <key>match</key>
-      <string>(?i)(?<![A-Za-z0-9_$.])\.(?:text|data|rodata|bss|section|pushsection|popsection|previous|globl|global|local|weak|extern|type|size|align|p2align|balign|set|equ|equiv|eqv|macro|endm|end|include|option|attribute|insn|reloc|ident|file|comm|lcomm|symver|func|endfunc|if|ifdef|ifndef|ifb|ifnb|ifc|ifnc|elseif|else|endif|altmacro|noaltmacro|list|nolist|title|print)\b</string>
+      <string>(?i)(?<![A-Za-z0-9_$.])\.(?:text|data|rodata|bss|sect|section|subsection|pushsection|popsection|previous|globl|global|local|extern|weak|common|comm|lcomm|hidden|internal|protected|weakref|variant_cc|type|size|set|equ|equiv|eqv|gnu_attribute|symver|tls_common|vtable_entry|vtable_inherit|align|p2align|p2alignl|p2alignw|balign|balignl|balignw|org|offset|struct|macro|endm|exitm|rept|endr|irp|irpc|purgem|altmacro|noaltmacro|if|ifdef|ifndef|ifb|ifnb|ifc|ifnc|ifeq|ifne|ifge|ifgt|ifle|iflt|ifnotdef|elseif|else|endif|abort|err|errif|error|warning|fail|func|endfunc|include|option|attribute|insn|reloc|linkonce|attach_to_group|nops|ident|file|line|linefile|appfile|appline|loc|loc_mark_labels|stabd|stabn|stabs|eject|lflags|psize|spc|ttl|sbttl|title|list|nolist|print|mri|version|end)\b</string>
+      <key>name</key>
+      <string>storage.modifier.riscv</string>
+    </dict>
+    <!-- .cfi_* call-frame information: a FAMILY pattern, because the member
+         list is target-dependent (about thirty generic names plus
+         target-specific ones), so every .cfi_<word> is a directive -->
+    <dict>
+      <key>comment</key>
+      <string>CFI directives (.cfi_* family)</string>
+      <key>match</key>
+      <string>(?i)(?<![A-Za-z0-9_$.])\.cfi_[a-z0-9_]+\b</string>
       <key>name</key>
       <string>storage.modifier.riscv</string>
     </dict>

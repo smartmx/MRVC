@@ -2,7 +2,7 @@
   "name": "mrvc",
   "displayName": "MRVC",
   "description": "Unofficial, independent project — not developed or supported by WCH or MounRiver. MRVC opens, configures and builds MounRiver (MRS) projects for WCH MCUs directly in VSCode; for development and debugging use.",
-  "version": "0.3.9",
+  "version": "0.4.0",
   "publisher": "smartmx",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -259,6 +259,20 @@
           "type": "string",
           "default": "",
           "markdownDescription": "Solution (`.wvsln`) this window was opened for. Managed by the extension: opening a `.wvsln` writes it into the generated `.code-workspace` so the solution reloads on activation. Do not edit manually — clear it (or use Close Solution) to detach the window from the solution."
+        },
+        "mrvc.asm.dimInactive": {
+          "type": "boolean",
+          "default": true,
+          "description": "Evaluate #if/#ifdef/#elif/#else conditional blocks in .s/.S assembly files against the project's assembler defines (-D/-U) and in-file #defines and dim the branches that are definitely not selected — conditions that cannot be decided (built-in __ macros, headers, function-like macros, ...) stay untouched.",
+          "order": 16
+        },
+        "mrvc.asm.inactiveOpacity": {
+          "type": "number",
+          "default": 0.55,
+          "minimum": 0.1,
+          "maximum": 1,
+          "description": "Opacity applied to the dimmed inactive conditional branches when mrvc.asm.dimInactive is on; 0.55 matches the look of the C/C++ extension's inactive code.",
+          "order": 17
         }
       }
     },

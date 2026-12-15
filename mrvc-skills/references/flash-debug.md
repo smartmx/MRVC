@@ -232,7 +232,7 @@ downloadProject 实证，MRS2/MRS3 同构）的 `option` 位序：
 
 - **单链路跨进程互斥与双向构建门禁**：同一物理 WCH-Link 设备上，扩展内的下载流程（含前置弹窗、OFF 阶段、`powerOffDelayMs` 等待、OpenOCD 主下载与 SDI 使能）、掉电复位、属性页 FFI 查询/擦除操作、WCH-LinkUtility 启动任务以及 MCP 侧 4 个硬件工具（`mrvc_flash` / `mrvc_power_off_reset` / `mrvc_set_power_output` / `mrvc_check_wchlink_firmware`）共用同一跨进程续租锁（`~/.mrvc/link-op.lock`，可通过 `MRVC_LINK_LOCK_PATH` 覆盖）；VS Code 构建/清理/删除输出、With-MRS 构建与 MCP 构建类工具会只读探测该跨进程锁（烧录/复位期间拒绝，`WCH-LinkUtility` 会话不阻断构建），下载入口与同窗口构建亦双向互斥，拒绝时按持有者或锁错误类型清晰提示。
 - **掉电复位下载恢复与电源日志隔离**：扩展与 MCP 的掉电复位/电源控制流程在 OFF 阶段失败、取消或重试耗尽（含日志不可写导致 verdict fail）、`powerOffDelayMs` 等待窗口或主下载过程中中止/失败时，均会执行一次尽力而为的 ON 恢复 pass（不传已取消令牌）并按原因（cancelled/failed/aborted）提示供电状态；电源日志写入 `.vscode/mrvc/power/`（不再散落于构建输出目录）。
-- **MCP 硬件凭据与 `.gitignore` fail-closed**：MRVC 扩展在手动下载与手动 Power-Off Reset 成功后，分别写入本机绑定的 `.vscode/mrvc/flash-verified.json` 与 `power-verified.json`（含 `.template` SHA-256 与逐字段动作指纹），写入前在跨进程锁下核对 `.vscode/mrvc/.gitignore` 已忽略对应文件——`.gitignore` 写入确认失败时拒绝落盘凭据（给出非阻塞警告，不影响已完成的烧录/复位）。`mrvc_flash` / `mrvc_power_off_reset` / `mrvc_set_power_output` 严格核验对应凭据。
+- **MCP 硬件凭据与 `.gitignore` fail-closed**：MRVC 扩展在手动下载与手动 Power-Off Reset 成功后，分别写入本机绑定的 `.vscode/mrvc/flash-verified.json` 与 `power-verified.json`（含 `.template` SHA-256 与逐字段动作指纹），写入前在跨进程锁下核对 `.vscode/mrvc/.gitignore` 已忽略对应文件——`.gitignore` 写入确认失败时拒绝落盘凭据（给出非阻塞警告，不影响已完成的烧录/复位）。`mrvc_power_off_reset` / `mrvc_set_power_output` 严格核验对应凭据；`mrvc_flash` 没有有效凭据时返回 `needsUserConfirmation`（由用户选择在扩展里手动下载一次，或明确同意后带 `force: true` 强制烧录——强制成功同样写入凭据，失败不写），电源工具没有强制通道。
 
 ### WCH-Link 固件版本检查与升级（MRS 下载路径内置，doUpdate 规格）
 

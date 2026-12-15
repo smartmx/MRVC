@@ -8,7 +8,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import { ProjectStore, getInstall, msg } from './projects';
-import { scanTemplates, createProjectFromTemplate, normalizeParentDirInput, sdkRoot, TemplateChip, SdkTemplates } from '../core/newProject';
+import { scanTemplates, createProjectFromTemplate, isValidProjectName, normalizeParentDirInput, sdkRoot, TemplateChip, SdkTemplates } from '../core/newProject';
 import { t } from '../core/i18n';
 
 async function pickTemplate(db: SdkTemplates, sdkDir?: string): Promise<TemplateChip | undefined> {
@@ -109,8 +109,7 @@ async function runWizard(store: ProjectStore, artifactType: 'exe' | 'lib'): Prom
         // same rule as core/createProjectFromTemplate (incl. whitespace —
         // renameProject rejects it): reject at the FIRST step instead of
         // after the user has walked the whole wizard
-        validateInput: (v) =>
-          v && v.trim() && !/[\\/:*?"<>|\s]/.test(v.trim()) && !/[&;=$`'"]/.test(v.trim()) ? undefined : t('invalidProjectName'),
+        validateInput: (v) => (v && isValidProjectName(v) ? undefined : t('invalidProjectName')),
       });
       if (!name) return;
       const parentDir = await pickLocation(store.getLastCreateDir());

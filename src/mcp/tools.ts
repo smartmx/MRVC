@@ -18,7 +18,11 @@
  * configuration add/rename/delete/set-active, linked-folder add/remove and
  * target change, audit REPAIR execution (fixable findings + stale-link
  * re-pointing), project rename, C↔C++ conversion, single-file compiles and
- * output-directory cleanup. Every write tool runs through withBackup: the
+ * output-directory cleanup. Project CREATION (list the SDK templates, create
+ * a new project folder from one) is the one write that does not run through
+ * withBackup: it only ever creates a new folder, never overwrites, and the
+ * core cleans up a half-made folder on failure.
+ * Every other write tool runs through withBackup: the
  * touched files (.cproject / .project / the <name>.wvproj marker / .template
  * / *.launch) are copied into .vscode/mrvc/mcp-backup/<stamp>/ first,
  * mutated via a fresh core load, and re-parsed afterwards — a failed
@@ -27,9 +31,13 @@
  * receipt the extension writes after a successful MANUAL download must
  * exist, its .template hash must still match, and the plan the MCP is about
  * to run must fingerprint-match the plan that download executed (see
- * core/flashAck). Build + hardware operations run through an in-server
- * mutex so a pipelining client can never open two link sessions at once,
- * and every spawned child is tracked and killed when the server exits.
+ * core/flashAck). The one way around it is the USER's explicit decision: an
+ * unverified flash is refused with needsUserConfirmation (the AI client
+ * asks verify-by-manual-download or allow), `force: true` runs it, and a
+ * successful forced run records the receipt itself. Build + hardware
+ * operations run through an in-server mutex so a pipelining client can
+ * never open two link sessions at once, and every spawned child is
+ * tracked and killed when the server exits.
  *
  * MRS install resolution: the per-call `mrsInstallPath` argument wins, then
  * the MRVC_MRS_INSTALL_PATH environment variable, then the conventional
@@ -64,8 +72,9 @@ import { checkWCHLinkFirmware, formatLinkVersion, linkSupportsPowerOutput } from
 import {
   checkFlashAck,
   fingerprintFlashPlan,
-  samePlanFingerprint,
   describePlanFingerprint,
+  diffPlanFingerprint,
+  writeFlashAck,
   type FlashPlanFingerprint,
   readPowerAck,
   fingerprintPowerPlan,
@@ -112,6 +121,7 @@ import {
 } from '../core/projectFile';
 import { setProjectCpp } from '../core/projectType';
 import { clearOutputDir, removeOutputDir, deleteConfigOutputs } from '../core/output';
+import { createProjectFromTemplate, scanTemplates, sdkRoot, type SdkTemplates, type TemplateChip } from '../core/newProject';
 import { XElement, parseXml } from '../core/xml';
 
 /** The ONE protocol revision this server implements. initialize answers with
@@ -154,6 +164,8 @@ export const TOOL_NAMES = [
   'mrvc_power_off_reset',
   'mrvc_set_power_output',
   'mrvc_check_wchlink_firmware',
+  'mrvc_list_project_templates',
+  'mrvc_create_project',
 ] as const;
 
 const PROJECT_ROOT_DESC =
@@ -512,7 +524,8 @@ export function listTools(): ToolDescriptor[] {
       name: 'mrvc_flash',
       description:
         'Download the built firmware to the attached WCH chip via OpenOCD (headless: no chip-mismatch dialog, no SDI printf pass, no firmware-upgrade prompt — the user\u2019s verified manual download covers the hardware setup). ' +
-        'HARD GATE: refuses until the user has run Download in the MRVC extension at least once with the CURRENT .template parameters (MRVC records a receipt after a successful manual download; changing the parameters afterwards invalidates it), AND the plan to run must fingerprint-match the verified plan exactly (address / firmware path / board cfg / verify / reset / openocd binary — deviations are refused with the recorded plan quoted). ' +
+        'HARD GATE: refuses until the user has run Download in the MRVC extension at least once with the CURRENT .template parameters (MRVC records a receipt after a successful manual download; changing the parameters afterwards invalidates it), AND the plan to run must fingerprint-match the verified plan (address / firmware path / board cfg / verify / reset / openocd binary — deviations are refused naming the differing fields, with the recorded plan quoted). On Windows letter case in paths is not a deviation: the same project may be spelled with a different drive-letter or folder case than the manual download used. ' +
+        'UNVERIFIED plans (receipt missing, stale, legacy, or not matching this plan): the tool refuses with needsUserConfirmation and the plan that awaits a decision — ask the user which way: run Download in the MRVC extension (writes the receipt) or allow this flash; only the user\u2019s explicit choice may send force: true. A successful forced flash records the receipt, so later silent flashes of the same plan need no confirmation; a failed one records nothing. force has no effect when the receipt already verifies the plan. ' +
         'The firmware target follows .template Target Path (missing files fall back to the project\u2019s own artifact) and the build must exist first.',
       inputSchema: {
         type: 'object',
@@ -524,6 +537,7 @@ export function listTools(): ToolDescriptor[] {
           reset: { type: 'boolean', description: 'Reset run after the download (default true). Must match the verified plan.' },
           openocdPath: { type: 'string', description: 'OpenOCD binary override (the extension\u2019s mrvc.openocd.path setting equivalent). Must match the verified plan.' },
           openocdCfg: { type: 'string', description: 'Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install). Must match the verified plan.' },
+          force: { type: 'boolean', description: 'Flash WITHOUT a verified receipt. Set only after the user explicitly chose to force (the refusal asked them to decide between forcing and a manual download).' },
           mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
         },
         required: ['root'],
@@ -578,12 +592,60 @@ export function listTools(): ToolDescriptor[] {
         },
       },
     },
+    {
+      name: 'mrvc_list_project_templates',
+      description:
+        'List the project templates the MounRiver Studio (MRS) install offers to New Project — the SDK template tree <resources>/components/WCH/SDK/default/<ARCH>/<series>/<rtos>/<chip>.zip, grouped series → RTOS → chips. ' +
+        'Read-only: nothing is written. Optional filters: series (name match, case-insensitive on Windows), rtos (name match, case-insensitive on Windows, requires series), chip (case-insensitive substring). ' +
+        'When a filter matches nothing, available options are listed. Pass the returned series/rtos/chip spelling to mrvc_create_project.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          series: { type: 'string', description: 'Filter to one series by folder name (case-insensitive on Windows, e.g. CH32V307).' },
+          rtos: { type: 'string', description: 'Filter to one RTOS folder by name (case-insensitive on Windows, e.g. NoneOS) — requires series.' },
+          chip: { type: 'string', description: 'Filter chips by case-insensitive substring (e.g. CH585).' },
+          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
+        },
+      },
+    },
+    {
+      name: 'mrvc_create_project',
+      description:
+        'Create a new MRS project from an SDK template in a NEW folder <parentDir>/<name> — extract the template zip, then rename the project: the same sequence as the MRS New Project wizard. ' +
+        'series / rtos / chip select the template (list them with mrvc_list_project_templates; letter case is ignored on Windows). ' +
+        'artifactType "lib" creates a static-library project. parentDir must be an absolute path. ' +
+        'It never overwrites: an existing target folder is refused. On success the result carries the project root — build it with mrvc_build. ' +
+        'Creation takes a few seconds (the template extraction runs synchronously) and does not react to cancellation while it runs.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'New project name (also the folder name) — no spaces or path characters.' },
+          parentDir: { type: 'string', description: 'ABSOLUTE path of the folder the project folder is created in (created when missing).' },
+          series: { type: 'string', description: 'Template series folder, e.g. CH32V307 — as mrvc_list_project_templates spells it.' },
+          rtos: { type: 'string', description: 'Template RTOS folder, e.g. NoneOS or FreeRTOS.' },
+          chip: { type: 'string', description: 'Template chip, e.g. CH32V307RCT — the zip basename without .zip.' },
+          artifactType: { type: 'string', enum: ['exe', 'lib'], description: 'exe = application project (default); lib = static library project.' },
+          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
+        },
+        required: ['name', 'parentDir', 'series', 'rtos', 'chip'],
+      },
+    },
   ];
 }
 
 // ---------------------------------------------------------------- helpers --
 
-class ToolError extends Error {}
+/** a tool error; `extra` carries structured fields that are merged into the
+ *  `{ ok: false, error }` body, so a client can branch without parsing the
+ *  message (the unverified-flash refusal names its two ways forward this way) */
+class ToolError extends Error {
+  constructor(
+    message: string,
+    readonly extra?: Record<string, unknown>
+  ) {
+    super(message);
+  }
+}
 
 /** the caller-named project directory (the tool contract) */
 function toolRoot(args: Record<string, unknown>): string {
@@ -714,14 +776,147 @@ function resolveInstall(explicit?: string): MrsInstall | null {
   return install;
 }
 
-/** the hardware gate both flash/power tools open with: the receipt the
- *  extension writes after a successful MANUAL download must exist and
- *  still match the current .template hash. Returns the narrowed ok-state so
- *  the plan fingerprint comparison can read the receipt. */
-function requireVerifiedFlash(root: string): Extract<ReturnType<typeof checkFlashAck>, { ok: true }> {
-  const gate = checkFlashAck(root);
-  if (!gate.ok) throw new ToolError(gate.message);
-  return gate;
+/** one string argument, trimmed ('' when absent or not a string) */
+function templateKeyArg(args: Record<string, unknown>, key: string): string {
+  return typeof args[key] === 'string' ? (args[key] as string).trim() : '';
+}
+
+/** resolve the install and scan its SDK templates — the two steps both
+ *  new-project tools share, each with its structured "nothing to offer"
+ *  error (a standalone toolchain root resolves fine but ships no
+ *  templates, which is not the caller's fault and must not read as one).
+ *  Returns the catalog AND the install so a caller never resolves the
+ *  install a second time */
+function loadTemplateCatalog(args: Record<string, unknown>): { catalog: SdkTemplates; install: MrsInstall } {
+  const install = resolveInstall(templateKeyArg(args, 'mrsInstallPath'));
+  if (!install) throw new ToolError('no valid MRS install found (see mrvc_get_install_info)');
+  const catalog = scanTemplates(install.resourcesDir);
+  if (catalog.series.size === 0) {
+    throw new ToolError(
+      'no MRS project templates were found under "' + sdkRoot(install.resourcesDir) +
+        '" — this installation has no "components/WCH/SDK/default" template tree ' +
+        '(standalone toolchain installs and trimmed IDEs ship without one)'
+      );
+    }
+  return { catalog, install };
+}
+
+/** the SDK template the caller selected — always the catalog's own
+ *  TemplateChip (its spelling is what the response quotes), found by exact
+ *  series / rtos / chip. Comparison folds case only where paths do
+ *  (Windows): the names are SDK folder names, not identifiers a caller
+ *  must memorise. Near misses list what exists so the caller corrects
+ *  itself in one step instead of guessing. */
+function matchProjectTemplate(catalog: SdkTemplates, series: string, rtos: string, chip: string): TemplateChip {
+  if (!series || !rtos || !chip) {
+    throw new ToolError('series, rtos and chip are required — list them with mrvc_list_project_templates');
+  }
+  const seriesName = [...catalog.series.keys()].find((s) => foldPathOnPlatform(s) === foldPathOnPlatform(series));
+  const osMap = seriesName ? catalog.series.get(seriesName) : undefined;
+  if (!osMap) {
+    throw new ToolError(`unknown series "${series}" — available: ${[...catalog.series.keys()].sort().join(', ')}`);
+  }
+  const osName = [...osMap.keys()].find((o) => foldPathOnPlatform(o) === foldPathOnPlatform(rtos));
+  const chips = osName ? osMap.get(osName) : undefined;
+  if (!chips) {
+    throw new ToolError(`unknown rtos "${rtos}" for series ${seriesName} — available: ${[...osMap.keys()].sort().join(', ')}`);
+  }
+  const hit = chips.find((c) => foldPathOnPlatform(c.chip) === foldPathOnPlatform(chip));
+  if (!hit) {
+    throw new ToolError(`unknown chip "${chip}" for ${seriesName}/${osName} — available: ${chips.map((c) => c.chip).sort().join(', ')}`);
+  }
+  return hit;
+}
+
+/** everything the flash plan is built from, resolved and validated — no
+ *  disk write, no hardware. The unverified refusal reuses it to show the
+ *  user the plan they are being asked to approve. */
+interface FlashPlanInputs {
+  openocd: string;
+  boardCfg: string;
+  fw: { file: string; note: string };
+  buildDir: string;
+  address: string;
+  verify: boolean;
+  reset: boolean;
+  eraseAll: boolean;
+  banks: number;
+}
+
+function flashPlanInputs(args: Record<string, unknown>, root: string, cp: Cproject): FlashPlanInputs {
+  const install = resolveInstall(typeof args['mrsInstallPath'] === 'string' ? String(args['mrsInstallPath']) : undefined);
+  if (!install) throw new ToolError('no valid MRS install found (see mrvc_get_install_info)');
+  // openocdPath mirrors the extension's mrvc.openocd.path setting — the
+  // verified receipt records whichever binary the manual download ran, so
+  // a custom-path user aligns by passing the same value here (round5 P2)
+  const openocd =
+    typeof args['openocdPath'] === 'string' && args['openocdPath'].trim()
+      ? path.resolve(args['openocdPath'].trim())
+      : install.openocdExe;
+  if (!fs.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
+  const boardCfg = selectBoardCfgHeadless(install, root, cp, typeof args['openocdCfg'] === 'string' ? args['openocdCfg'] : undefined);
+  if (!fs.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
+  const tpl = readTemplate(root);
+  const fw = resolveFirmware(root, cp, tpl, typeof args['targetFile'] === 'string' ? args['targetFile'] : undefined);
+  const sourcePaths = [...scanSources(cp).values()].flat().map((f) => f.fullpath);
+  const address =
+    (typeof args['address'] === 'string' && args['address'].trim()) ||
+    (tpl.values['Address'] ?? '').trim() ||
+    inferFlashAddress(sourcePaths) ||
+    '0x00000000';
+  return {
+    openocd,
+    boardCfg,
+    fw,
+    buildDir: path.join(root, cp.configName),
+    address,
+    verify: args['verify'] !== false,
+    reset: args['reset'] !== false,
+    eraseAll: String(tpl.values['Erase All'] ?? '').trim().toLowerCase() === 'true',
+    banks: isDualCoreProject(root) ? 2 : 1,
+  };
+}
+
+/** the plan in plain fields — what the user is asked to approve */
+function describeFlashPlanInputs(i: FlashPlanInputs): Record<string, unknown> {
+  return {
+    firmware: i.fw.file,
+    address: i.address,
+    verify: i.verify,
+    reset: i.reset,
+    eraseAll: i.eraseAll,
+    banks: i.banks,
+    boardCfg: i.boardCfg,
+    openocd: i.openocd,
+  };
+}
+
+/** the refusal that asks the user how to proceed with an UNVERIFIED plan:
+ *  verify it by a manual download in the extension, or allow this one flash
+ *  (`force`). The AI client relays the question — nothing reaches hardware
+ *  before the user has chosen — and the structured fields let it branch
+ *  without parsing the message. `plan` is the plan awaiting the decision,
+ *  omitted when it cannot even be named. */
+function unverifiedFlashError(
+  message: string,
+  unverified: 'missing' | 'stale' | 'legacy' | 'mismatch',
+  plan?: Record<string, unknown>
+): ToolError {
+  const decision =
+    ' The user has two ways forward — ask which one they want and do nothing else until they answer: ' +
+    '(1) run Download in the MRVC extension once with the current parameters (project right-click → Download) — a successful download writes the receipt; then call mrvc_flash again; ' +
+    '(2) allow this flash without a verified receipt — call mrvc_flash again with force: true, ONLY after the user explicitly chose to force ' +
+    '(a successful forced flash records the receipt for these parameters, so later silent flashes of the same plan need no confirmation).';
+  const shown = plan ? ' Plan awaiting the user\u2019s decision: ' + Object.entries(plan).map(([k, v]) => k + '=' + String(v)).join(', ') + '.' : '';
+  return new ToolError(message + decision + shown, {
+    needsUserConfirmation: true,
+    unverified,
+    options: [
+      { id: 'manual-download', how: 'the user runs Download in the MRVC extension once (writes the receipt); mrvc_flash is then called again without force' },
+      { id: 'force', how: 'mrvc_flash is called again with force: true — only after the user explicitly chose to force' },
+    ],
+    ...(plan ? { plan } : {}),
+  });
 }
 
 /** board cfg without the vscode settings layer: explicit override → the
@@ -1105,6 +1300,12 @@ const SERIALIZED_TOOLS = new Set([
   // files (v0.3.8 review Low-3)
   'mrvc_rename_project',
   'mrvc_switch_project_type',
+  // project CREATION joins the in-process mutex too: the multi-second
+  // synchronous extraction writing a whole folder must not interleave with a
+  // concurrent build or makefile generation. NOT in LINK_LOCK_PROBE_TOOLS —
+  // it only ever writes a brand-new folder, never an existing project's
+  // output tree
+  'mrvc_create_project',
 ]);
 
 /** Tools that READ the build output or rewrite the project while another
@@ -2748,94 +2949,127 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
   async mrvc_flash(args) {
     const root = toolRoot(args);
     const cp = requireCproject(root);
-    // THE hardware gate: a verified manual download with the current parameters
-    const ackGate = requireVerifiedFlash(root);
-    const install = resolveInstall(typeof args['mrsInstallPath'] === 'string' ? String(args['mrsInstallPath']) : undefined);
-    if (!install) throw new ToolError('no valid MRS install found (see mrvc_get_install_info)');
-    // openocdPath mirrors the extension's mrvc.openocd.path setting — the
-    // verified receipt records whichever binary the manual download ran, so
-    // a custom-path user aligns by passing the same value here (round5 P2)
-    const openocd =
-      typeof args['openocdPath'] === 'string' && args['openocdPath'].trim()
-        ? path.resolve(args['openocdPath'].trim())
-        : install.openocdExe;
-    if (!fs.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
-    const boardCfg = selectBoardCfgHeadless(install, root, cp, typeof args['openocdCfg'] === 'string' ? args['openocdCfg'] : undefined);
-    if (!fs.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
-    const tpl = readTemplate(root);
-    const fw = resolveFirmware(root, cp, tpl, typeof args['targetFile'] === 'string' ? args['targetFile'] : undefined);
-    const sourcePaths = [...scanSources(cp).values()].flat().map((f) => f.fullpath);
-    const address =
-      (typeof args['address'] === 'string' && args['address'].trim()) ||
-      (tpl.values['Address'] ?? '').trim() ||
-      inferFlashAddress(sourcePaths) ||
-      '0x00000000';
-    const verify = args['verify'] !== false;
-    const reset = args['reset'] !== false;
-    const eraseAll = String(tpl.values['Erase All'] ?? '').trim().toLowerCase() === 'true';
-    const banks = isDualCoreProject(root) ? 2 : 1;
+    // THE hardware gate: a verified manual download with the current parameters.
+    // It stays FIRST, so its refusal keeps precedence over every later error.
+    // `force` is the USER's explicit go-ahead for an UNVERIFIED plan: the
+    // refusal below tells the AI client to ask the user (verify by a manual
+    // download, or allow this flash) — only the user's choice may send it.
+    const forced = args['force'] === true;
+    const gate = checkFlashAck(root);
+    if (!gate.ok && !forced) {
+      // the summary is best-effort: a project that cannot even name its
+      // firmware still gets the plain gate refusal
+      let plan: Record<string, unknown> | undefined;
+      try {
+        plan = describeFlashPlanInputs(flashPlanInputs(args, root, cp));
+      } catch {
+        plan = undefined;
+      }
+      throw unverifiedFlashError(gate.message, gate.reason, plan);
+    }
+    const inputs = flashPlanInputs(args, root, cp);
     const plan = prepareFlash({
-      buildDir: path.join(root, cp.configName),
-      address,
-      verify,
-      reset,
-      boardCfg,
-      firmware: fw.file,
-      eraseAll,
-      banks,
+      buildDir: inputs.buildDir,
+      address: inputs.address,
+      verify: inputs.verify,
+      reset: inputs.reset,
+      boardCfg: inputs.boardCfg,
+      firmware: inputs.fw.file,
+      eraseAll: inputs.eraseAll,
+      banks: inputs.banks,
     });
     // round4 P1: the receipt binds the plan that actually ran — the MCP plan
-    // must fingerprint-match it EXACTLY (the verified download's parameters
-    // came from extension settings this server does not read, so any
-    // deviation is refused and the recorded plan is quoted for alignment)
-    if (!ackGate.ack.plan) {
-      throw new ToolError(
-        'the flash receipt lacks a plan fingerprint (legacy receipt) — ask the user to re-run Download in the MRVC extension once with the current build so the receipt records the verified plan'
-      );
-    }
+    // must fingerprint-match it field by field (the verified download's
+    // parameters came from extension settings this server does not read, so
+    // any deviation is refused and the recorded plan is quoted for alignment)
     const fp = fingerprintFlashPlan({
       scriptPath: plan.scriptPath,
-      firmware: fw.file,
-      boardCfg,
-      openocdExe: openocd,
-      address,
-      verify,
-      reset,
-      eraseAll,
-      banks,
+      firmware: inputs.fw.file,
+      boardCfg: inputs.boardCfg,
+      openocdExe: inputs.openocd,
+      address: inputs.address,
+      verify: inputs.verify,
+      reset: inputs.reset,
+      eraseAll: inputs.eraseAll,
+      banks: inputs.banks,
       powerOn: null,
     });
-    if (!samePlanFingerprint(fp, ackGate.ack.plan)) {
-      const rec = ackGate.ack.plan;
-      const hint =
-        rec.powerOn
-          ? ' The verified download used the power-off-reset rail flow (powerOn=' +
-            rec.powerOn +
-            '), which this tool does not replicate — ask the user to download via the extension, or run mrvc_power_off_reset separately.'
-          : '';
-      throw new ToolError(
-        'the requested flash plan differs from the verified one — recorded plan: ' +
+    // how the plan stands against the receipt: `unverifiedPlan` false means
+    // the receipt verifies this exact plan
+    let unverifiedPlan = false;
+    let unverified: 'missing' | 'stale' | 'legacy' | 'mismatch' = 'missing';
+    let refusal = '';
+    if (!gate.ok) {
+      unverifiedPlan = true;
+      unverified = gate.reason;
+      refusal = gate.message;
+    } else if (!gate.ack.plan) {
+      unverifiedPlan = true;
+      unverified = 'legacy';
+      refusal =
+        'the flash receipt lacks a plan fingerprint (legacy receipt) — ask the user to re-run Download in the MRVC extension once with the current build so the receipt records the verified plan';
+    } else {
+      const rec = gate.ack.plan;
+      const diff = diffPlanFingerprint(fp, rec);
+      if (diff.length > 0) {
+        unverifiedPlan = true;
+        unverified = 'mismatch';
+        const hints: string[] = [];
+        if (rec.powerOn) {
+          hints.push(
+            ' The verified download used the power-off-reset rail flow (powerOn=' +
+              rec.powerOn +
+              '), which this tool does not replicate — ask the user to download via the extension, or run mrvc_power_off_reset separately.'
+          );
+        }
+        // the descriptions print folded paths, so a script-only mismatch looks
+        // like two identical plans — say where such a mismatch comes from
+        if (diff.length === 1 && diff[0] === 'script') {
+          hints.push(
+            ' Only the flash script differs while every recorded field matches. The script hash is taken over the lower-cased script text, so letter case is never the cause; common causes are a firmware HEX base address / bank offset change (e.g. linker script ORIGIN change), a receipt written before this rule (its hash was taken over the original text — one more manual Download records it anew), or an extension and MCP server build that generate different scripts — re-run Download in the MRVC extension and re-export the MCP server so both come from the same version.'
+          );
+        }
+        refusal =
+          'the requested flash plan differs from the verified one (differing: ' +
+          diff.join(', ') +
+          ') — recorded plan: ' +
           describePlanFingerprint(rec) +
           ' [computed: ' +
           describePlanFingerprint(fp) +
           ']' +
           '. Re-run Download in the MRVC extension with the current parameters, or pass exactly the recorded parameters (they were captured from the extension settings, which this server does not read).' +
-          hint
-      );
+          hints.join('');
+      }
     }
-    const run = await runProcess(openocd, plan.args, root, [], 300000, 192 * 1024);
+    if (unverifiedPlan && !forced) throw unverifiedFlashError(refusal, unverified, describeFlashPlanInputs(inputs));
+    const run = await runProcess(inputs.openocd, plan.args, root, [], 300000, 192 * 1024);
+    const succeeded = run.exitCode === 0 && !run.timedOut;
     const result: Record<string, unknown> = {
-      ok: run.exitCode === 0 && !run.timedOut,
+      ok: succeeded,
       exitCode: run.exitCode,
       timedOut: run.timedOut,
-      firmware: fw.file,
-      address,
-      boardCfg,
-      verifiedBy: ackGate.ok ? ackGate.ack.time : '',
+      firmware: inputs.fw.file,
+      address: inputs.address,
+      boardCfg: inputs.boardCfg,
+      verifiedBy: !unverifiedPlan && gate.ok ? gate.ack.time : '',
       outputTail: run.tail,
       outputTruncated: run.truncated,
     };
-    if (fw.note) result['note'] = fw.note;
+    if (inputs.fw.note) result['note'] = inputs.fw.note;
+    if (forced && unverifiedPlan) {
+      // the user's go-ahead stands in for the manual download: a SUCCESSFUL
+      // forced run verifies exactly the plan that ran, so later silent
+      // flashes of the same plan need no new confirmation. A failed run
+      // verifies nothing and records nothing.
+      result['forced'] = true;
+      const written = succeeded && writeFlashAck(root, fp) !== null;
+      result['receiptWritten'] = written;
+      if (succeeded && !written) {
+        result['note'] =
+          (result['note'] ? String(result['note']) + ' ' : '') +
+          'the verification receipt could not be written (.vscode/mrvc not writable or its .gitignore could not be confirmed) — the next silent flash will ask again';
+      }
+    }
     if (!result['ok']) {
       result['hint'] =
         'openocd ended without success — see outputTail; common causes: no WCH-Link attached / another tool holds it, wrong board cfg, target not powered';
@@ -3109,7 +3343,129 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     }
     return response;
   },
+
+  async mrvc_list_project_templates(args) {
+    const { catalog, install } = loadTemplateCatalog(args);
+    const series = templateKeyArg(args, 'series');
+    const rtos = templateKeyArg(args, 'rtos');
+    const chip = templateKeyArg(args, 'chip');
+    let seriesName: string | undefined;
+    if (series) {
+      seriesName = [...catalog.series.keys()].find((s) => foldPathOnPlatform(s) === foldPathOnPlatform(series));
+      if (!seriesName) {
+        throw new ToolError('unknown series "' + series + '" — available: ' + [...catalog.series.keys()].sort().join(', '));
+      }
+    }
+    if (rtos && !series) {
+      throw new ToolError('rtos filter requires series (the RTOS names exist per series)');
+    }
+    let osName: string | undefined;
+    if (rtos && seriesName) {
+      const osNames = [...(catalog.series.get(seriesName)?.keys() ?? [])].sort();
+      osName = osNames.find((o) => foldPathOnPlatform(o) === foldPathOnPlatform(rtos));
+      if (!osName) {
+        throw new ToolError('unknown rtos "' + rtos + '" for series ' + seriesName + ' — available: ' + osNames.join(', '));
+      }
+    }
+    // Maps are not JSON-serialisable — flatten into a plain nested object,
+    // series/rtos keys and chip arrays each in the default string sort
+    const templates: Record<string, Record<string, string[]>> = {};
+    let count = 0;
+    for (const s of [...catalog.series.keys()].sort()) {
+      if (seriesName && s !== seriesName) continue;
+      const osMap = catalog.series.get(s);
+      if (!osMap) continue;
+      for (const o of [...osMap.keys()].sort()) {
+        if (osName && o !== osName) continue;
+        const names = (osMap.get(o) ?? [])
+          .map((c) => c.chip)
+          .filter((n) => !chip || n.toLowerCase().includes(chip.toLowerCase()))
+          .sort();
+        if (!names.length) continue;
+        (templates[s] ??= {})[o] = names;
+        count += names.length;
+      }
+    }
+    if (chip && count === 0) {
+      let availHint = '';
+      if (seriesName) {
+        const osMap = catalog.series.get(seriesName);
+        const scoped = osName
+          ? (osMap?.get(osName) ?? []).map((c) => c.chip).sort()
+          : [...(osMap?.values() ?? [])].flatMap((l) => l.map((c) => c.chip)).sort();
+        if (scoped.length) {
+          const shown = scoped.length > 30 ? scoped.slice(0, 30).join(', ') + `, ... (+${scoped.length - 30} more)` : scoped.join(', ');
+          availHint = ' — available: ' + shown;
+        }
+      } else {
+        availHint = ' — available series: ' + [...catalog.series.keys()].sort().join(', ') + ' (omit chip or filter by series)';
+      }
+      throw new ToolError('no template matches series="' + (series || '-') + '" rtos="' + (rtos || '-') + '" chip="' + chip + '"' + availHint);
+    }
+    return { sdkRoot: sdkRoot(install.resourcesDir), count, templates };
+  },
+
+  // the ONE write tool outside withBackup: it never touches an existing
+  // project, and the core removes a half-made folder on failure
+  async mrvc_create_project(args) {
+    // validation order matters: every refusal below the name check must not
+    // have written anything, and steps 1-6 touch no disk at all
+    const name = templateKeyArg(args, 'name');
+    if (!name) throw new ToolError('name is required');
+    const parentRaw = templateKeyArg(args, 'parentDir');
+    if (!parentRaw) throw new ToolError('parentDir is required and must be an absolute path');
+    if (!isAbsoluteParentDir(parentRaw)) {
+      throw new ToolError(
+        'parentDir must be an absolute path (got "' + parentRaw + '") — a relative or drive-relative path would be created against this server\u2019s working directory'
+      );
+    }
+    let artifactType: 'exe' | 'lib' = 'exe';
+    if (args['artifactType'] !== undefined) {
+      const rawType = args['artifactType'];
+      if (rawType !== 'exe' && rawType !== 'lib') throw new ToolError('artifactType must be "exe" or "lib"');
+      artifactType = rawType;
+    }
+    const { catalog } = loadTemplateCatalog(args);
+    const template = matchProjectTemplate(catalog, templateKeyArg(args, 'series'), templateKeyArg(args, 'rtos'), templateKeyArg(args, 'chip'));
+    let created;
+    try {
+      created = createProjectFromTemplate(template, { projectName: name, parentDir: path.resolve(parentRaw), artifactType });
+    } catch (e) {
+      // the core's messages are already user-facing — pass them through verbatim
+      throw new ToolError(e instanceof Error ? e.message : String(e));
+    }
+    const result: Record<string, unknown> = {
+      ok: true,
+      projectRoot: created.projectRoot,
+      name: created.finalName,
+      template: { series: template.series, rtos: template.os, chip: template.chip },
+      artifactType: created.artifactType,
+      nextStep: 'mrvc_build with root = projectRoot',
+    };
+    if (created.warning !== undefined) result['warning'] = created.warning;
+    return result;
+  },
 };
+
+/** true only for a fully-anchored absolute path — on Windows path.isAbsolute
+ *  returns true for drive-relative root paths ("\foo", "/foo"), which
+ *  path.resolve would anchor to the server process's current working drive */
+function isAbsoluteParentDir(p: string): boolean {
+  if (process.platform === 'win32') {
+    return /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(p) || /^\/\/[^\\/]+[\\/][^\\/]+/.test(p);
+  }
+  return path.isAbsolute(p);
+}
+
+/** the JSON body of a failed tools/call: the message plus any structured
+ *  fields the error carried (duck-typed — a ToolError must stay recognisable
+ *  whatever the compile target does to classes) */
+function toolErrorBody(e: unknown): Record<string, unknown> {
+  const message = e instanceof Error ? e.message : String(e);
+  const extra = (e as { extra?: unknown } | null)?.extra;
+  const fields = extra && typeof extra === 'object' ? (extra as Record<string, unknown>) : {};
+  return { ...fields, ok: false, error: message };
+}
 
 /** a tool-execution error in the MCP result shape */
 function toolErrorResult(extra: Record<string, unknown>): { content: Array<{ type: string; text: string }>; isError: true } {
@@ -3137,8 +3493,7 @@ export async function callTool(
       handler(args ?? {}).then(
         (result) => ({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] }),
         (e) => {
-          const message = e instanceof Error ? e.message : String(e);
-          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }, null, 2) }], isError: true };
+          return { content: [{ type: 'text', text: JSON.stringify(toolErrorBody(e), null, 2) }], isError: true };
         }
       )
     );
@@ -3198,7 +3553,6 @@ export async function callTool(
     }
     return await invoke();
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }, null, 2) }], isError: true };
+    return { content: [{ type: 'text', text: JSON.stringify(toolErrorBody(e), null, 2) }], isError: true };
   }
 }

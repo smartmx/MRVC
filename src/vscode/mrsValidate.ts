@@ -32,7 +32,19 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { ProjectStore, MrsProject, getInstall } from './projects';
+import { foldPathOnPlatform } from '../core/cproject';
 import { waitTaskProcess } from './taskRunner';
+
+/** Project roots whose silent Build/Rebuild With MRS log reported
+ *  `Build Finished` / `编译完成` — lets the extension's IntelliSense self-heal
+ *  recognize a successful MRS build even when the 1.5 s post-finish kill leaves
+ *  `onDidEndTaskProcess` with `exitCode === undefined` (2026-12-10 P3-11). */
+const mrsBuildFinishedRoots = new Set<string>();
+
+export function consumeMrsBuildFinished(root: string): boolean {
+  const key = foldPathOnPlatform(path.resolve(root));
+  return mrsBuildFinishedRoots.delete(key);
+}
 import { beginExternalBuild, anyBuildActive } from './tasks';
 import { installLauncherPath } from '../core/toolchain';
 import { wvprojPath } from './openMrs';
@@ -611,6 +623,9 @@ async function runMrsSilent(
       const finished = text.indexOf('Build Finished') >= 0 || text.indexOf('编译完成') >= 0;
       const failed = text.indexOf('Build Failed') >= 0 || text.indexOf('编译失败') >= 0;
       if (finished || failed) {
+        if (finished && (action === 'build' || action === 'rebuild')) {
+          mrsBuildFinishedRoots.add(foldPathOnPlatform(path.resolve(project.root)));
+        }
         stopPoller();
         write(`${finished ? 'Build finished' : 'Build failed'} — closing the silent instance.\r\n`);
         // flush grace, then terminate — handle kept so the finally below can

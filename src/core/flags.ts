@@ -594,6 +594,27 @@ export function intellisenseArgs(cp: Cproject, kind: 'c' | 'cpp' | 'asm'): strin
   return args;
 }
 
+/**
+ * Resolve every existing explicit -I / -isystem include directory configured
+ * on a project (C, C++ when enabled, and assembler), without requiring a
+ * ToolchainInfo or validating defines. Used as the fallback include collector
+ * for projects whose toolchain failed to resolve or whose compile-entry build
+ * threw (2026-12-10 P3-4).
+ */
+export function projectIncludeDirs(cp: Cproject): string[] {
+  const prefixes = cp.isCpp ? ['c.compiler', 'cpp.compiler', 'assembler'] : ['c.compiler', 'assembler'];
+  const out: string[] = [];
+  for (const pre of prefixes) {
+    for (const d of resolveList(cp, `${pre}.include.paths`, (v) => v, { dropUnresolved: true, dropMissing: true })) {
+      out.push(d);
+    }
+    for (const d of resolveList(cp, `${pre}.include.systempaths`, (v) => v, { dropUnresolved: true, dropMissing: true })) {
+      out.push(d);
+    }
+  }
+  return out;
+}
+
 export function assemblerOptions(cp: Cproject, skipIncludes = false, style: '1x' | '2x' = '1x'): string {
   let t = '';
   t += cp.optionBool('assembler.usepreprocessor', true) ? ' -x assembler-with-cpp' : ' -x assembler';

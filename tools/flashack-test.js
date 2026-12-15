@@ -5,6 +5,10 @@
  * on Windows), gives up as a BEST-EFFORT receipt (never breaks a finished
  * download), cleans its temp file, and the shared .gitignore helper keeps
  * user entries without duplicates.
+ * Plus the flash PLAN fingerprint: the script hash is taken over the
+ * lower-cased script text, so one firmware path in two spellings (the
+ * extension downloads with VS Code's spelling, an MCP client with its own)
+ * is one plan — content differences stay deviations.
  * Run: node tools/flashack-test.js
  */
 const fs = require('fs');
@@ -217,6 +221,280 @@ function residue(root) {
   // receipt passes — the gate never had to be re-recorded
   const gateAgain = checkFlashAck(root);
   check('template: the gate recovers once the file is readable again', gateAgain.ok === true, JSON.stringify(gateAgain));
+}
+
+// ---- flash plan fingerprint: the script hash is taken over the LOWER-CASED
+// script text — one firmware path in two spellings (VS Code lower-cases the
+// drive letter, an MCP client may not) is one plan; content differences stay
+// deviations ----
+{
+  const { fingerprintFlashPlan, samePlanFingerprint, diffPlanFingerprint, describePlanFingerprint, readFlashAck } = require('../out/core/flashAck.js');
+  const { prepareFlash } = require('../out/core/flash.js');
+  const { encodeArtifact, ansiArtifactEncoding } = require('../out/core/platformEncoding.js');
+  const { createHash } = require('crypto');
+  const win = process.platform === 'win32';
+  const root = path.join(scratch, 'fingerprint');
+  fs.mkdirSync(root, { recursive: true });
+  const cfgFile = path.join(root, 'board.cfg');
+  fs.writeFileSync(cfgFile, '# board cfg\n');
+  const sha = (data) => createHash('sha256').update(data).digest('hex');
+  const scriptText = (fw) => `wlink_set_address 0x00000000\nprogram "${fw.replace(/\\/g, '/')}" 0x00000000 verify reset exit\n`;
+  const writeScript = (name, text) => {
+    const dir = path.join(root, name);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'mrvc_flash.cfg');
+    fs.writeFileSync(file, encodeArtifact(text));
+    return file;
+  };
+  const fpOf = (scriptPath, firmware, over = {}) =>
+    fingerprintFlashPlan({
+      scriptPath,
+      firmware,
+      boardCfg: cfgFile,
+      openocdExe: path.join(root, 'openocd.exe'),
+      address: '0x00000000',
+      verify: true,
+      reset: true,
+      eraseAll: false,
+      banks: 1,
+      powerOn: null,
+      ...over,
+    });
+
+  // one firmware path in two spellings: the drive letter (VS Code lower-cases
+  // it, a client may not) and a folder segment
+  const fwA = path.join(root, 'Obj', 'App.hex');
+  const fwB = (win ? (fwA[0] === fwA[0].toLowerCase() ? fwA[0].toUpperCase() : fwA[0].toLowerCase()) : fwA[0]) + fwA.slice(1).replace('Obj', 'obj');
+  const sa = writeScript('a', scriptText(fwA));
+  const sb = writeScript('b', scriptText(fwB));
+  // on a case-sensitive platform the two spellings are two different PATHS:
+  // B keeps the second spelling there, Bsame keeps the first one so that the
+  // script is the only difference
+  const A = fpOf(sa, fwA);
+  const B = fpOf(sb, fwB);
+  const Bsame = fpOf(sb, fwA);
+  const shown = JSON.stringify({ diff: diffPlanFingerprint(A, B), a: describePlanFingerprint(A), b: describePlanFingerprint(B) });
+  check(
+    'plan: the script hash is sha256 of the LOWER-CASED script text (no platform condition)',
+    A.scriptSha === sha(Buffer.from(scriptText(fwA).toLowerCase(), 'utf8')) && B.scriptSha === sha(Buffer.from(scriptText(fwB).toLowerCase(), 'utf8')),
+    JSON.stringify({ a: A.scriptSha, b: B.scriptSha })
+  );
+  check('plan: two spellings of the firmware path give the SAME script hash', A.scriptSha === B.scriptSha, shown);
+  check(
+    win ? 'plan: the two spellings are one plan on Windows (one path, one script)' : 'plan: on a case-sensitive platform the two spellings are two PATHS (named: firmwarePath), the script being the same',
+    JSON.stringify(diffPlanFingerprint(A, B)) === (win ? '[]' : '["firmwarePath"]') && samePlanFingerprint(A, B) === win,
+    shown
+  );
+  check(
+    'plan: letter case in the script alone never separates two plans (any platform)',
+    samePlanFingerprint(A, Bsame) === true && diffPlanFingerprint(A, Bsame).length === 0,
+    JSON.stringify(diffPlanFingerprint(A, Bsame))
+  );
+  check(
+    'plan: the description carries a short script digest (tells two same-looking plans apart)',
+    describePlanFingerprint(A).includes('script=' + A.scriptSha.slice(0, 12)) && describePlanFingerprint(B).includes('script=' + B.scriptSha.slice(0, 12)),
+    shown
+  );
+
+  // letter case never hides a DIFFERENT script or a different file
+  const C = fpOf(writeScript('c', scriptText(fwA).replace(' reset exit', ' exit')), fwA);
+  check(
+    'plan: a script that drops the reset step is a deviation on every platform (named: script)',
+    samePlanFingerprint(A, C) === false && JSON.stringify(diffPlanFingerprint(A, C)) === '["script"]',
+    JSON.stringify(diffPlanFingerprint(A, C))
+  );
+  const E = fpOf(sa, path.join(root, 'Other', 'app.hex'));
+  check(
+    'plan: another image (not merely another spelling) is a deviation on every platform (named: firmwarePath)',
+    samePlanFingerprint(A, E) === false && JSON.stringify(diffPlanFingerprint(A, E)) === '["firmwarePath"]',
+    JSON.stringify(diffPlanFingerprint(A, E))
+  );
+  const otherCfg = path.join(root, 'other.cfg');
+  fs.writeFileSync(otherCfg, '# another board cfg\n');
+  const allOther = {
+    address: '0x08000000',
+    verify: false,
+    reset: false,
+    eraseAll: true,
+    banks: 2,
+    boardCfg: otherCfg,
+    openocdExe: path.join(root, 'other-openocd.exe'),
+    powerOn: '3v3',
+  };
+  const Zf = fpOf(writeScript('z', scriptText(fwA).replace(' reset exit', ' exit')), path.join(root, 'Other', 'app.hex'), allOther);
+  check(
+    'plan: every bound field is named, in receipt order',
+    JSON.stringify(diffPlanFingerprint(A, Zf)) ===
+      JSON.stringify(['address', 'verify', 'reset', 'eraseAll', 'banks', 'script', 'firmwarePath', 'boardCfgPath', 'boardCfgSha', 'openocdExe', 'powerOn']) &&
+      Zf.boardCfgSha !== A.boardCfgSha,
+    JSON.stringify(diffPlanFingerprint(A, Zf))
+  );
+
+  // a receipt written before the rule holds the hash of the ORIGINAL-case
+  // script: it matches no spelling until one more manual download records
+  // the lower-case hash (the refusal names the script)
+  const preRule = { ...A, scriptSha: sha(fs.readFileSync(sa)) };
+  check(
+    'plan: a receipt holding the pre-rule hash of the very same script does not match (named: script)',
+    preRule.scriptSha !== A.scriptSha && samePlanFingerprint(preRule, A) === false && JSON.stringify(diffPlanFingerprint(preRule, A)) === '["script"]',
+    JSON.stringify(diffPlanFingerprint(preRule, A))
+  );
+
+  // receipt round trip: the plan is stored as is — ONE script hash, no other
+  // field added — and a mistyped script hash reads as corrupt like any field
+  const ackRoot = path.join(root, 'proj');
+  fs.mkdirSync(ackRoot, { recursive: true });
+  const written = writeFlashAck(ackRoot, B);
+  const reread = readFlashAck(ackRoot);
+  check(
+    'plan: the script hash survives the receipt round trip',
+    !!written && !!reread && reread.corrupt !== true && !!reread.plan && reread.plan.scriptSha === B.scriptSha,
+    JSON.stringify(reread && reread.plan)
+  );
+  const ackFile = path.join(ackRoot, '.vscode', 'mrvc', 'flash-verified.json');
+  const storedKeys = Object.keys(JSON.parse(fs.readFileSync(ackFile, 'utf-8')).plan);
+  check(
+    'plan: the stored plan carries exactly the receipt keys — one script hash, nothing beside it',
+    JSON.stringify(storedKeys) ===
+      JSON.stringify(['address', 'verify', 'reset', 'eraseAll', 'banks', 'scriptSha', 'firmwarePath', 'firmwareSha', 'boardCfgPath', 'boardCfgSha', 'openocdExe', 'powerOn']),
+    JSON.stringify(storedKeys)
+  );
+  const edited = JSON.parse(fs.readFileSync(ackFile, 'utf-8'));
+  edited.plan.scriptSha = 12;
+  fs.writeFileSync(ackFile, JSON.stringify(edited));
+  check('plan: a non-string script hash in the receipt reads as corrupt', readFlashAck(ackRoot).corrupt === true, JSON.stringify(readFlashAck(ackRoot)));
+
+  // the text is DECODED before it is lower-cased: in a double-byte ANSI
+  // encoding a character's trail byte can be an ASCII letter code, and
+  // lower-casing raw bytes would turn it into another character. Probe with
+  // such a character when the active code page has one.
+  const enc = ansiArtifactEncoding();
+  let probe = '';
+  if (win && enc !== 'utf-8') {
+    const iconv = require('iconv-lite');
+    for (let cp = 0x4e00; cp <= 0x9fff && !probe; cp++) {
+      const ch = String.fromCharCode(cp);
+      const bytes = iconv.encode(ch, enc);
+      if (bytes.length === 2 && bytes[1] >= 0x41 && bytes[1] <= 0x5a && iconv.decode(bytes, enc) === ch) probe = ch;
+    }
+  }
+  if (probe) {
+    const fwProbe = path.join(root, 'O' + probe + 'bj', 'App.hex');
+    const text = scriptText(fwProbe);
+    const P = fpOf(writeScript('d', text), fwProbe);
+    check(
+      'plan: the lower-cased hash is taken over the DECODED text (double-byte trail byte left intact)',
+      P.scriptSha === sha(Buffer.from(text.toLowerCase(), 'utf8')),
+      JSON.stringify({ enc, probe, cp: probe.codePointAt(0).toString(16) })
+    );
+    const rawFold = sha(Buffer.from(fs.readFileSync(path.join(root, 'd', 'mrvc_flash.cfg')).map((b) => (b >= 0x41 && b <= 0x5a ? b + 0x20 : b))));
+    check('plan: the probe discriminates — lower-casing the raw bytes would give another digest', rawFold !== P.scriptSha, JSON.stringify({ rawFold, hashed: P.scriptSha }));
+    const fwProbe2 = path.join(root, 'o' + probe + 'BJ', 'app.HEX');
+    const P2 = fpOf(writeScript('e', scriptText(fwProbe2)), fwProbe2);
+    check(
+      'plan: a path carrying that character hashes the same as its other spelling',
+      samePlanFingerprint(P, P2) === true && P.scriptSha === P2.scriptSha,
+      JSON.stringify(diffPlanFingerprint(P, P2))
+    );
+  } else {
+    console.log(`INFO  plan: no double-byte probe character for code page "${enc}" — decode-then-lower-case not exercised`);
+  }
+
+  // the real generator: another spelling of the same image on disk
+  if (win) {
+    const obj = path.join(root, 'real', 'Obj');
+    fs.mkdirSync(obj, { recursive: true });
+    const hex = path.join(obj, 'App.hex');
+    fs.writeFileSync(hex, ':0400000021436587AC\n:00000001FF\n');
+    const planOf = (firmware, buildDir, over = {}) =>
+      prepareFlash({ buildDir, address: '0x00000000', verify: true, reset: true, boardCfg: cfgFile, firmware, eraseAll: false, banks: 1, ...over });
+    const pA = planOf(hex, path.join(root, 'realA'));
+    const pB = planOf(hex.toUpperCase(), path.join(root, 'realB'));
+    const RA = fpOf(pA.scriptPath, hex);
+    const RB = fpOf(pB.scriptPath, hex.toUpperCase());
+    check(
+      'plan: prepareFlash with another spelling of the same image file = the same plan (raw bytes differ, hashes equal)',
+      sha(fs.readFileSync(pA.scriptPath)) !== sha(fs.readFileSync(pB.scriptPath)) &&
+        RA.scriptSha === RB.scriptSha &&
+        samePlanFingerprint(RA, RB) === true &&
+        diffPlanFingerprint(RA, RB).length === 0,
+      JSON.stringify({ diff: diffPlanFingerprint(RA, RB), a: describePlanFingerprint(RA), b: describePlanFingerprint(RB) })
+    );
+    const RC = fpOf(planOf(hex, path.join(root, 'realC'), { verify: false }).scriptPath, hex, { verify: false });
+    check(
+      'plan: prepareFlash with another flag is still a deviation (named: verify, script)',
+      samePlanFingerprint(RA, RC) === false && JSON.stringify(diffPlanFingerprint(RA, RC)) === '["verify","script"]',
+      JSON.stringify(diffPlanFingerprint(RA, RC))
+    );
+  }
+  // ---- P3-1: existing-but-unparsable / malformed flash-verified.json reads as corrupt (stale), not missing ----
+  {
+    const { checkFlashAck: checkAck, readFlashAck: readAck } = require('../out/core/flashAck.js');
+    const cRoot = path.join(scratch, 'corrupt_json');
+    const cMeta = path.join(cRoot, '.vscode', 'mrvc');
+    fs.mkdirSync(cMeta, { recursive: true });
+    check('corrupt: genuinely absent file is missing', readAck(cRoot) === null && checkAck(cRoot).reason === 'missing');
+    fs.writeFileSync(path.join(cMeta, 'flash-verified.json'), '{ not valid json', 'utf-8');
+    const rBadJson = readAck(cRoot);
+    const gBadJson = checkAck(cRoot);
+    check(
+      'corrupt: invalid JSON receipt reads as corrupt and gates as stale (not missing)',
+      !!rBadJson && rBadJson.corrupt === true && gBadJson.ok === false && gBadJson.reason === 'stale' && /corrupt/i.test(gBadJson.message),
+      JSON.stringify({ rBadJson, gBadJson })
+    );
+    fs.writeFileSync(path.join(cMeta, 'flash-verified.json'), '{}', 'utf-8');
+    const gNoTime = checkAck(cRoot);
+    check(
+      'corrupt: receipt missing time field gates as stale/corrupt (not missing)',
+      gNoTime.ok === false && gNoTime.reason === 'stale' && /corrupt/i.test(gNoTime.message),
+      JSON.stringify(gNoTime)
+    );
+
+    // P3-2 (2026-12-10): power-verified.json shares the same corrupt detection,
+    // and non-ENOENT lstat errors (e.g. EACCES) on either receipt gate as corrupt
+    const { checkPowerAck: checkPwr, readPowerAck: readPwr } = require('../out/core/flashAck.js');
+    check('corrupt power: absent power receipt reports not verified', readPwr(cRoot) === null && /not verified/i.test(checkPwr(cRoot).message));
+    fs.writeFileSync(path.join(cMeta, 'power-verified.json'), '{ bad json', 'utf-8');
+    const rBadPwr = readPwr(cRoot);
+    const gBadPwr = checkPwr(cRoot);
+    check(
+      'corrupt power: invalid JSON reads as corrupt (not "not verified")',
+      !!rBadPwr && rBadPwr.corrupt === true && gBadPwr.ok === false && /corrupt/i.test(gBadPwr.message),
+      JSON.stringify({ rBadPwr, gBadPwr })
+    );
+    fs.writeFileSync(path.join(cMeta, 'power-verified.json'), 'null', 'utf-8');
+    const gNullPwr = checkPwr(cRoot);
+    check(
+      'corrupt power: null JSON reads as corrupt (not "not verified")',
+      gNullPwr.ok === false && /corrupt/i.test(gNullPwr.message),
+      JSON.stringify(gNullPwr)
+    );
+    const origLstat = fs.lstatSync;
+    try {
+      fs.lstatSync = (p, opts) => {
+        if (String(p).includes('corrupt_json')) {
+          const err = new Error('EACCES: permission denied');
+          err.code = 'EACCES';
+          throw err;
+        }
+        return origLstat.call(fs, p, opts);
+      };
+      const gEaccesFlash = checkAck(cRoot);
+      const gEaccesPower = checkPwr(cRoot);
+      check(
+        'corrupt P3-2: lstat EACCES on flash receipt gates as corrupt/stale (not missing)',
+        gEaccesFlash.ok === false && gEaccesFlash.reason === 'stale' && /corrupt/i.test(gEaccesFlash.message),
+        JSON.stringify(gEaccesFlash)
+      );
+      check(
+        'corrupt P3-2: lstat EACCES on power receipt gates as corrupt (not "not verified")',
+        gEaccesPower.ok === false && /corrupt/i.test(gEaccesPower.message),
+        JSON.stringify(gEaccesPower)
+      );
+    } finally {
+      fs.lstatSync = origLstat;
+    }
+  }
 }
 
 try {

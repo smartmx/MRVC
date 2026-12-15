@@ -2,7 +2,7 @@
  * MRVC MCP server end-to-end tests (0.3.7 → 0.3.8): spawn mcp/mcp-server.js,
  * speak the stdio JSON-RPC transport (newline-delimited), and assert the
  * protocol surface (initialize / tools/list / ping / parse errors / unknown
- * methods) plus the TWENTY-SEVEN tools against a HERMETIC fixture — a fake
+ * methods) plus the TWENTY-NINE tools against a HERMETIC fixture — a fake
  * MRS install tree (the mrsinstall-test recipe), a minimal legal project, and
  * the env-steering contract (MRVC_MRS_INSTALL_PATH inherited by the child).
  * The real install is only exercised tolerantly (get_install_info without
@@ -15,6 +15,9 @@
  * (0.3.8) adds the exclusion table, linked-target change, audit repair,
  * rename, C/C++ switch, the extended option fields, single-file compile
  * gates, output-dir cleanup and the two hardware helpers.
+ * 0.4.0 adds the new-project tools (SDK template catalog + project creation).
+ * 0.4.0 also covers the unverified-flash confirmation: the refusal that asks
+ * the user (manual download or force) and the receipt a forced flash records.
  *
  * Run: node tools/mcpserver-test.js
  */
@@ -240,7 +243,7 @@ async function withServer(label, fn) {
       const list = await server.rpc('tools/list');
       const names = list.result.tools.map((t) => t.name);
       check(
-        'main: tools/list carries the twenty-seven tools',
+        'main: tools/list carries the twenty-nine tools',
         JSON.stringify(names) ===
           JSON.stringify([
             'mrvc_discover_projects',
@@ -270,6 +273,8 @@ async function withServer(label, fn) {
             'mrvc_power_off_reset',
             'mrvc_set_power_output',
             'mrvc_check_wchlink_firmware',
+            'mrvc_list_project_templates',
+            'mrvc_create_project',
           ]),
         names.join(',')
       );
@@ -289,6 +294,11 @@ async function withServer(label, fn) {
           JSON.stringify(schemaByName.mrvc_build.properties.target.enum) === JSON.stringify(['build', 'clean', 'rebuild']) &&
           !!schemaByName.mrvc_flash.properties.openocdPath &&
           !!schemaByName.mrvc_power_off_reset.properties.openocdPath
+      );
+      check(
+        'force: mrvc_flash exposes the boolean force argument',
+        !!schemaByName.mrvc_flash.properties.force && schemaByName.mrvc_flash.properties.force.type === 'boolean',
+        JSON.stringify(schemaByName.mrvc_flash.properties.force)
       );
       check(
         'main: write tools expose field/action enums (0.3.7 batch 5 + 0.3.8 batch 6)',
@@ -1182,6 +1192,36 @@ async function withServer(label, fn) {
       const { writeFlashAck } = require('../out/core/flashAck.js');
       const flashNoAck = await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { root: PROJ, mrsInstallPath: FAKE } });
       check('main: flash refuses without a verified manual download', flashNoAck.result.isError === true && resultJson(flashNoAck).error.includes('flash parameters not verified'), JSON.stringify(resultJson(flashNoAck)));
+      const noAckBody = resultJson(flashNoAck);
+      check(
+        'force: the unverified refusal asks the user to decide (needsUserConfirmation + both ways forward)',
+        noAckBody.needsUserConfirmation === true &&
+          noAckBody.unverified === 'missing' &&
+          noAckBody.options.map((o) => o.id).join(',') === 'manual-download,force' &&
+          noAckBody.error.includes('force: true') &&
+          noAckBody.error.includes('run Download in the MRVC extension'),
+        JSON.stringify(noAckBody).slice(0, 320)
+      );
+      check('force: no plan summary when the plan cannot even be named (no board cfg)', !('plan' in noAckBody), JSON.stringify(noAckBody.plan));
+      // the user's go-ahead opens the gate: the flow runs on and stops at the
+      // NEXT real error (the fake install has no board cfg) — not a refusal;
+      // a run that never reaches OpenOCD writes no receipt
+      const forcedNoCfg = resultJson(await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { root: PROJ, mrsInstallPath: FAKE, force: true } }));
+      check(
+        'force: force opens the gate without a receipt (the flow stops at the next error, not at the gate)',
+        forcedNoCfg.ok === false &&
+          forcedNoCfg.needsUserConfirmation === undefined &&
+          /board cfg not found/.test(forcedNoCfg.error || '') &&
+          !fs.existsSync(path.join(PROJ, '.vscode', 'mrvc', 'flash-verified.json')),
+        JSON.stringify(forcedNoCfg)
+      );
+      // only the boolean true is a go-ahead
+      const forcedString = resultJson(await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { root: PROJ, mrsInstallPath: FAKE, force: 'true' } }));
+      check(
+        'force: a non-boolean force is not a go-ahead',
+        forcedString.needsUserConfirmation === true && forcedString.unverified === 'missing',
+        JSON.stringify(forcedString).slice(0, 240)
+      );
       const powerNoAck = await server.rpc('tools/call', { name: 'mrvc_power_off_reset', arguments: { root: PROJ, mrsInstallPath: FAKE } });
       check('main: power-off-reset refuses without its own verified power receipt', powerNoAck.result.isError === true && resultJson(powerNoAck).error.includes('power sequence not verified'), JSON.stringify(resultJson(powerNoAck)));
 
@@ -1191,6 +1231,11 @@ async function withServer(label, fn) {
       fs.writeFileSync(path.join(PROJ, '.template'), 'Address = 0x08000000\n');
       const flashStale = await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { root: PROJ, mrsInstallPath: FAKE } });
       check('main: flash refuses after the parameters changed (stale receipt)', flashStale.result.isError === true && resultJson(flashStale).error.includes('changed after the last verified download'), JSON.stringify(resultJson(flashStale)));
+      check(
+        'force: a stale receipt also asks the user (unverified: stale)',
+        resultJson(flashStale).needsUserConfirmation === true && resultJson(flashStale).unverified === 'stale',
+        JSON.stringify(resultJson(flashStale)).slice(0, 240)
+      );
       // parameters restored to the verified state -> the gate opens; the flow
       // then stops at the deterministic missing-firmware error (never built)
       fs.rmSync(path.join(PROJ, '.template'), { force: true });
@@ -1302,6 +1347,11 @@ async function withServer(label, fn) {
       // legacy receipt (no plan) -> refusal before anything executes
       const flashLegacy = await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { root: PROJ, mrsInstallPath: FAKE, openocdCfg: cfgFile } });
       check('main: a legacy receipt without a plan fingerprint is refused', flashLegacy.result.isError === true && resultJson(flashLegacy).error.includes('lacks a plan fingerprint'), JSON.stringify(resultJson(flashLegacy)));
+      check(
+        'force: a legacy receipt also asks the user (unverified: legacy)',
+        resultJson(flashLegacy).needsUserConfirmation === true && resultJson(flashLegacy).unverified === 'legacy' && resultJson(flashLegacy).plan.address === '0x00000000',
+        JSON.stringify(resultJson(flashLegacy)).slice(0, 240)
+      );
       const plan = prepareFlash({ buildDir: objDir, address: '0x00000000', verify: true, reset: true, boardCfg: cfgFile, firmware: hexPath, eraseAll: false, banks: 1 });
       const fp = fingerprintFlashPlan({
         scriptPath: plan.scriptPath,
@@ -1335,6 +1385,76 @@ async function withServer(label, fn) {
         flashDiff.result.isError === true && (fdJson.error || '').includes('differs from the verified') && (fdJson.error || '').includes('recorded plan'),
         (fdJson.error || '').slice(0, 240)
       );
+      // the refusal NAMES the differing fields (the descriptions print folded
+      // paths, which used to leave two identical-looking plans in the message)
+      check(
+        'main: the refusal names the differing fields (address, and the script that embeds it)',
+        (fdJson.error || '').includes('differing: address, script'),
+        (fdJson.error || '').slice(0, 160)
+      );
+      check(
+        'force: a plan mismatch asks the user and shows the plan awaiting the decision',
+        fdJson.needsUserConfirmation === true &&
+          fdJson.unverified === 'mismatch' &&
+          fdJson.plan.address === '0x08000000' &&
+          path.resolve(fdJson.plan.firmware) === hexPath &&
+          fdJson.plan.verify === true &&
+          fdJson.plan.eraseAll === false &&
+          fdJson.error.includes('force: true'),
+        JSON.stringify(fdJson).slice(0, 320)
+      );
+
+      const ackFile = path.join(PROJ, '.vscode', 'mrvc', 'flash-verified.json');
+      const modernReceipt = fs.readFileSync(ackFile, 'utf-8');
+      const recordedPlan = JSON.parse(modernReceipt).plan;
+      check(
+        'main: the receipt records ONE script hash (taken over the lower-cased script) and no second one',
+        /^[0-9a-f]{64}$/.test(recordedPlan.scriptSha) && !('scriptShaFolded' in recordedPlan),
+        modernReceipt.slice(0, 240)
+      );
+
+      // -- a receipt from before the rule holds the hash of the ORIGINAL-case
+      // script: it matches no spelling until one more manual Download records
+      // the lower-case hash — the refusal names the script and says so (the
+      // same message covers an extension and MCP server that generate
+      // different scripts) ----
+      {
+        const { createHash } = require('crypto');
+        const verbatim = prepareFlash({ buildDir: objDir, address: '0x00000000', verify: true, reset: true, boardCfg: cfgFile, firmware: hexPath, eraseAll: false, banks: 1 });
+        const preRule = JSON.parse(modernReceipt);
+        preRule.plan.scriptSha = createHash('sha256').update(fs.readFileSync(verbatim.scriptPath)).digest('hex');
+        fs.writeFileSync(ackFile, JSON.stringify(preRule));
+        const old = resultJson(await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { root: PROJ, mrsInstallPath: FAKE, openocdCfg: cfgFile } }));
+        const oldErr = (old && old.error) || '';
+        check(
+          'main: a receipt from before the rule is refused (verbatim too), naming the script and the way out',
+          oldErr.includes('differing: script') &&
+            oldErr.includes('HEX base address') &&
+            oldErr.includes('receipt written before this rule') &&
+            oldErr.includes('re-run Download in the MRVC extension and re-export the MCP server'),
+          oldErr.slice(0, 420)
+        );
+        fs.writeFileSync(ackFile, modernReceipt);
+      }
+
+      // -- letter case in the project path is not a deviation on Windows: the
+      // manual download runs with VS Code's spelling (lower-case drive letter),
+      // an MCP client passes its own — the script embeds the firmware path,
+      // so a hash over the original text refused the very same plan
+      if (process.platform === 'win32') {
+        const flipDrive = (p) => (/^[a-zA-Z]:/.test(p) ? (p[0] === p[0].toLowerCase() ? p[0].toUpperCase() : p[0].toLowerCase()) + p.slice(1) : p);
+        const otherSpelling = flipDrive(PROJ);
+        check('main: fixture check — the other drive-letter spelling is the same project on disk', otherSpelling !== PROJ && fs.existsSync(path.join(otherSpelling, '.cproject')), otherSpelling);
+        const flashCase = await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { root: otherSpelling, mrsInstallPath: FAKE, openocdCfg: cfgFile } });
+        const fcJson = resultJson(flashCase);
+        // the gate opens and execution is reached — the empty openocd.exe
+        // cannot run, so the call ends in a spawn error, NOT a gate refusal
+        check(
+          'main: a root spelled with the other drive-letter case is the same verified plan (Windows)',
+          flashCase.result.isError === true && /^spawn /.test(fcJson.error || ''),
+          JSON.stringify(fcJson).slice(0, 300)
+        );
+      }
 
       // -- round2 P2: the DEFAULT firmware follows the PREFIXED image --
       // with outputPrefix `boot_` on the linker tool and BOTH images on
@@ -1439,6 +1559,7 @@ async function withServer(label, fn) {
         flashCorrupt.result.isError === true && resultJson(flashCorrupt).error.includes('corrupt or from an incompatible version'),
         JSON.stringify(resultJson(flashCorrupt))
       );
+      check('force: a corrupt receipt also asks the user', resultJson(flashCorrupt).needsUserConfirmation === true && resultJson(flashCorrupt).unverified === 'stale', JSON.stringify(resultJson(flashCorrupt)).slice(0, 240));
       // machine binding: a receipt copied with the project is unverified here
       writeFlashAck(PROJ, fp);
       const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
@@ -1449,6 +1570,11 @@ async function withServer(label, fn) {
         'main: a receipt from another machine is refused',
         flashForeign.result.isError === true && resultJson(flashForeign).error.includes('another machine'),
         JSON.stringify(resultJson(flashForeign))
+      );
+      check(
+        'force: a receipt from another machine also asks the user',
+        resultJson(flashForeign).needsUserConfirmation === true && resultJson(flashForeign).unverified === 'stale',
+        JSON.stringify(resultJson(flashForeign)).slice(0, 240)
       );
       // restore the local receipt (fingerprint tests continue below unaffected)
       writeFlashAck(PROJ, fp);
@@ -2074,6 +2200,546 @@ async function withServer(label, fn) {
     );
   });
 
+  // forced flash, the SUCCESS half (0.4.0): the fixture's empty openocd.exe
+  // can only prove "the gate was passed" (it cannot run), so a stand-in that
+  // exits 0 for any arguments is compiled with the in-box C# compiler — a
+  // successful forced flash must record the receipt for exactly the plan that
+  // ran, and that receipt must then open the gate on its own
+  await withServer('force', async (server) => {
+    server.notify('notifications/initialized');
+    const winDir = process.env['SystemRoot'] || process.env['WINDIR'] || 'C:\\Windows';
+    const csc = ['Framework64', 'Framework']
+      .map((d) => path.join(winDir, 'Microsoft.NET', d, 'v4.0.30319', 'csc.exe'))
+      .find((p) => fs.existsSync(p));
+    if (process.platform !== 'win32' || !csc) {
+      console.log('SKIP  force (needs the in-box C# compiler for an openocd stand-in)');
+      return;
+    }
+    const projForce = inside(ROOT, 'ws/projforce');
+    fs.mkdirSync(path.join(projForce, 'obj'), { recursive: true });
+    fs.writeFileSync(path.join(projForce, 'projforce.wvproj'), '<?xml version="1.0" encoding="UTF-8"?><project/>');
+    fs.writeFileSync(path.join(projForce, '.project'), '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>projforce</name></projectDescription>');
+    fs.writeFileSync(
+      path.join(projForce, '.cproject'),
+      '<?xml version="1.0" encoding="UTF-8"?>\n<cproject>\n<cconfiguration id="x" name="obj">\n<folderInfo>\n<toolChain>\n<sourceEntries>\n<entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/>\n</sourceEntries>\n</toolChain>\n</folderInfo>\n</cconfiguration>\n</cproject>'
+    );
+    const hexForce = path.join(projForce, 'obj', 'projforce.hex');
+    // a VALID minimal Intel HEX record + EOF (prepareFlash verifies records)
+    fs.writeFileSync(hexForce, ':0400000021436587AC\n:00000001FF\n');
+    const cfgForce = path.join(ROOT, 'board-cfg', 'force-riscv.cfg');
+    fs.mkdirSync(path.dirname(cfgForce), { recursive: true });
+    fs.writeFileSync(cfgForce, '# test board cfg\n');
+    const standIn = inside(ROOT, 'openocd-stand-in');
+    fs.mkdirSync(standIn, { recursive: true });
+    const standInExe = path.join(standIn, 'openocd.exe');
+    let compiled = true;
+    try {
+      fs.writeFileSync(path.join(standIn, 'stand-in.cs'), 'class P { static void Main() { System.Console.Out.WriteLine("openocd stand-in ok"); } }');
+      require('child_process').execFileSync(csc, ['-nologo', '-out:' + standInExe, path.join(standIn, 'stand-in.cs')], { stdio: 'pipe', timeout: 120000 });
+    } catch (e) {
+      compiled = false;
+      console.log('SKIP  force (the openocd stand-in could not be compiled: ' + String(e && e.message ? e.message : e).slice(0, 120) + ')');
+    }
+    if (!compiled) return;
+
+    const { machineId } = require('../out/core/flashAck.js');
+    const receiptFile = path.join(projForce, '.vscode', 'mrvc', 'flash-verified.json');
+    const ask = { root: projForce, mrsInstallPath: FAKE, openocdPath: standInExe, openocdCfg: cfgForce };
+
+    // a plain error carries no confirmation fields
+    const badInstall = resultJson(
+      await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { ...ask, mrsInstallPath: path.join(ROOT, 'no-such-install'), force: true } })
+    );
+    check(
+      'force: a plain error carries no confirmation fields',
+      badInstall.ok === false && /install/.test(badInstall.error || '') && badInstall.needsUserConfirmation === undefined,
+      JSON.stringify(badInstall).slice(0, 240)
+    );
+
+    // no receipt: the refusal names the plan that awaits the user's decision
+    const base = resultJson(await server.rpc('tools/call', { name: 'mrvc_flash', arguments: ask }));
+    check(
+      'force: the unverified refusal carries the plan awaiting the decision',
+      base.needsUserConfirmation === true &&
+        base.unverified === 'missing' &&
+        base.plan.address === '0x00000000' &&
+        path.resolve(base.plan.firmware) === hexForce &&
+        base.plan.openocd === standInExe &&
+        base.plan.eraseAll === false &&
+        base.error.includes('Plan awaiting the user'),
+      JSON.stringify(base).slice(0, 360)
+    );
+
+    // the user chose to force: the flash runs and records the receipt
+    const forcedRun = resultJson(await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { ...ask, force: true } }));
+    check(
+      'force: a forced flash runs, reports itself and records the receipt',
+      !!forcedRun &&
+        forcedRun.ok === true &&
+        forcedRun.forced === true &&
+        forcedRun.receiptWritten === true &&
+        forcedRun.verifiedBy === '' &&
+        String(forcedRun.outputTail).includes('openocd stand-in ok'),
+      JSON.stringify(forcedRun).slice(0, 360)
+    );
+    const receipt1 = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+    // the core records paths the normPath way (folded case + forward slashes
+    // on Windows) — the stand-in is compared through the same normalization
+    const standInNorm = path.resolve(standInExe).replace(/\\/g, '/').toLowerCase();
+    check(
+      'force: the recorded receipt is the plan that ran, bound to this machine',
+      receipt1.machine === machineId() &&
+        receipt1.plan.address === '0x00000000' &&
+        receipt1.plan.openocdExe === standInNorm &&
+        /^[0-9a-f]{64}$/.test(receipt1.plan.scriptSha) &&
+        typeof receipt1.time === 'string',
+      JSON.stringify(receipt1).slice(0, 360)
+    );
+
+    // afterwards the same plan needs no confirmation …
+    const afterRun = resultJson(await server.rpc('tools/call', { name: 'mrvc_flash', arguments: ask }));
+    check(
+      'force: after the forced flash the same plan needs no confirmation',
+      !!afterRun && afterRun.ok === true && afterRun.forced === undefined && afterRun.verifiedBy === receipt1.time,
+      JSON.stringify(afterRun).slice(0, 300)
+    );
+    // … and force is a no-op once the receipt verifies the plan
+    const noOp = resultJson(await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { ...ask, force: true } }));
+    const receipt2 = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+    check(
+      'force: force is a no-op when the receipt already verifies the plan',
+      !!noOp && noOp.ok === true && noOp.forced === undefined && receipt2.time === receipt1.time,
+      JSON.stringify(noOp).slice(0, 300)
+    );
+
+    // other parameters ask again; forcing them moves the receipt to that plan
+    const other = { ...ask, address: '0x08000000' };
+    const otherAsk = resultJson(await server.rpc('tools/call', { name: 'mrvc_flash', arguments: other }));
+    check(
+      'force: other parameters ask again (unverified: mismatch)',
+      otherAsk.needsUserConfirmation === true && otherAsk.unverified === 'mismatch' && otherAsk.plan.address === '0x08000000',
+      JSON.stringify(otherAsk).slice(0, 320)
+    );
+    const otherRun = resultJson(await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { ...other, force: true } }));
+    const receipt3 = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+    check(
+      'force: a forced flash with other parameters moves the receipt to that plan',
+      otherRun.ok === true &&
+        otherRun.forced === true &&
+        otherRun.receiptWritten === true &&
+        otherRun.verifiedBy === '' &&
+        receipt3.plan.address === '0x08000000' &&
+        receipt3.time !== receipt1.time,
+      JSON.stringify({ otherRun, receipt3 }).slice(0, 420)
+    );
+    const oldAsk = resultJson(await server.rpc('tools/call', { name: 'mrvc_flash', arguments: ask }));
+    check(
+      'force: the previous parameters are unverified again after the receipt moved',
+      oldAsk.needsUserConfirmation === true && oldAsk.unverified === 'mismatch',
+      JSON.stringify(oldAsk).slice(0, 240)
+    );
+
+    // a forced flash that RUNS and fails must leave the receipt exactly as it
+    // was — only success authorizes the plan
+    const failExe = path.join(standIn, 'openocd-fail.exe');
+    fs.writeFileSync(
+      path.join(standIn, 'stand-in-fail.cs'),
+      'class P { static int Main() { System.Console.Out.WriteLine("openocd stand-in FAIL"); return 3; } }'
+    );
+    require('child_process').execFileSync(csc, ['-nologo', '-out:' + failExe, path.join(standIn, 'stand-in-fail.cs')], { stdio: 'pipe', timeout: 120000 });
+    const receiptBefore = fs.readFileSync(receiptFile);
+    const failedRun = resultJson(
+      await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { ...ask, openocdPath: failExe, force: true } })
+    );
+    check(
+      'force: a forced flash that runs and fails records nothing',
+      failedRun.ok === false &&
+        failedRun.exitCode === 3 &&
+        failedRun.timedOut === false &&
+        failedRun.forced === true &&
+        failedRun.receiptWritten === false &&
+        failedRun.verifiedBy === '' &&
+        /openocd ended without success/.test(failedRun.hint || '') &&
+        fs.readFileSync(receiptFile).equals(receiptBefore),
+      JSON.stringify(failedRun).slice(0, 360)
+    );
+    const stillAsk = resultJson(await server.rpc('tools/call', { name: 'mrvc_flash', arguments: { ...ask, openocdPath: failExe } }));
+    check(
+      'force: the failed plan is still unverified afterwards',
+      stillAsk.needsUserConfirmation === true && stillAsk.unverified === 'mismatch',
+      JSON.stringify(stillAsk).slice(0, 240)
+    );
+
+    // power tools keep their OWN gate: a forced flash receipt authorizes no rail switch
+    const powerAfterForce = resultJson(
+      await server.rpc('tools/call', { name: 'mrvc_power_off_reset', arguments: { root: projForce, mrsInstallPath: FAKE, openocdPath: standInExe, openocdCfg: cfgForce } })
+    );
+    check(
+      'force: a forced flash receipt does not authorize power tools',
+      powerAfterForce.ok === false && /power sequence not verif/i.test(powerAfterForce.error || '') && powerAfterForce.needsUserConfirmation === undefined,
+      JSON.stringify(powerAfterForce).slice(0, 240)
+    );
+  });
+
+  // new-project tools (0.4.0): list the SDK template catalog and create a
+  // project from one. No MRVC_MRS_INSTALL_PATH is set here, so every call
+  // names the fake install explicitly. The fixture zips are built with
+  // PowerShell (same recipe as tools/newproject-test.js), so the disk-level
+  // part is Windows-only; the structured no-template-tree error runs everywhere.
+  await withServer('newproject', async (server) => {
+    server.notify('notifications/initialized');
+
+    // BEFORE any SDK tree exists: a fake install without the template tree is
+    // a structured "nothing to offer" error, not a generic failure
+    const noSdk = await server.rpc('tools/call', { name: 'mrvc_list_project_templates', arguments: { mrsInstallPath: FAKE } });
+    check(
+      'newproject: an install without the SDK template tree is a structured error',
+      noSdk.result.isError === true && /no MRS project templates were found/.test(resultJson(noSdk).error || ''),
+      JSON.stringify(resultJson(noSdk))
+    );
+
+    if (process.platform !== 'win32') {
+      console.log('SKIP  newproject (fixture zips need PowerShell)');
+      return;
+    }
+
+    // minimal template project, zipped once and copied into every destination
+    const tplDir = inside(ROOT, 'newproject-tpl');
+    fs.mkdirSync(path.join(tplDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tplDir, '.project'), '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>Template</name></projectDescription>');
+    fs.writeFileSync(
+      path.join(tplDir, '.cproject'),
+      '<?xml version="1.0" encoding="UTF-8"?><cproject><cconfiguration id="c1" name="obj"><storageModule moduleId="cdtBuildSystem" version="4.0.0"><configuration id="c1" artifactName="APP" name="obj"><folderInfo><toolChain superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.elf.release"><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></toolChain></folderInfo></configuration></storageModule></cconfiguration></cproject>'
+    );
+    fs.writeFileSync(path.join(tplDir, '.template'), 'Vendor = WCH\nTarget Path = obj\\Template.hex\n');
+    fs.writeFileSync(
+      path.join(tplDir, 'Template.launch'),
+      '<?xml version="1.0" encoding="UTF-8"?><launchConfiguration type="cdt.launch.application"><stringAttribute key="org.eclipse.cdt.launch.PROGRAM_NAME" value="obj/Template.elf"/><stringAttribute key="org.eclipse.cdt.launch.PROJECT_ATTR" value="Template"/><listAttribute key="org.eclipse.debug.core.MAPPED_RESOURCE_PATHS"><listEntry value="/Template/src/main.c"/></listAttribute></launchConfiguration>'
+    );
+    fs.writeFileSync(path.join(tplDir, 'src', 'main.c'), 'int main(){return 0;}\n');
+    const sdkBase = inside(FAKE, 'resources/app/resources/win32/components/WCH/SDK/default');
+    const zipDests = [
+      path.join(sdkBase, 'RISC-V', 'CH585', 'NoneOS', 'CH585M.zip'),
+      path.join(sdkBase, 'RISC-V', 'CH585', 'FreeRTOS', 'CH585-FreeRTOS.zip'),
+      path.join(sdkBase, 'RISC-V', 'CH32V307', 'NoneOS', 'CH32V307RCT.zip'),
+      path.join(sdkBase, 'ARM', 'CH32F103', 'NoneOS', 'CH32F103C8T.zip'),
+    ];
+    for (const dest of zipDests) fs.mkdirSync(path.dirname(dest), { recursive: true });
+    require('child_process').execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-Command', 'Compress-Archive -Path ' + JSON.stringify(tplDir + '\\*') + ' -DestinationPath ' + JSON.stringify(zipDests[0]) + ' -Force'],
+      { stdio: 'pipe', timeout: 120000 }
+    );
+    for (let i = 1; i < zipDests.length; i++) fs.copyFileSync(zipDests[0], zipDests[i]);
+    // metadata next to a template zip must not be listed
+    fs.writeFileSync(path.join(sdkBase, 'RISC-V', 'CH585', 'NoneOS', 'CH585-flash.json'), '{}');
+
+    // -- listing --
+    const expectedFull = {
+      CH32F103: { NoneOS: ['CH32F103C8T'] },
+      CH32V307: { NoneOS: ['CH32V307RCT'] },
+      CH585: { FreeRTOS: ['CH585-FreeRTOS'], NoneOS: ['CH585M'] },
+    };
+    const full = resultJson(await server.rpc('tools/call', { name: 'mrvc_list_project_templates', arguments: { mrsInstallPath: FAKE } }));
+    check(
+      'newproject: full catalog groups series → RTOS → chips, sorted',
+      !!full &&
+        JSON.stringify(full.templates) === JSON.stringify(expectedFull) &&
+        full.count === 4 &&
+        full.sdkRoot.endsWith('components' + path.sep + 'WCH' + path.sep + 'SDK' + path.sep + 'default') &&
+        JSON.stringify(Object.keys(full.templates)) === JSON.stringify(['CH32F103', 'CH32V307', 'CH585']),
+      JSON.stringify(full).slice(0, 300)
+    );
+    const bySeries = resultJson(await server.rpc('tools/call', { name: 'mrvc_list_project_templates', arguments: { mrsInstallPath: FAKE, series: 'CH585' } }));
+    check('newproject: series filter narrows to its rtos/chips', !!bySeries && bySeries.count === 2, JSON.stringify(bySeries));
+    const bySeriesRtos = resultJson(await server.rpc('tools/call', {
+      name: 'mrvc_list_project_templates',
+      arguments: { mrsInstallPath: FAKE, series: 'CH585', rtos: 'NoneOS' },
+    }));
+    check(
+      'newproject: series+rtos filter picks one rtos group',
+      !!bySeriesRtos && JSON.stringify(bySeriesRtos.templates) === JSON.stringify({ CH585: { NoneOS: ['CH585M'] } }),
+      JSON.stringify(bySeriesRtos)
+    );
+    const byChip = resultJson(await server.rpc('tools/call', { name: 'mrvc_list_project_templates', arguments: { mrsInstallPath: FAKE, chip: 'freertos' } }));
+    check(
+      'newproject: chip filter is a case-insensitive substring',
+      !!byChip && byChip.count === 1 && byChip.templates.CH585.FreeRTOS[0] === 'CH585-FreeRTOS',
+      JSON.stringify(byChip)
+    );
+    const bySeriesLower = resultJson(await server.rpc('tools/call', { name: 'mrvc_list_project_templates', arguments: { mrsInstallPath: FAKE, series: 'ch585' } }));
+    check('newproject: Windows folds series case', !!bySeriesLower && bySeriesLower.count === 2, JSON.stringify(bySeriesLower));
+
+    // -- filter errors --
+    const badSeries = await server.rpc('tools/call', { name: 'mrvc_list_project_templates', arguments: { mrsInstallPath: FAKE, series: 'CH32V207' } });
+    check(
+      'newproject: unknown series is refused with the available list',
+      badSeries.result.isError === true && /unknown series "CH32V207"/.test(resultJson(badSeries).error || '') && (resultJson(badSeries).error || '').includes('CH585'),
+      JSON.stringify(resultJson(badSeries))
+    );
+    const badRtos = await server.rpc('tools/call', {
+      name: 'mrvc_list_project_templates',
+      arguments: { mrsInstallPath: FAKE, series: 'CH585', rtos: 'LiteOS' },
+    });
+    check(
+      'newproject: unknown rtos is refused with the available list',
+      badRtos.result.isError === true && /unknown rtos "LiteOS" for series CH585/.test(resultJson(badRtos).error || '') && (resultJson(badRtos).error || '').includes('available: FreeRTOS, NoneOS'),
+      JSON.stringify(resultJson(badRtos))
+    );
+    const rtosOnly = await server.rpc('tools/call', { name: 'mrvc_list_project_templates', arguments: { mrsInstallPath: FAKE, rtos: 'NoneOS' } });
+    check('newproject: rtos filter without series is refused', rtosOnly.result.isError === true && /rtos filter requires series/.test(resultJson(rtosOnly).error || ''), JSON.stringify(resultJson(rtosOnly)));
+    const noChipHit = await server.rpc('tools/call', { name: 'mrvc_list_project_templates', arguments: { mrsInstallPath: FAKE, chip: 'zzz' } });
+    check(
+      'newproject: chip filter matching nothing is refused with available series guidance',
+      noChipHit.result.isError === true && /no template matches/.test(resultJson(noChipHit).error || '') && /available series:/.test(resultJson(noChipHit).error || ''),
+      JSON.stringify(resultJson(noChipHit))
+    );
+    const noChipScoped = await server.rpc('tools/call', { name: 'mrvc_list_project_templates', arguments: { mrsInstallPath: FAKE, series: 'CH585', chip: 'zzz' } });
+    check(
+      'newproject: scoped chip miss lists available chips for that series',
+      noChipScoped.result.isError === true && /available:.*CH585M/.test(resultJson(noChipScoped).error || ''),
+      JSON.stringify(resultJson(noChipScoped))
+    );
+
+    // -- creation --
+    const wsNew = inside(ROOT, 'newproj-ws');
+    const createArgs = { mrsInstallPath: FAKE };
+    const createExe = resultJson(await server.rpc('tools/call', {
+      name: 'mrvc_create_project',
+      arguments: Object.assign({ name: 'Blink', parentDir: wsNew, series: 'CH585', rtos: 'NoneOS', chip: 'CH585M' }, createArgs),
+    }));
+    const blinkRoot = path.join(wsNew, 'Blink');
+    check(
+      'newproject: create exe returns the project root and template identity',
+      !!createExe &&
+        createExe.ok === true &&
+        createExe.name === 'Blink' &&
+        createExe.artifactType === 'exe' &&
+        JSON.stringify(createExe.template) === JSON.stringify({ series: 'CH585', rtos: 'NoneOS', chip: 'CH585M' }) &&
+        String(createExe.nextStep).includes('mrvc_build') &&
+        path.resolve(createExe.projectRoot) === blinkRoot &&
+        !('warning' in createExe),
+      JSON.stringify(createExe).slice(0, 300)
+    );
+    check(
+      'newproject: created project carries the renamed files and drops the template launch',
+      fs.existsSync(path.join(blinkRoot, '.project')) &&
+        fs.existsSync(path.join(blinkRoot, '.cproject')) &&
+        fs.existsSync(path.join(blinkRoot, '.template')) &&
+        fs.existsSync(path.join(blinkRoot, 'Blink.wvproj')) &&
+        fs.existsSync(path.join(blinkRoot, 'Blink.launch')) &&
+        !fs.existsSync(path.join(blinkRoot, 'Template.launch')) &&
+        fs.readFileSync(path.join(blinkRoot, '.template'), 'utf8').includes('Blink.hex') &&
+        fs.readFileSync(path.join(blinkRoot, 'Blink.launch'), 'utf8').includes('value="Blink"') &&
+        fs.readFileSync(path.join(blinkRoot, 'Blink.launch'), 'utf8').includes('Blink.elf'),
+      fs.existsSync(blinkRoot) ? fs.readdirSync(blinkRoot).join(',') : 'no folder'
+    );
+    check(
+      'newproject: the created project loads through the core cproject model',
+      require('../out/core/cproject.js').Cproject.load(blinkRoot).projectName === 'Blink'
+    );
+    const createLib = resultJson(await server.rpc('tools/call', {
+      name: 'mrvc_create_project',
+      arguments: Object.assign({ name: 'MyLib', parentDir: wsNew, series: 'CH32V307', rtos: 'NoneOS', chip: 'CH32V307RCT', artifactType: 'lib' }, createArgs),
+    }));
+    check(
+      'newproject: artifactType=lib flips the build identity to staticLib',
+      !!createLib && createLib.ok === true && createLib.artifactType === 'lib' &&
+        require('../out/core/cproject.js').Cproject.load(path.join(wsNew, 'MyLib')).artifactType === 'staticLib',
+      JSON.stringify(createLib).slice(0, 300)
+    );
+    const createFolded = resultJson(await server.rpc('tools/call', {
+      name: 'mrvc_create_project',
+      arguments: Object.assign({ name: 'Folded', parentDir: wsNew, series: 'ch585', rtos: 'noneos', chip: 'ch585m' }, createArgs),
+    }));
+    check(
+      'newproject: folded-case series/rtos/chip resolve to the catalog spelling',
+      !!createFolded && createFolded.ok === true && JSON.stringify(createFolded.template) === JSON.stringify({ series: 'CH585', rtos: 'NoneOS', chip: 'CH585M' }),
+      JSON.stringify(createFolded).slice(0, 300)
+    );
+
+    // -- refusals (each leaves nothing new on disk) --
+    const dup = await server.rpc('tools/call', {
+      name: 'mrvc_create_project',
+      arguments: Object.assign({ name: 'Blink', parentDir: wsNew, series: 'CH585', rtos: 'NoneOS', chip: 'CH585M' }, createArgs),
+    });
+    check('newproject: an existing target folder is refused', dup.result.isError === true && /already exists/.test(resultJson(dup).error || ''), JSON.stringify(resultJson(dup)));
+    const badName = await server.rpc('tools/call', {
+      name: 'mrvc_create_project',
+      arguments: Object.assign({ name: 'My App', parentDir: wsNew, series: 'CH585', rtos: 'NoneOS', chip: 'CH585M' }, createArgs),
+    });
+    check(
+      'newproject: a name with a space is refused before any disk write',
+      badName.result.isError === true && /Invalid project name/.test(resultJson(badName).error || '') && !fs.existsSync(path.join(wsNew, 'My App')),
+      JSON.stringify(resultJson(badName))
+    );
+    const escape = await server.rpc('tools/call', {
+      name: 'mrvc_create_project',
+      arguments: Object.assign({ name: '../escape', parentDir: wsNew, series: 'CH585', rtos: 'NoneOS', chip: 'CH585M' }, createArgs),
+    });
+    check(
+      'newproject: a path escape in the name is refused',
+      escape.result.isError === true && /Invalid project name/.test(resultJson(escape).error || '') && fs.existsSync(path.join(ROOT, 'escape')) === false,
+      JSON.stringify(resultJson(escape))
+    );
+    const relParent = await server.rpc('tools/call', {
+      name: 'mrvc_create_project',
+      arguments: Object.assign({ name: 'RelProj', parentDir: 'ws/relproj', series: 'CH585', rtos: 'NoneOS', chip: 'CH585M' }, createArgs),
+    });
+    check(
+      'newproject: a relative parentDir is refused',
+      relParent.result.isError === true && /parentDir must be an absolute path/.test(resultJson(relParent).error || '') && !fs.existsSync(path.resolve('ws/relproj')),
+      JSON.stringify(resultJson(relParent))
+    );
+    if (process.platform === 'win32') {
+      for (const driveRel of ['/mrvc-drive-rel-probe', '\\mrvc-drive-rel-probe']) {
+        const res = await server.rpc('tools/call', {
+          name: 'mrvc_create_project',
+          arguments: Object.assign({ name: 'DriveRelProj', parentDir: driveRel, series: 'CH585', rtos: 'NoneOS', chip: 'CH585M' }, createArgs),
+        });
+        check(
+          `newproject: Windows drive-relative parentDir (${driveRel}) is refused`,
+          res.result.isError === true &&
+            /parentDir must be an absolute path/.test(resultJson(res).error || '') &&
+            !fs.existsSync(path.resolve(driveRel, 'DriveRelProj')),
+          JSON.stringify(resultJson(res))
+        );
+      }
+      // P1-1: Windows trailing-dot / pure-dot / reserved device names & parent segments
+      // must never alias or overwrite an existing Blink project via Expand-Archive
+      const sentinelFile = path.join(blinkRoot, 'USER_EDIT.txt');
+      fs.writeFileSync(sentinelFile, 'KEEP_USER_CODE', 'utf8');
+      for (const unsafeName of ['Blink.', '...', 'CON', 'NUL.txt']) {
+        const res = await server.rpc('tools/call', {
+          name: 'mrvc_create_project',
+          arguments: Object.assign({ name: unsafeName, parentDir: wsNew, series: 'CH585', rtos: 'NoneOS', chip: 'CH585M' }, createArgs),
+        });
+        check(
+          `newproject: Windows unsafe name (${unsafeName}) refused without touching Blink`,
+          res.result.isError === true &&
+            /Invalid project name/.test(resultJson(res).error || '') &&
+            fs.readFileSync(sentinelFile, 'utf8') === 'KEEP_USER_CODE',
+          JSON.stringify(resultJson(res))
+        );
+      }
+      const dotParent = await server.rpc('tools/call', {
+        name: 'mrvc_create_project',
+        arguments: Object.assign({ name: 'SafeName', parentDir: path.join(wsNew, 'badseg.'), series: 'CH585', rtos: 'NoneOS', chip: 'CH585M' }, createArgs),
+      });
+      check(
+        'newproject: Windows trailing-dot parentDir segment is refused',
+        dotParent.result.isError === true && /Invalid parent directory/.test(resultJson(dotParent).error || ''),
+        JSON.stringify(resultJson(dotParent))
+      );
+      fs.rmSync(sentinelFile, { force: true });
+    }
+    // P3-3: unreadable .cproject with artifactType=lib fails creation and cleans up
+    // (never falsely reports ok + artifactType='exe' when the project is unloadable;
+    // the loadable-but-save-failed fallback is covered directly in newproject-test.js)
+    {
+      const badLibTplDir = inside(ROOT, 'bad-lib-tpl');
+      fs.mkdirSync(badLibTplDir, { recursive: true });
+      fs.writeFileSync(path.join(badLibTplDir, '.project'), '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>BadLib</name></projectDescription>');
+      fs.writeFileSync(path.join(badLibTplDir, '.cproject'), '<<< not valid xml >>>');
+      const badLibZip = path.join(FAKE, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'SDK', 'default', 'RISC-V', 'CH585', 'NoneOS', 'CH585BADLIB.zip');
+      if (process.platform === 'win32') {
+        require('child_process').execFileSync(
+          'powershell.exe',
+          ['-NoProfile', '-Command', `Compress-Archive -Path ${JSON.stringify(badLibTplDir + '\\*')} -DestinationPath ${JSON.stringify(badLibZip)} -Force`],
+          { stdio: 'pipe', timeout: 120000 }
+        );
+        const corruptLibRpc = await server.rpc('tools/call', {
+          name: 'mrvc_create_project',
+          arguments: Object.assign({ name: 'BadLibCorrupt', parentDir: wsNew, series: 'CH585', rtos: 'NoneOS', chip: 'CH585BADLIB', artifactType: 'lib' }, createArgs),
+        });
+        check(
+          'newproject P3-3: unreadable .cproject with artifactType="lib" fails creation and cleans up',
+          corruptLibRpc.result.isError === true &&
+            /\.cproject unreadable/i.test(String(resultJson(corruptLibRpc).error || '')) &&
+            !fs.existsSync(path.join(wsNew, 'BadLibCorrupt')),
+          JSON.stringify(resultJson(corruptLibRpc)).slice(0, 360)
+        );
+        fs.rmSync(badLibZip, { force: true });
+      }
+      fs.rmSync(badLibTplDir, { recursive: true, force: true });
+    }
+    // nit-7: end-to-end MCP handler check (in-process callTool) proving that
+    // when Cproject.save fails during lib flip, mrvc_create_project returns
+    // ok:true, artifactType:'exe', and warning
+    {
+      const { callTool } = require('../out/mcp/tools.js');
+      const { Cproject } = require('../out/core/cproject.js');
+      const origSave = Cproject.prototype.save;
+      let threw = false;
+      Cproject.prototype.save = function () {
+        if (!threw) {
+          threw = true;
+          throw new Error('EPERM: simulated lock');
+        }
+        return origSave.call(this);
+      };
+      let mcpFallback;
+      try {
+        mcpFallback = await callTool(
+          'mrvc_create_project',
+          Object.assign({ name: 'McpLibFallback', parentDir: wsNew, series: 'CH585', rtos: 'NoneOS', chip: 'CH585M', artifactType: 'lib' }, createArgs),
+          { defaultRoot: wsNew }
+        );
+      } finally {
+        Cproject.prototype.save = origSave;
+      }
+      const mcpFallbackBody = JSON.parse(mcpFallback.content[0].text);
+      check(
+        'newproject nit-7: MCP mrvc_create_project surfaces actual artifactType="exe" + warning when lib save fails',
+        !mcpFallback.isError &&
+          mcpFallbackBody.ok === true &&
+          mcpFallbackBody.artifactType === 'exe' &&
+          /static-library conversion failed/i.test(String(mcpFallbackBody.warning || '')),
+        JSON.stringify(mcpFallbackBody).slice(0, 360)
+      );
+      fs.rmSync(path.join(wsNew, 'McpLibFallback'), { recursive: true, force: true });
+    }
+    const badType = await server.rpc('tools/call', {
+      name: 'mrvc_create_project',
+      arguments: Object.assign({ name: 'DllProj', parentDir: wsNew, series: 'CH585', rtos: 'NoneOS', chip: 'CH585M', artifactType: 'dll' }, createArgs),
+    });
+    check(
+      'newproject: artifactType other than exe/lib is refused',
+      badType.result.isError === true && /artifactType must be "exe" or "lib"/.test(resultJson(badType).error || '') && !fs.existsSync(path.join(wsNew, 'DllProj')),
+      JSON.stringify(resultJson(badType))
+    );
+    const noChip = await server.rpc('tools/call', {
+      name: 'mrvc_create_project',
+      arguments: Object.assign({ name: 'NoChip', parentDir: wsNew, series: 'CH585', rtos: 'NoneOS' }, createArgs),
+    });
+    check(
+      'newproject: a missing chip is refused before any disk write',
+      noChip.result.isError === true && /series, rtos and chip are required/.test(resultJson(noChip).error || '') && !fs.existsSync(path.join(wsNew, 'NoChip')),
+      JSON.stringify(resultJson(noChip))
+    );
+    const wrongChip = await server.rpc('tools/call', {
+      name: 'mrvc_create_project',
+      arguments: Object.assign({ name: 'WrongChip', parentDir: wsNew, series: 'CH585', rtos: 'FreeRTOS', chip: 'CH585M' }, createArgs),
+    });
+    check(
+      'newproject: a chip from another rtos is refused with the available list',
+      wrongChip.result.isError === true && /unknown chip "CH585M" for CH585\/FreeRTOS/.test(resultJson(wrongChip).error || '') && (resultJson(wrongChip).error || '').includes('CH585-FreeRTOS') && !fs.existsSync(path.join(wsNew, 'WrongChip')),
+      JSON.stringify(resultJson(wrongChip))
+    );
+
+    // -- recognition by the existing tools --
+    const cfgNew = resultJson(await server.rpc('tools/call', { name: 'mrvc_get_project_config', arguments: { root: blinkRoot } }));
+    const discNew = resultJson(await server.rpc('tools/call', { name: 'mrvc_discover_projects', arguments: { root: wsNew } }));
+    check(
+      'newproject: existing tools recognise the created project',
+      !!cfgNew && cfgNew.name === 'Blink' &&
+        !!discNew && discNew.count === 3 &&
+        discNew.projects.every((p) => !('error' in p)) &&
+        discNew.projects.some((p) => path.resolve(p.dir) === path.resolve(blinkRoot)),
+      JSON.stringify({ cfgName: cfgNew && cfgNew.name, disc: discNew && { count: discNew.count, dirs: discNew.projects.map((p) => p.dir) } }).slice(0, 400)
+    );
+  });
+
     // env steering: the var is set on THIS process; the child inherits it.
     // round16 P2 #4: the env value is a legal root in a different spelling
     // (trailing dot segment) and must still resolve
@@ -2215,14 +2881,14 @@ async function withServer(label, fn) {
     const toolsSrc = fs.readFileSync(path.join(rootDir, 'src', 'mcp', 'tools.ts'), 'utf8');
     const m = toolsSrc.match(/export const TOOL_NAMES = \[([\s\S]*?)\] as const;/);
     const names = m ? [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]) : [];
-    check('docs: TOOL_NAMES declares twenty-seven tools', names.length === 27, String(names.length));
+    check('docs: TOOL_NAMES declares twenty-nine tools', names.length === 29, String(names.length));
     // the mrvc-ai ZCode plugin wrapper's package.json is its bundle's version
     // source — the round3 strict name check knocked it down to 0.0.0; the
     // parent allowlist in server.ts must keep carrying both family names
     const serverSrc = fs.readFileSync(path.join(rootDir, 'src', 'mcp', 'server.ts'), 'utf8');
     check('docs: server version allowlist covers mrvc and the mrvc-ai wrapper', serverSrc.includes("'mrvc-ai'") && serverSrc.includes("MRVC_FAMILY_PACKAGE_NAMES"), '');
     const readme = fs.readFileSync(path.join(rootDir, 'README.md'), 'utf8');
-    check('docs: README names the twenty-seven tools', readme.includes('二十七个工具'));
+    check('docs: README names the twenty-nine tools', readme.includes('二十九个工具'));
     check('docs: README no longer claims eight tools', !readme.includes('八工具包装'));
     check('docs: README lists the batch-5 write tools', readme.includes('mrvc_set_config_option') && readme.includes('mrvc_manage_configurations') && readme.includes('mrvc_add_linked_folder'), '');
     check(
@@ -2234,9 +2900,10 @@ async function withServer(label, fn) {
     // "TEN tools" at thirteen) — pin it to the same count
     const header = fs.readFileSync(__filename, 'utf8').slice(0, 800);
     check(
-      'docs: this test file header names the twenty-seven tools',
-      /TWENTY-SEVEN tools/.test(header) && !/EIGHTEEN tools/.test(header) && !/THIRTEEN tools/.test(header) && !/TEN tools/.test(header)
+      'docs: this test file header names the twenty-nine tools',
+      /TWENTY-NINE tools/.test(header) && !/TWENTY-SEVEN tools/.test(header) && !/EIGHTEEN tools/.test(header) && !/THIRTEEN tools/.test(header) && !/TEN tools/.test(header)
     );
+    check('docs: README lists the new-project tools', readme.includes('mrvc_list_project_templates') && readme.includes('mrvc_create_project'), '');
   }
 
   console.log(failures ? '\n' + failures + ' FAILURES' : '\nall mcp server tests passed');

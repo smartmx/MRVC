@@ -9,7 +9,11 @@
  *    body SHA (binds address/verify/reset/eraseAll/banks and the firmware
  *    path), firmware path, board cfg path AND content, the openocd binary
  *    and the power-on rail. The MCP server computes the same fingerprint for
- *    the plan it is about to run and refuses unless it matches EXACTLY.
+ *    the plan it is about to run and refuses unless it matches field by
+ *    field. The script hash is taken over the lower-cased script text (the
+ *    script spells the firmware path the way its caller did); paths compare
+ *    case-insensitively on Windows; content hashes (.template, board cfg)
+ *    stay exact.
  *  - power: a marker-verified MANUAL Power-Off Reset (round5 P1) writes
  *    <root>/.vscode/mrvc/power-verified.json with its own sequence
  *    fingerprint (voltage/delay/board cfg/openocd) — the flash receipt does
@@ -39,6 +43,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { createHash } from 'crypto';
 import { foldPathOnPlatform } from './cproject';
+import { decodeArtifact } from './platformEncoding';
 import { assertContainedMetaFile, ensureMrvcGitignoreEntries, resolveContainedMetaDir } from './outputHistory';
 import type { PowerVoltage } from './flash';
 
@@ -48,8 +53,12 @@ export interface FlashPlanFingerprint {
   reset: boolean;
   eraseAll: boolean;
   banks: number;
-  /** sha256 of the generated flash script body — binds the address,
-   *  verify/reset, eraseAll/banks expansion and the firmware path inside it */
+  /** sha256 of the generated flash script body, taken over its LOWER-CASED
+   *  text — binds the address, verify/reset, eraseAll/banks expansion and the
+   *  firmware path inside it, none of them by letter case: the script spells
+   *  the path the way its caller did, and the extension (VS Code lower-cases
+   *  the drive letter) and an MCP client routinely spell one path differently.
+   *  The path itself is still bound by firmwarePath. */
   scriptSha: string;
   firmwarePath: string;
   /** informational only (see module header): NOT part of the comparison */
@@ -113,6 +122,23 @@ function sha256File(file: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** sha256 of the generated flash script, taken over its lower-cased text
+ *  (address and Windows paths have their own folding elsewhere in the
+ *  fingerprint). The file is written in the system ANSI code page
+ *  (prepareFlash), so the text is DECODED first: lower-casing raw bytes
+ *  would turn the trail byte of a double-byte character into a different
+ *  character. Unreadable → '' (best-effort, as the hash always was — callers
+ *  fingerprint a file they have just written). */
+function scriptSha(file: string): string {
+  let bytes: Buffer;
+  try {
+    bytes = fs.readFileSync(file);
+  } catch {
+    return '';
+  }
+  return createHash('sha256').update(decodeArtifact(bytes).toLowerCase(), 'utf8').digest('hex');
 }
 
 /** forward slashes + Windows case folding — the two spellings a receipt and
@@ -203,7 +229,7 @@ export function fingerprintFlashPlan(o: {
     reset: o.reset,
     eraseAll: o.eraseAll,
     banks: o.banks,
-    scriptSha: sha256File(o.scriptPath) ?? '',
+    scriptSha: scriptSha(o.scriptPath),
     firmwarePath: normPath(o.firmware),
     firmwareSha: sha256File(o.firmware),
     boardCfgPath: normPath(o.boardCfg),
@@ -213,30 +239,39 @@ export function fingerprintFlashPlan(o: {
   };
 }
 
-/** exact-match comparison over the bound fields (firmware content sha is
- *  informational — see the module header) */
+/** the bound fields on which the two plans differ, by their receipt key
+ *  (empty = same plan). Refusal messages name them: the descriptions print
+ *  folded paths, so a script-only mismatch used to show two identical-looking
+ *  lines. The firmware content sha is informational — see the module header. */
+export function diffPlanFingerprint(a: FlashPlanFingerprint, b: FlashPlanFingerprint): string[] {
+  const diff: string[] = [];
+  if (a.address !== b.address) diff.push('address');
+  if (a.verify !== b.verify) diff.push('verify');
+  if (a.reset !== b.reset) diff.push('reset');
+  if (a.eraseAll !== b.eraseAll) diff.push('eraseAll');
+  if (a.banks !== b.banks) diff.push('banks');
+  if (a.scriptSha !== b.scriptSha) diff.push('script');
+  if (normPath(a.firmwarePath) !== normPath(b.firmwarePath)) diff.push('firmwarePath');
+  if (normPath(a.boardCfgPath) !== normPath(b.boardCfgPath)) diff.push('boardCfgPath');
+  if (a.boardCfgSha !== b.boardCfgSha) diff.push('boardCfgSha');
+  if (normPath(a.openocdExe) !== normPath(b.openocdExe)) diff.push('openocdExe');
+  if (a.powerOn !== b.powerOn) diff.push('powerOn');
+  return diff;
+}
+
+/** field-by-field comparison of the bound fields — the boolean form of
+ *  diffPlanFingerprint */
 export function samePlanFingerprint(a: FlashPlanFingerprint, b: FlashPlanFingerprint): boolean {
-  return (
-    a.address === b.address &&
-    a.verify === b.verify &&
-    a.reset === b.reset &&
-    a.eraseAll === b.eraseAll &&
-    a.banks === b.banks &&
-    a.scriptSha === b.scriptSha &&
-    normPath(a.firmwarePath) === normPath(b.firmwarePath) &&
-    normPath(a.boardCfgPath) === normPath(b.boardCfgPath) &&
-    a.boardCfgSha === b.boardCfgSha &&
-    normPath(a.openocdExe) === normPath(b.openocdExe) &&
-    a.powerOn === b.powerOn
-  );
+  return diffPlanFingerprint(a, b).length === 0;
 }
 
 /** one readable line describing a recorded plan — refusal messages embed it
- *  so the AI can align its arguments to the verified plan exactly */
+ *  so the AI can align its arguments to the verified plan exactly (the script
+ *  digest is shortened: it is for telling two plans apart, not for reuse) */
 export function describePlanFingerprint(f: FlashPlanFingerprint): string {
   return (
     `address=${f.address} verify=${f.verify} reset=${f.reset} eraseAll=${f.eraseAll} banks=${f.banks} ` +
-    `firmware="${f.firmwarePath}" boardCfg="${f.boardCfgPath}" openocd="${f.openocdExe}"` +
+    `firmware="${f.firmwarePath}" boardCfg="${f.boardCfgPath}" openocd="${f.openocdExe}" script=${f.scriptSha.slice(0, 12)}` +
     (f.powerOn ? ` powerOn=${f.powerOn}` : '')
   );
 }
@@ -280,14 +315,35 @@ function validFlashPlan(p: unknown): p is FlashPlanFingerprint {
   );
 }
 
+/** Distinguish genuinely absent receipts (ENOENT) from existing or
+ *  unreadable/stat-failed receipts (EACCES/EPERM/symlink; ENOTDIR on POSIX —
+ *  note Windows lstatSync returns ENOENT when traversing through a regular
+ *  file) so hardware gates report corrupt instead of "never verified" (P3-2). */
+function probeReceiptPresence(root: string, fileName: string): 'absent' | 'present' | 'unreadable' {
+  const rawCandidate = path.join(path.resolve(root), '.vscode', 'mrvc', fileName);
+  try {
+    fs.lstatSync(rawCandidate);
+    return 'present';
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    return code === 'ENOENT' ? 'absent' : 'unreadable';
+  }
+}
+
 export function readFlashAck(root: string): FlashAck | null {
+  let presence = probeReceiptPresence(root, 'flash-verified.json');
+  const corruptReceipt = (): FlashAck => ({ time: '', templateHash: null, plan: null, corrupt: true });
+  if (presence === 'unreadable') return corruptReceipt();
   try {
     const realMrvcDir = resolveContainedMetaDir(root, ['.vscode', 'mrvc'], false);
-    if (!realMrvcDir) return null;
+    if (!realMrvcDir) return presence === 'present' ? corruptReceipt() : null;
     const info = assertContainedMetaFile(realMrvcDir, 'flash-verified.json', true);
-    if (!info.exists) return null;
+    if (!info.exists) return presence === 'present' ? corruptReceipt() : null;
+    presence = 'present';
     const parsed = JSON.parse(fs.readFileSync(info.path, 'utf-8')) as FlashAck;
-    if (typeof parsed.time !== 'string') return null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.time !== 'string') {
+      return corruptReceipt();
+    }
     // shape check: a present-but-malformed plan is CORRUPT (distinct from
     // legacy) so the caller reports "re-run the manual step", never a
     // generic internal error
@@ -300,7 +356,9 @@ export function readFlashAck(root: string): FlashAck | null {
       corrupt: corrupt || undefined,
     };
   } catch {
-    return null;
+    // distinguish an existing/unreadable/malformed receipt (corrupt → stale)
+    // from a genuinely absent receipt (ENOENT → missing)
+    return presence !== 'absent' ? corruptReceipt() : null;
   }
 }
 
@@ -444,13 +502,23 @@ function validPowerPlan(p: unknown): p is PowerPlanFingerprint {
 }
 
 export function readPowerAck(root: string): PowerAck | null {
+  let presence = probeReceiptPresence(root, 'power-verified.json');
+  const corruptReceipt = (): PowerAck => ({
+    time: '',
+    plan: { voltage: '3v3', delayMs: 0, boardCfgPath: '', boardCfgSha: null, openocdExe: '' },
+    corrupt: true,
+  });
+  if (presence === 'unreadable') return corruptReceipt();
   try {
     const realMrvcDir = resolveContainedMetaDir(root, ['.vscode', 'mrvc'], false);
-    if (!realMrvcDir) return null;
+    if (!realMrvcDir) return presence === 'present' ? corruptReceipt() : null;
     const info = assertContainedMetaFile(realMrvcDir, 'power-verified.json', true);
-    if (!info.exists) return null;
+    if (!info.exists) return presence === 'present' ? corruptReceipt() : null;
+    presence = 'present';
     const parsed = JSON.parse(fs.readFileSync(info.path, 'utf-8')) as PowerAck;
-    if (typeof parsed.time !== 'string' || !parsed.plan) return null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.time !== 'string' || !parsed.plan) {
+      return corruptReceipt();
+    }
     const corrupt = !validPowerPlan(parsed.plan);
     return {
       time: parsed.time,
@@ -459,7 +527,7 @@ export function readPowerAck(root: string): PowerAck | null {
       corrupt: corrupt || undefined,
     };
   } catch {
-    return null;
+    return presence !== 'absent' ? corruptReceipt() : null;
   }
 }
 

@@ -99,6 +99,12 @@
   `_zmmul`）。切换代际要同步 `.cproject` 的 `option.command.prefix`。
 - flash.json 的 `support_*` 能力开关为 false 时，对应操作（如 debugInterfaceMode）在该芯片
   不可用，不要盲目下发。
+- MCP `mrvc_flash` 的烧录脚本哈希对转小写后的脚本内容计算，Windows 上路径比较也不区分大小写
+  （扩展手动下载拿到的是 VS Code 的小写盘符拼写，MCP 客户端常按大写盘符传 `root`，两者是同一
+  工程）；`.template` 与 board cfg 的内容哈希仍精确比对。旧版扩展写下的凭据哈希按原始大小写计算，
+  当脚本含大写字母或扩展与独立导出的 MCP 服务器副本版本不一致时，`mrvc_flash` 会拒绝并点名
+  `script`——在扩展里重新手动下载一次并重新导出正在使用的 MCP 服务器副本即可刷新。
+- **MCP 强制烧录是用户的决定，不是 AI 的捷径**：`mrvc_flash` 没有有效凭据（缺失/失效/旧格式/参数不一致）时返回 `needsUserConfirmation`，必须把两条出路原样交给用户选；用户选「强制」才带 `force: true`，成功后写入凭据；选「手动下载」就等用户在扩展里下载完再调。电源工具（`mrvc_power_off_reset` / `mrvc_set_power_output`）没有强制通道。
 
 ## 跨平台（Linux / macOS）
 

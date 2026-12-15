@@ -3814,8 +3814,8 @@ var require_lib = __commonJS({
 });
 
 // src/mcp/server.ts
-var fs24 = __toESM(require("fs"));
-var path25 = __toESM(require("path"));
+var fs25 = __toESM(require("fs"));
+var path26 = __toESM(require("path"));
 
 // src/core/mcpExport.ts
 var fs7 = __toESM(require("fs"));
@@ -4541,10 +4541,10 @@ function renameProject(projectRoot, newName, opts = {}) {
       if (key === "org.eclipse.cdt.launch.PROGRAM_NAME") {
         const v = attr.attr("value");
         if (v) {
-          const sep12 = Math.max(v.lastIndexOf("\\"), v.lastIndexOf("/"));
-          const base = v.slice(sep12 + 1);
+          const sep13 = Math.max(v.lastIndexOf("\\"), v.lastIndexOf("/"));
+          const base = v.slice(sep13 + 1);
           const dot = base.lastIndexOf(".");
-          if (dot > 0) attr.setAttr("value", (sep12 >= 0 ? v.slice(0, sep12 + 1) : "") + newName + base.slice(dot));
+          if (dot > 0) attr.setAttr("value", (sep13 >= 0 ? v.slice(0, sep13 + 1) : "") + newName + base.slice(dot));
         }
       } else if (key === "org.eclipse.cdt.launch.PROJECT_ATTR") {
         attr.setAttr("value", newName);
@@ -5260,6 +5260,9 @@ var Cproject = class _Cproject {
     /** .project display name — MRS2's ${ProjName} (may differ from the dir) */
     this.projectDisplayName = "";
     this.suffixIndex = /* @__PURE__ */ new Map();
+    /** monotonic revision bumped on every in-memory mutation or save — lets
+     *  IntelliSense / asmNavigation caches detect in-place edits immediately */
+    this.rev = 0;
     /** Named sourceEntries removed by excludeResource carry an excluding list
      *  that belongs to the folder's build state (EVT Startup keeps one of two
      *  startup_*.S files this way). The Exclude and Include commands load the
@@ -5475,6 +5478,7 @@ var Cproject = class _Cproject {
   }
   /** batched write for the Build Steps / Build Artifact pages */
   setBuildIdentity(v) {
+    this.rev++;
     const b = this.builderEl;
     const setB = (name, value) => {
       if (value === void 0) return;
@@ -5638,6 +5642,7 @@ var Cproject = class _Cproject {
    */
   excludeResource(logicPath) {
     var _a;
+    this.rev++;
     this.sourceEntriesRaw = void 0;
     if (!logicPath.includes("/")) {
       const named = this.namedEntryEl(logicPath);
@@ -5675,6 +5680,7 @@ var Cproject = class _Cproject {
    * (round16 P3-18).
    */
   includeResource(logicPath) {
+    this.rev++;
     this.sourceEntriesRaw = void 0;
     const top = logicPath.includes("/") ? logicPath.slice(0, logicPath.indexOf("/")) : "";
     const rel = logicPath.includes("/") ? logicPath.slice(logicPath.indexOf("/") + 1) : logicPath;
@@ -5880,6 +5886,7 @@ var Cproject = class _Cproject {
     )[0];
   }
   setOptionValue(suffix, value) {
+    this.rev++;
     const opt = this.option(suffix);
     if (!opt) {
       if (value === void 0) return;
@@ -5898,6 +5905,7 @@ var Cproject = class _Cproject {
     opt.setAttr("value", value);
   }
   setOptionBool(suffix, value, create = false) {
+    this.rev++;
     const opt = this.option(suffix);
     if (!opt) {
       if (create) this.createOption(suffix, value ? "true" : "false", "boolean");
@@ -5948,6 +5956,7 @@ var Cproject = class _Cproject {
   mirrorListOption(source, twin) {
     const src = this.option(source);
     if (!src) return;
+    this.rev++;
     let dst = this.option(twin);
     if (!dst) dst = this.createOption(twin, "", guessValueType(twin));
     for (const c of dst.childrenNamed("listOptionValue")) {
@@ -5965,6 +5974,7 @@ var Cproject = class _Cproject {
   }
   /** replace the whole list of a list-valued option */
   setOptionList(suffix, values) {
+    this.rev++;
     let opt = this.option(suffix);
     if (!opt) {
       opt = this.createOption(suffix, "", guessValueType(suffix));
@@ -5990,6 +6000,7 @@ var Cproject = class _Cproject {
     }
     const existing = this.listOption(suffix).values;
     if (existing.includes(value)) return;
+    this.rev++;
     const e = new XElement("listOptionValue");
     e.setAttr("builtIn", "false");
     e.setAttr("value", `"${value}"`);
@@ -6005,6 +6016,7 @@ var Cproject = class _Cproject {
     for (const c of opt.childrenNamed("listOptionValue")) {
       if ((c.attr("value") ?? "") === target || c.attr("value") === value) {
         opt.removeChild(c);
+        this.rev++;
         break;
       }
     }
@@ -6028,6 +6040,7 @@ var Cproject = class _Cproject {
     el.setAttr("id", TOOL_BASE + "cpp.compiler.input.1079228323");
     el.setAttr("superClass", TOOL_BASE + "cpp.compiler.input");
     tool.append(el);
+    this.rev++;
     return true;
   }
   /** remove the C++ compiler's <inputType> — switching back to C must restore
@@ -6039,6 +6052,7 @@ var Cproject = class _Cproject {
     const el = tool == null ? void 0 : tool.childrenNamed("inputType").find((e) => (e.attr("superClass") ?? "").endsWith(".tool.cpp.compiler.input"));
     if (!tool || !el) return false;
     tool.removeChild(el);
+    this.rev++;
     return true;
   }
   /** the same option in the other language (c.<x> <-> cpp.<x>), when present */
@@ -6101,6 +6115,7 @@ var Cproject = class _Cproject {
     return this.toolChain;
   }
   save() {
+    this.rev++;
     this.sourceEntriesRaw = void 0;
     this.configElementsCache = void 0;
     this.configNamesCache = void 0;
@@ -7435,9 +7450,9 @@ function installFromRecord(rec) {
 }
 
 // src/mcp/tools.ts
-var fs23 = __toESM(require("fs"));
-var path24 = __toESM(require("path"));
-var import_child_process3 = require("child_process");
+var fs24 = __toESM(require("fs"));
+var path25 = __toESM(require("path"));
+var import_child_process4 = require("child_process");
 var import_async_hooks = require("async_hooks");
 
 // src/core/discover.ts
@@ -10024,7 +10039,7 @@ async function checkWCHLinkFirmware(install, koffiModule, platform = process.pla
   } catch (e) {
     return { state: "error", error: e instanceof Error ? e.message : String(e) };
   }
-  return new Promise((resolve18) => {
+  return new Promise((resolve19) => {
     (0, import_child_process2.execFile)(
       psExe,
       ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps1],
@@ -10036,15 +10051,15 @@ async function checkWCHLinkFirmware(install, koffiModule, platform = process.pla
         }
         const line = (stdout ?? "").split(/\r?\n/).filter((l) => l.startsWith("{")).pop();
         if (!line) {
-          resolve18({ state: "error", error: (err == null ? void 0 : err.message) ?? "no result from the PowerShell bridge" });
+          resolve19({ state: "error", error: (err == null ? void 0 : err.message) ?? "no result from the PowerShell bridge" });
           return;
         }
         try {
           const parsed = JSON.parse(line);
           delete parsed.op;
-          resolve18(finish(normalizeFirmwareCheck(parsed)));
+          resolve19(finish(normalizeFirmwareCheck(parsed)));
         } catch {
-          resolve18({ state: "error", error: `unparsable bridge output: ${line}` });
+          resolve19({ state: "error", error: `unparsable bridge output: ${line}` });
         }
       }
     );
@@ -10070,12 +10085,26 @@ function templateHashState(root) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
 }
+function templateHashOf(root) {
+  const state = templateHashState(root);
+  if (!state.ok) throw new Error(`the project .template could not be read: ${state.error}`);
+  return state.hash;
+}
 function sha256File2(file) {
   try {
     return (0, import_crypto5.createHash)("sha256").update(fs15.readFileSync(file)).digest("hex");
   } catch {
     return null;
   }
+}
+function scriptSha(file) {
+  let bytes;
+  try {
+    bytes = fs15.readFileSync(file);
+  } catch {
+    return "";
+  }
+  return (0, import_crypto5.createHash)("sha256").update(decodeArtifact(bytes).toLowerCase(), "utf8").digest("hex");
 }
 function normPath(p) {
   return foldPathOnPlatform(path16.resolve(p)).replace(/\\/g, "/");
@@ -10087,7 +10116,43 @@ function machineId() {
     return (0, import_crypto5.createHash)("sha256").update(os4.hostname()).digest("hex").slice(0, 32);
   }
 }
+var RECEIPT_IGNORE_ENTRIES = ["flash-verified.json", "power-verified.json"];
+function ensureLocalIgnore(realMrvcDir) {
+  const ok = ensureMrvcGitignoreEntries(realMrvcDir, RECEIPT_IGNORE_ENTRIES);
+  if (!ok) {
+    throw new Error(
+      "hardware receipt was NOT saved: could not confirm the .vscode/mrvc/.gitignore entry (another MRVC task is updating it) \u2014 the hardware operation succeeded; re-run once the other task finishes"
+    );
+  }
+}
 var RENAME_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+function writeAckAtomically(realMrvcDir, fileName, content) {
+  const info = assertContainedMetaFile(realMrvcDir, fileName, true);
+  const tmp = path16.join(realMrvcDir, `${fileName}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
+  try {
+    fs15.writeFileSync(tmp, content, { encoding: "utf-8", flag: "wx" });
+    assertContainedMetaFile(realMrvcDir, fileName, true);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs15.renameSync(tmp, info.path);
+        break;
+      } catch (e) {
+        const code = e == null ? void 0 : e.code;
+        if (attempt < 4 && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+          Atomics.wait(RENAME_SLEEP_BUF, 0, 0, 10);
+          continue;
+        }
+        throw e;
+      }
+    }
+  } catch (e) {
+    try {
+      fs15.unlinkSync(tmp);
+    } catch {
+    }
+    throw e;
+  }
+}
 function fingerprintFlashPlan(o) {
   return {
     address: o.address.toLowerCase(),
@@ -10095,7 +10160,7 @@ function fingerprintFlashPlan(o) {
     reset: o.reset,
     eraseAll: o.eraseAll,
     banks: o.banks,
-    scriptSha: sha256File2(o.scriptPath) ?? "",
+    scriptSha: scriptSha(o.scriptPath),
     firmwarePath: normPath(o.firmware),
     firmwareSha: sha256File2(o.firmware),
     boardCfgPath: normPath(o.boardCfg),
@@ -10104,25 +10169,69 @@ function fingerprintFlashPlan(o) {
     powerOn: o.powerOn ?? null
   };
 }
-function samePlanFingerprint(a, b) {
-  return a.address === b.address && a.verify === b.verify && a.reset === b.reset && a.eraseAll === b.eraseAll && a.banks === b.banks && a.scriptSha === b.scriptSha && normPath(a.firmwarePath) === normPath(b.firmwarePath) && normPath(a.boardCfgPath) === normPath(b.boardCfgPath) && a.boardCfgSha === b.boardCfgSha && normPath(a.openocdExe) === normPath(b.openocdExe) && a.powerOn === b.powerOn;
+function diffPlanFingerprint(a, b) {
+  const diff = [];
+  if (a.address !== b.address) diff.push("address");
+  if (a.verify !== b.verify) diff.push("verify");
+  if (a.reset !== b.reset) diff.push("reset");
+  if (a.eraseAll !== b.eraseAll) diff.push("eraseAll");
+  if (a.banks !== b.banks) diff.push("banks");
+  if (a.scriptSha !== b.scriptSha) diff.push("script");
+  if (normPath(a.firmwarePath) !== normPath(b.firmwarePath)) diff.push("firmwarePath");
+  if (normPath(a.boardCfgPath) !== normPath(b.boardCfgPath)) diff.push("boardCfgPath");
+  if (a.boardCfgSha !== b.boardCfgSha) diff.push("boardCfgSha");
+  if (normPath(a.openocdExe) !== normPath(b.openocdExe)) diff.push("openocdExe");
+  if (a.powerOn !== b.powerOn) diff.push("powerOn");
+  return diff;
 }
 function describePlanFingerprint(f) {
-  return `address=${f.address} verify=${f.verify} reset=${f.reset} eraseAll=${f.eraseAll} banks=${f.banks} firmware="${f.firmwarePath}" boardCfg="${f.boardCfgPath}" openocd="${f.openocdExe}"` + (f.powerOn ? ` powerOn=${f.powerOn}` : "");
+  return `address=${f.address} verify=${f.verify} reset=${f.reset} eraseAll=${f.eraseAll} banks=${f.banks} firmware="${f.firmwarePath}" boardCfg="${f.boardCfgPath}" openocd="${f.openocdExe}" script=${f.scriptSha.slice(0, 12)}` + (f.powerOn ? ` powerOn=${f.powerOn}` : "");
+}
+function writeFlashAck(root, plan) {
+  try {
+    const realMrvcDir = resolveContainedMetaDir(root, [".vscode", "mrvc"], true);
+    ensureLocalIgnore(realMrvcDir);
+    const ack = {
+      time: (/* @__PURE__ */ new Date()).toISOString(),
+      templateHash: templateHashOf(root),
+      plan: plan ?? null,
+      machine: machineId()
+    };
+    writeAckAtomically(realMrvcDir, "flash-verified.json", JSON.stringify(ack, null, 1));
+    return ack;
+  } catch {
+    return null;
+  }
 }
 function validFlashPlan(p) {
   if (!p || typeof p !== "object") return false;
   const f = p;
   return typeof f.address === "string" && typeof f.verify === "boolean" && typeof f.reset === "boolean" && typeof f.eraseAll === "boolean" && typeof f.banks === "number" && typeof f.scriptSha === "string" && typeof f.firmwarePath === "string" && typeof f.boardCfgPath === "string" && typeof f.openocdExe === "string" && (f.powerOn === null || f.powerOn === "3v3" || f.powerOn === "5v");
 }
+function probeReceiptPresence(root, fileName) {
+  const rawCandidate = path16.join(path16.resolve(root), ".vscode", "mrvc", fileName);
+  try {
+    fs15.lstatSync(rawCandidate);
+    return "present";
+  } catch (e) {
+    const code = e == null ? void 0 : e.code;
+    return code === "ENOENT" ? "absent" : "unreadable";
+  }
+}
 function readFlashAck(root) {
+  let presence = probeReceiptPresence(root, "flash-verified.json");
+  const corruptReceipt = () => ({ time: "", templateHash: null, plan: null, corrupt: true });
+  if (presence === "unreadable") return corruptReceipt();
   try {
     const realMrvcDir = resolveContainedMetaDir(root, [".vscode", "mrvc"], false);
-    if (!realMrvcDir) return null;
+    if (!realMrvcDir) return presence === "present" ? corruptReceipt() : null;
     const info = assertContainedMetaFile(realMrvcDir, "flash-verified.json", true);
-    if (!info.exists) return null;
+    if (!info.exists) return presence === "present" ? corruptReceipt() : null;
+    presence = "present";
     const parsed = JSON.parse(fs15.readFileSync(info.path, "utf-8"));
-    if (typeof parsed.time !== "string") return null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof parsed.time !== "string") {
+      return corruptReceipt();
+    }
     const corrupt = parsed.plan !== null && parsed.plan !== void 0 && !validFlashPlan(parsed.plan);
     return {
       time: parsed.time,
@@ -10132,7 +10241,7 @@ function readFlashAck(root) {
       corrupt: corrupt || void 0
     };
   } catch {
-    return null;
+    return presence !== "absent" ? corruptReceipt() : null;
   }
 }
 function checkFlashAck(root) {
@@ -10199,13 +10308,23 @@ function validPowerPlan(p) {
   return (f.voltage === "3v3" || f.voltage === "5v") && typeof f.delayMs === "number" && typeof f.boardCfgPath === "string" && typeof f.openocdExe === "string";
 }
 function readPowerAck(root) {
+  let presence = probeReceiptPresence(root, "power-verified.json");
+  const corruptReceipt = () => ({
+    time: "",
+    plan: { voltage: "3v3", delayMs: 0, boardCfgPath: "", boardCfgSha: null, openocdExe: "" },
+    corrupt: true
+  });
+  if (presence === "unreadable") return corruptReceipt();
   try {
     const realMrvcDir = resolveContainedMetaDir(root, [".vscode", "mrvc"], false);
-    if (!realMrvcDir) return null;
+    if (!realMrvcDir) return presence === "present" ? corruptReceipt() : null;
     const info = assertContainedMetaFile(realMrvcDir, "power-verified.json", true);
-    if (!info.exists) return null;
+    if (!info.exists) return presence === "present" ? corruptReceipt() : null;
+    presence = "present";
     const parsed = JSON.parse(fs15.readFileSync(info.path, "utf-8"));
-    if (typeof parsed.time !== "string" || !parsed.plan) return null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof parsed.time !== "string" || !parsed.plan) {
+      return corruptReceipt();
+    }
     const corrupt = !validPowerPlan(parsed.plan);
     return {
       time: parsed.time,
@@ -10214,7 +10333,7 @@ function readPowerAck(root) {
       corrupt: corrupt || void 0
     };
   } catch {
-    return null;
+    return presence !== "absent" ? corruptReceipt() : null;
   }
 }
 function checkPowerAck(root) {
@@ -11741,6 +11860,282 @@ ${problems.join("\n")}`);
   return { dirs, files, kept };
 }
 
+// src/core/newProject.ts
+var fs23 = __toESM(require("fs"));
+var path24 = __toESM(require("path"));
+var import_child_process3 = require("child_process");
+function sdkRoot(resourcesDir) {
+  return path24.join(resourcesDir, "components", "WCH", "SDK", "default");
+}
+function scanTemplates(resourcesDir) {
+  const root = sdkRoot(resourcesDir);
+  const out = { arch: "RISC-V", series: /* @__PURE__ */ new Map() };
+  for (const arch of ["RISC-V", "ARM"]) {
+    const archDir = path24.join(root, arch);
+    if (!fs23.existsSync(archDir)) continue;
+    if (arch === "ARM") out.arch = "ARM";
+    let seriesDirs;
+    try {
+      seriesDirs = fs23.readdirSync(archDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const series of seriesDirs) {
+      if (!series.isDirectory()) continue;
+      const seriesDir = path24.join(archDir, series.name);
+      const osMap = out.series.get(series.name) ?? /* @__PURE__ */ new Map();
+      let osDirs;
+      try {
+        osDirs = fs23.readdirSync(seriesDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const os6 of osDirs) {
+        if (!os6.isDirectory()) continue;
+        const chips = [];
+        let files;
+        try {
+          files = fs23.readdirSync(path24.join(seriesDir, os6.name), { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const f of files) {
+          if (!f.isFile() || !f.name.toLowerCase().endsWith(".zip")) continue;
+          if (/-flash\.json$|-targetProcessor\.json$/i.test(f.name)) continue;
+          chips.push({
+            series: series.name,
+            os: os6.name,
+            chip: f.name.replace(/\.zip$/i, ""),
+            zipPath: path24.join(seriesDir, os6.name, f.name)
+          });
+        }
+        if (chips.length) {
+          const list = osMap.get(os6.name) ?? [];
+          osMap.set(os6.name, list.concat(chips));
+        }
+      }
+      if (osMap.size) out.series.set(series.name, osMap);
+    }
+  }
+  return out;
+}
+function isUnsafeWinSegment(seg) {
+  return /^\.+$/.test(seg) || /[. ]$/.test(seg) || /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(seg);
+}
+function isValidProjectName(raw) {
+  const name = raw.trim();
+  return !!name && !/[\\/:*?"<>|\s]/.test(name) && !/[$`'"&;=]/.test(name) && !isUnsafeWinSegment(name);
+}
+function findUnsafeWinParentSegment(parentDir) {
+  let rest = parentDir;
+  if (/^[A-Za-z]:/.test(rest)) rest = rest.slice(2);
+  else if (/^(?:\\\\|\/\/)/.test(rest)) rest = rest.replace(/^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/, "");
+  for (const seg of rest.split(/[\\/]+/)) {
+    if (!seg || seg === "." || seg === "..") continue;
+    if (isUnsafeWinSegment(seg)) return seg;
+  }
+  return void 0;
+}
+function extractZipArchivePosix(zip, dest) {
+  try {
+    (0, import_child_process3.execFileSync)("unzip", ["-o", zip, "-d", dest], { stdio: "pipe", timeout: 12e4 });
+    return;
+  } catch (e) {
+    if (e.code !== "ENOENT") {
+      throw new Error(`unzip failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  try {
+    (0, import_child_process3.execFileSync)("bsdtar", ["-xf", zip, "-C", dest], { stdio: "pipe", timeout: 12e4 });
+    return;
+  } catch (e) {
+    if (e.code !== "ENOENT") {
+      throw new Error(`bsdtar failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  throw new Error('no unzip tool available (both unzip and bsdtar missing) \u2014 install "unzip" and retry');
+}
+function createProjectFromTemplate(template, opts) {
+  const name = opts.projectName.trim();
+  if (!isValidProjectName(name)) {
+    throw new Error(`Invalid project name "${opts.projectName}"`);
+  }
+  const rawParent = opts.parentDir.trim();
+  if (process.platform === "win32") {
+    const badSeg = findUnsafeWinParentSegment(rawParent);
+    if (badSeg) {
+      throw new Error(`Invalid parent directory "${opts.parentDir}" (unsafe Windows path segment "${badSeg}")`);
+    }
+  }
+  const parent = path24.resolve(rawParent);
+  const projectRoot = path24.resolve(parent, name);
+  if (!isInsideParent(parent, projectRoot)) {
+    throw new Error(`Invalid project name "${opts.projectName}"`);
+  }
+  if (fs23.existsSync(projectRoot)) {
+    throw new Error(`"${projectRoot}" already exists`);
+  }
+  const zip = path24.resolve(template.zipPath);
+  if (!fs23.existsSync(zip)) throw new Error(`Template zip not found: ${zip}`);
+  fs23.mkdirSync(projectRoot, { recursive: true });
+  if (process.platform !== "win32") {
+    try {
+      extractZipArchivePosix(zip, projectRoot);
+    } catch (e) {
+      try {
+        fs23.rmSync(projectRoot, { recursive: true, force: true });
+      } catch {
+      }
+      throw new Error(`Template extraction failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  } else {
+    const psLit = (s) => {
+      if (/[\u2018\u2019\u201A\u201B]/.test(s)) {
+        throw new Error("path contains a character PowerShell treats as a string delimiter: " + s);
+      }
+      return `'${s.replace(/'/g, "''")}'`;
+    };
+    try {
+      (0, import_child_process3.execFileSync)(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-Command",
+          `try { Expand-Archive -LiteralPath ${psLit(zip)} -DestinationPath ${psLit(projectRoot)} -Force -ErrorAction Stop } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`
+        ],
+        { stdio: "pipe", timeout: 12e4 }
+      );
+    } catch (e) {
+      try {
+        fs23.rmSync(projectRoot, { recursive: true, force: true });
+      } catch {
+      }
+      throw new Error(`Template extraction failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  let actualArtifactType = "exe";
+  let libWarning;
+  if (opts.artifactType === "lib") {
+    let cp2;
+    try {
+      cp2 = Cproject.load(projectRoot);
+    } catch (e) {
+      try {
+        fs23.rmSync(projectRoot, { recursive: true, force: true });
+      } catch {
+      }
+      throw new Error(`Template is not a valid MRS project (.cproject unreadable: ${e instanceof Error ? e.message : String(e)})`);
+    }
+    try {
+      cp2.setBuildIdentity({ artifactType: "staticLib", artifactExtension: "a" });
+      cp2.save();
+      actualArtifactType = "lib";
+    } catch (e) {
+      libWarning = `static-library conversion failed (${e instanceof Error ? e.message : String(e)}) \u2014 project was kept as executable ("exe")`;
+    }
+  }
+  let snapshot;
+  try {
+    snapshot = {
+      launches: fs23.readdirSync(projectRoot).filter((f) => f.toLowerCase().endsWith(".launch")).map((f) => ({ name: f, data: fs23.readFileSync(path24.join(projectRoot, f)) })),
+      project: fs23.readFileSync(path24.join(projectRoot, ".project")),
+      wvprojs: fs23.readdirSync(projectRoot).filter((f) => f.toLowerCase().endsWith(".wvproj")).map((f) => ({ name: f, data: fs23.readFileSync(path24.join(projectRoot, f)) })),
+      template: fs23.existsSync(path24.join(projectRoot, ".template")) ? fs23.readFileSync(path24.join(projectRoot, ".template")) : void 0
+    };
+  } catch (e) {
+    try {
+      fs23.rmSync(projectRoot, { recursive: true, force: true });
+    } catch {
+    }
+    throw new Error(`Template is not a valid MRS project (${e instanceof Error ? e.message : String(e)})`);
+  }
+  const restoreSnapshot = () => {
+    const keepL = new Set(snapshot.launches.map((l) => l.name.toLowerCase()));
+    const keepW = new Set(snapshot.wvprojs.map((w) => w.name.toLowerCase()));
+    for (const f of fs23.readdirSync(projectRoot)) {
+      const low = f.toLowerCase();
+      const added = low.endsWith(".launch") && !keepL.has(low) || low.endsWith(".wvproj") && !keepW.has(low);
+      if (added) fs23.rmSync(path24.join(projectRoot, f), { force: true });
+    }
+    for (const l of snapshot.launches) fs23.writeFileSync(path24.join(projectRoot, l.name), l.data);
+    fs23.writeFileSync(path24.join(projectRoot, ".project"), snapshot.project);
+    for (const w of snapshot.wvprojs) fs23.writeFileSync(path24.join(projectRoot, w.name), w.data);
+    if (snapshot.template !== void 0) fs23.writeFileSync(path24.join(projectRoot, ".template"), snapshot.template);
+  };
+  let oldName;
+  try {
+    fs23.writeFileSync(path24.join(projectRoot, `${name}.wvproj`), "", "utf-8");
+    oldName = readProjectDisplayName(projectRoot);
+    const launches = fs23.readdirSync(projectRoot).filter((f) => f.toLowerCase().endsWith(".launch"));
+    const namedLaunch = oldName ? launches.find((f) => f.toLowerCase() === `${oldName.toLowerCase()}.launch`) : void 0;
+    const bareLaunch = launches.find((f) => f.toLowerCase() === ".launch");
+    const singleLaunch = launches.length === 1 ? launches[0] : void 0;
+    const preRename = namedLaunch ?? bareLaunch ?? singleLaunch;
+    if (preRename && preRename.toLowerCase() !== `${name.toLowerCase()}.launch`) {
+      let preTarget = `${name}.launch`;
+      if (launches.some((f) => f.toLowerCase() === preTarget.toLowerCase())) {
+        let k = 1;
+        do {
+          preTarget = `${name}-template${k > 1 ? "-" + k : ""}.launch`;
+          k++;
+        } while (launches.some((f) => f.toLowerCase() === preTarget.toLowerCase()));
+      }
+      fs23.renameSync(path24.join(projectRoot, preRename), path24.join(projectRoot, preTarget));
+    }
+  } catch (e) {
+    let cleaned = false;
+    try {
+      restoreSnapshot();
+      fs23.rmSync(projectRoot, { recursive: true, force: true });
+      cleaned = true;
+    } catch {
+    }
+    throw new Error(
+      `project creation failed (${e instanceof Error ? e.message : String(e)})` + (cleaned ? " \u2014 the partially created folder was removed; retry" : " \u2014 restoring the extracted template also failed; delete the folder and retry")
+    );
+  }
+  if (oldName && oldName !== name) {
+    try {
+      renameProject(projectRoot, name);
+    } catch (e) {
+      try {
+        restoreSnapshot();
+      } catch {
+      }
+      const actual = readProjectDisplayName(projectRoot) ?? oldName ?? name;
+      if (snapshot.wvprojs.length === 0) {
+        try {
+          fs23.writeFileSync(path24.join(projectRoot, `${actual}.wvproj`), "", "utf-8");
+        } catch {
+        }
+      }
+      const renameWarn = `project rename failed (${e instanceof Error ? e.message : String(e)}) \u2014 files were restored to the pre-rename state; the project is created as "${actual}" instead of "${name}"`;
+      return {
+        projectRoot,
+        finalName: actual,
+        artifactType: actualArtifactType,
+        warning: libWarning ? `${libWarning}; ${renameWarn}` : renameWarn
+      };
+    }
+  }
+  return libWarning ? { projectRoot, finalName: name, artifactType: actualArtifactType, warning: libWarning } : { projectRoot, finalName: name, artifactType: actualArtifactType };
+}
+function readProjectDisplayName(projectRoot) {
+  try {
+    const raw = fs23.readFileSync(path24.join(projectRoot, ".project"), "utf-8");
+    return (raw.match(/<name>([^<]*)<\/name>/) || [])[1];
+  } catch {
+    return void 0;
+  }
+}
+function isInsideParent(parent, child) {
+  const rel = path24.relative(parent, child);
+  if (rel === "") return false;
+  if (path24.isAbsolute(rel)) return false;
+  if (rel === ".." || rel.startsWith(`..${path24.sep}`) || rel.startsWith(`../`)) return false;
+  return true;
+}
+
 // src/mcp/tools.ts
 var SUPPORTED_PROTOCOL_VERSION = "2024-11-05";
 var PROJECT_ROOT_DESC = "Absolute path of the MRS project directory (it must contain a *.wvproj marker, .project and .cproject).";
@@ -12043,7 +12438,7 @@ function listTools() {
     },
     {
       name: "mrvc_flash",
-      description: "Download the built firmware to the attached WCH chip via OpenOCD (headless: no chip-mismatch dialog, no SDI printf pass, no firmware-upgrade prompt \u2014 the user\u2019s verified manual download covers the hardware setup). HARD GATE: refuses until the user has run Download in the MRVC extension at least once with the CURRENT .template parameters (MRVC records a receipt after a successful manual download; changing the parameters afterwards invalidates it), AND the plan to run must fingerprint-match the verified plan exactly (address / firmware path / board cfg / verify / reset / openocd binary \u2014 deviations are refused with the recorded plan quoted). The firmware target follows .template Target Path (missing files fall back to the project\u2019s own artifact) and the build must exist first.",
+      description: "Download the built firmware to the attached WCH chip via OpenOCD (headless: no chip-mismatch dialog, no SDI printf pass, no firmware-upgrade prompt \u2014 the user\u2019s verified manual download covers the hardware setup). HARD GATE: refuses until the user has run Download in the MRVC extension at least once with the CURRENT .template parameters (MRVC records a receipt after a successful manual download; changing the parameters afterwards invalidates it), AND the plan to run must fingerprint-match the verified plan (address / firmware path / board cfg / verify / reset / openocd binary \u2014 deviations are refused naming the differing fields, with the recorded plan quoted). On Windows letter case in paths is not a deviation: the same project may be spelled with a different drive-letter or folder case than the manual download used. UNVERIFIED plans (receipt missing, stale, legacy, or not matching this plan): the tool refuses with needsUserConfirmation and the plan that awaits a decision \u2014 ask the user which way: run Download in the MRVC extension (writes the receipt) or allow this flash; only the user\u2019s explicit choice may send force: true. A successful forced flash records the receipt, so later silent flashes of the same plan need no confirmation; a failed one records nothing. force has no effect when the receipt already verifies the plan. The firmware target follows .template Target Path (missing files fall back to the project\u2019s own artifact) and the build must exist first.",
       inputSchema: {
         type: "object",
         properties: {
@@ -12054,6 +12449,7 @@ function listTools() {
           reset: { type: "boolean", description: "Reset run after the download (default true). Must match the verified plan." },
           openocdPath: { type: "string", description: "OpenOCD binary override (the extension\u2019s mrvc.openocd.path setting equivalent). Must match the verified plan." },
           openocdCfg: { type: "string", description: "Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install). Must match the verified plan." },
+          force: { type: "boolean", description: "Flash WITHOUT a verified receipt. Set only after the user explicitly chose to force (the refusal asked them to decide between forcing and a manual download)." },
           mrsInstallPath: { type: "string", description: "Explicit MRS install root (overrides the environment variable)." }
         },
         required: ["root"]
@@ -12100,21 +12496,55 @@ function listTools() {
           mrsInstallPath: { type: "string", description: "Explicit MRS install root (overrides the environment variable)." }
         }
       }
+    },
+    {
+      name: "mrvc_list_project_templates",
+      description: "List the project templates the MounRiver Studio (MRS) install offers to New Project \u2014 the SDK template tree <resources>/components/WCH/SDK/default/<ARCH>/<series>/<rtos>/<chip>.zip, grouped series \u2192 RTOS \u2192 chips. Read-only: nothing is written. Optional filters: series (name match, case-insensitive on Windows), rtos (name match, case-insensitive on Windows, requires series), chip (case-insensitive substring). When a filter matches nothing, available options are listed. Pass the returned series/rtos/chip spelling to mrvc_create_project.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          series: { type: "string", description: "Filter to one series by folder name (case-insensitive on Windows, e.g. CH32V307)." },
+          rtos: { type: "string", description: "Filter to one RTOS folder by name (case-insensitive on Windows, e.g. NoneOS) \u2014 requires series." },
+          chip: { type: "string", description: "Filter chips by case-insensitive substring (e.g. CH585)." },
+          mrsInstallPath: { type: "string", description: "Explicit MRS install root (overrides the environment variable)." }
+        }
+      }
+    },
+    {
+      name: "mrvc_create_project",
+      description: 'Create a new MRS project from an SDK template in a NEW folder <parentDir>/<name> \u2014 extract the template zip, then rename the project: the same sequence as the MRS New Project wizard. series / rtos / chip select the template (list them with mrvc_list_project_templates; letter case is ignored on Windows). artifactType "lib" creates a static-library project. parentDir must be an absolute path. It never overwrites: an existing target folder is refused. On success the result carries the project root \u2014 build it with mrvc_build. Creation takes a few seconds (the template extraction runs synchronously) and does not react to cancellation while it runs.',
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "New project name (also the folder name) \u2014 no spaces or path characters." },
+          parentDir: { type: "string", description: "ABSOLUTE path of the folder the project folder is created in (created when missing)." },
+          series: { type: "string", description: "Template series folder, e.g. CH32V307 \u2014 as mrvc_list_project_templates spells it." },
+          rtos: { type: "string", description: "Template RTOS folder, e.g. NoneOS or FreeRTOS." },
+          chip: { type: "string", description: "Template chip, e.g. CH32V307RCT \u2014 the zip basename without .zip." },
+          artifactType: { type: "string", enum: ["exe", "lib"], description: "exe = application project (default); lib = static library project." },
+          mrsInstallPath: { type: "string", description: "Explicit MRS install root (overrides the environment variable)." }
+        },
+        required: ["name", "parentDir", "series", "rtos", "chip"]
+      }
     }
   ];
 }
 var ToolError = class extends Error {
+  constructor(message, extra) {
+    super(message);
+    this.extra = extra;
+  }
 };
 function toolRoot(args) {
   const raw = typeof args["root"] === "string" ? args["root"].trim() : "";
   if (!raw) throw new ToolError("root is required (the MRS project directory)");
-  return path24.resolve(raw);
+  return path25.resolve(raw);
 }
 function requireProjectContract(root) {
   if (typeof root !== "string" || !root.trim()) {
     throw new ToolError("root is required (the MRS project directory)");
   }
-  const abs = path24.resolve(root.trim());
+  const abs = path25.resolve(root.trim());
   if (!isLegalProjectRoot(abs)) {
     throw new ToolError(
       `${abs} is not a legal MRS project \u2014 the directory must contain a *.wvproj marker, .project and .cproject (the three-file contract)`
@@ -12148,20 +12578,20 @@ function requireLinkedTargets(root) {
   );
 }
 function sameInstallPath(requested, installRoot) {
-  const req = path24.resolve(requested);
-  const root = path24.resolve(installRoot);
+  const req = path25.resolve(requested);
+  const root = path25.resolve(installRoot);
   const reqF = foldPathOnPlatform(req);
   const rootF = foldPathOnPlatform(root);
   if (reqF === rootF) return true;
-  const sep12 = rootF.endsWith(path24.sep) ? "" : path24.sep;
-  if (!reqF.startsWith(rootF + sep12)) return false;
+  const sep13 = rootF.endsWith(path25.sep) ? "" : path25.sep;
+  if (!reqF.startsWith(rootF + sep13)) return false;
   try {
-    if (!fs23.existsSync(path24.join(req, "components", "WCH", "manifest.json"))) return false;
+    if (!fs24.existsSync(path25.join(req, "components", "WCH", "manifest.json"))) return false;
   } catch {
     return false;
   }
-  const up = path24.dirname(path24.dirname(path24.dirname(path24.dirname(req))));
-  return foldPathOnPlatform(up) === rootF || foldPathOnPlatform(path24.dirname(up)) === rootF;
+  const up = path25.dirname(path25.dirname(path25.dirname(path25.dirname(req))));
+  return foldPathOnPlatform(up) === rootF || foldPathOnPlatform(path25.dirname(up)) === rootF;
 }
 function resolveInstall(explicit) {
   var _a;
@@ -12184,28 +12614,105 @@ function resolveInstall(explicit) {
   }
   return install;
 }
-function requireVerifiedFlash(root) {
-  const gate = checkFlashAck(root);
-  if (!gate.ok) throw new ToolError(gate.message);
-  return gate;
+function templateKeyArg(args, key) {
+  return typeof args[key] === "string" ? args[key].trim() : "";
+}
+function loadTemplateCatalog(args) {
+  const install = resolveInstall(templateKeyArg(args, "mrsInstallPath"));
+  if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
+  const catalog = scanTemplates(install.resourcesDir);
+  if (catalog.series.size === 0) {
+    throw new ToolError(
+      'no MRS project templates were found under "' + sdkRoot(install.resourcesDir) + '" \u2014 this installation has no "components/WCH/SDK/default" template tree (standalone toolchain installs and trimmed IDEs ship without one)'
+    );
+  }
+  return { catalog, install };
+}
+function matchProjectTemplate(catalog, series, rtos, chip) {
+  if (!series || !rtos || !chip) {
+    throw new ToolError("series, rtos and chip are required \u2014 list them with mrvc_list_project_templates");
+  }
+  const seriesName = [...catalog.series.keys()].find((s) => foldPathOnPlatform(s) === foldPathOnPlatform(series));
+  const osMap = seriesName ? catalog.series.get(seriesName) : void 0;
+  if (!osMap) {
+    throw new ToolError(`unknown series "${series}" \u2014 available: ${[...catalog.series.keys()].sort().join(", ")}`);
+  }
+  const osName = [...osMap.keys()].find((o) => foldPathOnPlatform(o) === foldPathOnPlatform(rtos));
+  const chips = osName ? osMap.get(osName) : void 0;
+  if (!chips) {
+    throw new ToolError(`unknown rtos "${rtos}" for series ${seriesName} \u2014 available: ${[...osMap.keys()].sort().join(", ")}`);
+  }
+  const hit = chips.find((c) => foldPathOnPlatform(c.chip) === foldPathOnPlatform(chip));
+  if (!hit) {
+    throw new ToolError(`unknown chip "${chip}" for ${seriesName}/${osName} \u2014 available: ${chips.map((c) => c.chip).sort().join(", ")}`);
+  }
+  return hit;
+}
+function flashPlanInputs(args, root, cp2) {
+  const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
+  if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
+  const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path25.resolve(args["openocdPath"].trim()) : install.openocdExe;
+  if (!fs24.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
+  const boardCfg = selectBoardCfgHeadless(install, root, cp2, typeof args["openocdCfg"] === "string" ? args["openocdCfg"] : void 0);
+  if (!fs24.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
+  const tpl = readTemplate(root);
+  const fw = resolveFirmware(root, cp2, tpl, typeof args["targetFile"] === "string" ? args["targetFile"] : void 0);
+  const sourcePaths = [...scanSources(cp2).values()].flat().map((f) => f.fullpath);
+  const address = typeof args["address"] === "string" && args["address"].trim() || (tpl.values["Address"] ?? "").trim() || inferFlashAddress(sourcePaths) || "0x00000000";
+  return {
+    openocd,
+    boardCfg,
+    fw,
+    buildDir: path25.join(root, cp2.configName),
+    address,
+    verify: args["verify"] !== false,
+    reset: args["reset"] !== false,
+    eraseAll: String(tpl.values["Erase All"] ?? "").trim().toLowerCase() === "true",
+    banks: isDualCoreProject(root) ? 2 : 1
+  };
+}
+function describeFlashPlanInputs(i) {
+  return {
+    firmware: i.fw.file,
+    address: i.address,
+    verify: i.verify,
+    reset: i.reset,
+    eraseAll: i.eraseAll,
+    banks: i.banks,
+    boardCfg: i.boardCfg,
+    openocd: i.openocd
+  };
+}
+function unverifiedFlashError(message, unverified, plan) {
+  const decision = " The user has two ways forward \u2014 ask which one they want and do nothing else until they answer: (1) run Download in the MRVC extension once with the current parameters (project right-click \u2192 Download) \u2014 a successful download writes the receipt; then call mrvc_flash again; (2) allow this flash without a verified receipt \u2014 call mrvc_flash again with force: true, ONLY after the user explicitly chose to force (a successful forced flash records the receipt for these parameters, so later silent flashes of the same plan need no confirmation).";
+  const shown = plan ? " Plan awaiting the user\u2019s decision: " + Object.entries(plan).map(([k, v]) => k + "=" + String(v)).join(", ") + "." : "";
+  return new ToolError(message + decision + shown, {
+    needsUserConfirmation: true,
+    unverified,
+    options: [
+      { id: "manual-download", how: "the user runs Download in the MRVC extension once (writes the receipt); mrvc_flash is then called again without force" },
+      { id: "force", how: "mrvc_flash is called again with force: true \u2014 only after the user explicitly chose to force" }
+    ],
+    ...plan ? { plan } : {}
+  });
 }
 function selectBoardCfgHeadless(install, root, cp2, override) {
-  if (typeof override === "string" && override.trim()) return path24.resolve(root, override.trim());
-  const binDir = path24.dirname(install.openocdCfg);
-  if (isDualCoreProject(root)) return path24.join(binDir, "wch-dual-core.cfg");
+  if (typeof override === "string" && override.trim()) return path25.resolve(root, override.trim());
+  const binDir = path25.dirname(install.openocdCfg);
+  if (isDualCoreProject(root)) return path25.join(binDir, "wch-dual-core.cfg");
   return install.openocdCfg;
 }
 function isDualCoreProject(root) {
   var _a;
   try {
-    const kernelFile = JSON.parse(fs23.readFileSync(path24.join(root, ".kernel"), "utf-8"));
+    const kernelFile = JSON.parse(fs24.readFileSync(path25.join(root, ".kernel"), "utf-8"));
     if (typeof kernelFile.kernelName === "string") return true;
   } catch {
   }
   try {
-    const wvprojName = fs23.readdirSync(root).find((f) => f.toLowerCase().endsWith(".wvproj"));
+    const wvprojName = fs24.readdirSync(root).find((f) => f.toLowerCase().endsWith(".wvproj"));
     if (wvprojName) {
-      const wvproj = JSON.parse(fs23.readFileSync(path24.join(root, wvprojName), "utf-8"));
+      const wvproj = JSON.parse(fs24.readFileSync(path25.join(root, wvprojName), "utf-8"));
       if (((_a = wvproj.basic) == null ? void 0 : _a.kernel) && typeof wvproj.basic.kernel.kernelName === "string") return true;
     }
   } catch {
@@ -12214,12 +12721,12 @@ function isDualCoreProject(root) {
 }
 function resolveFirmware(root, cp2, tpl, targetFile) {
   const ext = cp2.flashFormat === "binary" ? "bin" : "hex";
-  const ownCandidates = imageCandidates(cp2.targetName, cp2.outputPrefix, cp2.flashFormat).map((f) => path24.join(root, cp2.configName, f));
+  const ownCandidates = imageCandidates(cp2.targetName, cp2.outputPrefix, cp2.flashFormat).map((f) => path25.join(root, cp2.configName, f));
   const own = ownCandidates[0];
   const requireImage = (file) => {
     let st;
     try {
-      st = fs23.statSync(file);
+      st = fs24.statSync(file);
     } catch {
       throw new ToolError(`firmware image not found: ${file} \u2014 run mrvc_build first (or pass targetFile)`);
     }
@@ -12228,34 +12735,34 @@ function resolveFirmware(root, cp2, tpl, targetFile) {
     }
     let fd;
     try {
-      fd = fs23.openSync(file, "r");
-      fs23.readSync(fd, Buffer.alloc(1), 0, 1, 0);
+      fd = fs24.openSync(file, "r");
+      fs24.readSync(fd, Buffer.alloc(1), 0, 1, 0);
     } catch (e) {
       throw new ToolError(`firmware image is not readable: ${file} (${e instanceof Error ? e.message : String(e)}) \u2014 fix access to the file, then retry`);
     } finally {
-      if (fd !== void 0) fs23.closeSync(fd);
+      if (fd !== void 0) fs24.closeSync(fd);
     }
   };
   if (typeof targetFile === "string" && targetFile.trim()) {
-    const abs = path24.resolve(root, targetFile.trim());
+    const abs = path25.resolve(root, targetFile.trim());
     requireImage(abs);
     return { file: abs, note: "" };
   }
   const targetRaw = (tpl.values["Target Path"] ?? "").trim();
   if (targetRaw) {
-    const cand = path24.resolve(root, targetRaw);
-    if (fs23.existsSync(cand)) {
+    const cand = path25.resolve(root, targetRaw);
+    if (fs24.existsSync(cand)) {
       requireImage(cand);
       return {
         file: cand,
-        note: ownCandidates.some((o) => path24.resolve(o) === path24.resolve(cand)) ? "" : `using .template Target Path (${targetRaw}) instead of the project artifact`
+        note: ownCandidates.some((o) => path25.resolve(o) === path25.resolve(cand)) ? "" : `using .template Target Path (${targetRaw}) instead of the project artifact`
       };
     }
-    const existing2 = ownCandidates.find((o) => fs23.existsSync(o)) ?? own;
+    const existing2 = ownCandidates.find((o) => fs24.existsSync(o)) ?? own;
     requireImage(existing2);
     return { file: existing2, note: `.template Target Path (${targetRaw}) does not exist on this machine \u2014 using the project's own artifact` };
   }
-  const existing = ownCandidates.find((o) => fs23.existsSync(o)) ?? own;
+  const existing = ownCandidates.find((o) => fs24.existsSync(o)) ?? own;
   requireImage(existing);
   return { file: existing, note: "" };
 }
@@ -12303,8 +12810,8 @@ function killProcessTree(proc) {
     if (pid) {
       let killer;
       try {
-        killer = (0, import_child_process3.spawn)(
-          path24.join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "taskkill.exe"),
+        killer = (0, import_child_process4.spawn)(
+          path25.join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "taskkill.exe"),
           ["/PID", String(pid), "/T", "/F"],
           { windowsHide: true, stdio: "ignore" }
         );
@@ -12355,14 +12862,14 @@ async function terminateChildren() {
 }
 function runProcess(cmd, args, cwd, envPathDirs, timeoutMs, maxChars) {
   const MAX_CHARS = maxChars;
-  return new Promise((resolve18, reject) => {
+  return new Promise((resolve19, reject) => {
     var _a, _b;
     const signal = currentCall.getStore();
     if (signal == null ? void 0 : signal.aborted) {
       reject(new Error(CANCELLED_MESSAGE));
       return;
     }
-    const proc = (0, import_child_process3.spawn)(cmd, args, {
+    const proc = (0, import_child_process4.spawn)(cmd, args, {
       cwd,
       // POSIX: own process group so terminateChildren can signal the whole
       // tree; Windows children stay in the server's group and the tree is
@@ -12370,7 +12877,7 @@ function runProcess(cmd, args, cwd, envPathDirs, timeoutMs, maxChars) {
       detached: process.platform !== "win32",
       env: {
         ...process.env,
-        PATH: [...envPathDirs, process.env.PATH ?? ""].filter(Boolean).join(path24.delimiter)
+        PATH: [...envPathDirs, process.env.PATH ?? ""].filter(Boolean).join(path25.delimiter)
       },
       stdio: ["ignore", "pipe", "pipe"]
     });
@@ -12406,7 +12913,7 @@ function runProcess(cmd, args, cwd, envPathDirs, timeoutMs, maxChars) {
       setTimeout(() => {
         finish(() => {
           if (cancelled) reject(new Error(CANCELLED_MESSAGE));
-          else resolve18({ exitCode: null, tail: tail(), output: out, truncated, timedOut });
+          else resolve19({ exitCode: null, tail: tail(), output: out, truncated, timedOut });
         });
       }, 1e3);
     };
@@ -12440,7 +12947,7 @@ function runProcess(cmd, args, cwd, envPathDirs, timeoutMs, maxChars) {
     proc.on("close", (code) => {
       finish(() => {
         if (cancelled) reject(new Error(CANCELLED_MESSAGE));
-        else resolve18({ exitCode: code, tail: tail(), output: out, truncated, timedOut });
+        else resolve19({ exitCode: code, tail: tail(), output: out, truncated, timedOut });
       });
     });
   });
@@ -12466,7 +12973,13 @@ var SERIALIZED_TOOLS = /* @__PURE__ */ new Set([
   // racing a concurrent build's makefile generation would read half-moved
   // files (v0.3.8 review Low-3)
   "mrvc_rename_project",
-  "mrvc_switch_project_type"
+  "mrvc_switch_project_type",
+  // project CREATION joins the in-process mutex too: the multi-second
+  // synchronous extraction writing a whole folder must not interleave with a
+  // concurrent build or makefile generation. NOT in LINK_LOCK_PROBE_TOOLS —
+  // it only ever writes a brand-new folder, never an existing project's
+  // output tree
+  "mrvc_create_project"
 ]);
 var LINK_LOCK_PROBE_TOOLS = /* @__PURE__ */ new Set([
   "mrvc_build",
@@ -12482,7 +12995,7 @@ function diskSpelling(base, segsIn, raw) {
   for (const seg of segs) {
     let entries;
     try {
-      entries = fs23.readdirSync(dir, { withFileTypes: true });
+      entries = fs24.readdirSync(dir, { withFileTypes: true });
     } catch {
       throw new ToolError(`cannot read ${dir} to resolve the on-disk spelling of "${raw}"`);
     }
@@ -12494,7 +13007,7 @@ function diskSpelling(base, segsIn, raw) {
       );
     }
     out.push(hit.name);
-    dir = path24.join(dir, hit.name);
+    dir = path25.join(dir, hit.name);
   }
   return out;
 }
@@ -12507,21 +13020,21 @@ function resolveLogicPath(root, cp2, raw) {
   const segs = norm.split("/");
   for (const [name, target] of cp2.linkedFolders) {
     if (foldPathOnPlatform(segs[0]) !== foldPathOnPlatform(name)) continue;
-    const base = path24.resolve(target);
+    const base = path25.resolve(target);
     const rest = diskSpelling(base, segs.slice(1), raw.trim());
     return {
       logic: [name, ...rest].join("/"),
-      abs: rest.length ? path24.join(base, ...rest) : base
+      abs: rest.length ? path25.join(base, ...rest) : base
     };
   }
-  const full = path24.resolve(root, ...segs);
+  const full = path25.resolve(root, ...segs);
   const rootF = foldPathOnPlatform(root);
   const fullF = foldPathOnPlatform(full);
   if (fullF === rootF) throw new ToolError("path must be INSIDE the project \u2014 the root itself cannot be named");
-  const sep12 = rootF.endsWith(path24.sep) ? "" : path24.sep;
-  if (!fullF.startsWith(rootF + sep12)) throw new ToolError(`path resolves outside the project root: ${norm}`);
+  const sep13 = rootF.endsWith(path25.sep) ? "" : path25.sep;
+  if (!fullF.startsWith(rootF + sep13)) throw new ToolError(`path resolves outside the project root: ${norm}`);
   const canon = diskSpelling(root, segs, raw.trim());
-  return { logic: canon.join("/"), abs: path24.resolve(root, ...canon) };
+  return { logic: canon.join("/"), abs: path25.resolve(root, ...canon) };
 }
 function logicallyRemoved(root, logic) {
   const f = foldPathOnPlatform(logic.replace(/\\/g, "/"));
@@ -12538,10 +13051,10 @@ function buildTimeoutSec(v) {
   return Math.min(3600, Math.max(5, Math.round(raw)));
 }
 function containedJoin(root, ...segments) {
-  const target = path24.resolve(root, ...segments);
-  const r = path24.resolve(root);
-  const sep12 = r.endsWith(path24.sep) ? "" : path24.sep;
-  if (target !== r && !target.startsWith(r + sep12)) {
+  const target = path25.resolve(root, ...segments);
+  const r = path25.resolve(root);
+  const sep13 = r.endsWith(path25.sep) ? "" : path25.sep;
+  if (target !== r && !target.startsWith(r + sep13)) {
     throw new ToolError(`configuration path escapes the project root: ${segments.join("/")}`);
   }
   return target;
@@ -12552,16 +13065,16 @@ function collectAnalysisFiles(buildDir, test) {
   const walk2 = (dir) => {
     let entries;
     try {
-      entries = fs23.readdirSync(dir, { withFileTypes: true });
+      entries = fs24.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const e of entries) {
-      const p = path24.join(dir, e.name);
+      const p = path25.join(dir, e.name);
       if (e.isDirectory()) walk2(p);
       else if (test(e.name)) {
         try {
-          out.push(fs23.readFileSync(p, "utf-8"));
+          out.push(fs24.readFileSync(p, "utf-8"));
         } catch {
         }
       }
@@ -12590,13 +13103,13 @@ async function buildAllConfigs(opts) {
     });
   };
   if (target === "clean") {
-    if (!names.some((n) => fs23.existsSync(containedJoin(root, n, "makefile")))) {
+    if (!names.some((n) => fs24.existsSync(containedJoin(root, n, "makefile")))) {
       return { ok: true, mode: "all", target, configCount: names.length, configs: [], note: "no configuration has been built yet \u2014 nothing to clean" };
     }
     const makeExe2 = requireMake(install);
     for (const name of names) {
       const dir = containedJoin(root, name);
-      if (!fs23.existsSync(containedJoin(dir, "makefile"))) {
+      if (!fs24.existsSync(containedJoin(dir, "makefile"))) {
         configs.push({ config: name, phase: "clean", skipped: true, note: "never built (no makefile)" });
         continue;
       }
@@ -12609,7 +13122,7 @@ async function buildAllConfigs(opts) {
   if (target === "rebuild") {
     for (const name of names) {
       const dir = containedJoin(root, name);
-      if (!fs23.existsSync(containedJoin(dir, "makefile"))) break;
+      if (!fs24.existsSync(containedJoin(dir, "makefile"))) break;
       const run = await runProcess(makeExe, ["clean", ...legacyPrintSizeCleanOverride(dir)], dir, [install.makeBin], timeoutSec * 1e3, 96 * 1024);
       pushRun(name, "clean", run);
       if (run.exitCode !== 0 || run.timedOut) break;
@@ -12634,7 +13147,7 @@ async function buildAllConfigs(opts) {
     const buildDir = containedJoin(root, cpConfig.configName);
     const candidateOutputs = (generated == null ? void 0 : generated.outputs) ?? buildOutputFiles(cpConfig);
     const preBuildSnap = snapshotExistingOutputs(buildDir, candidateOutputs);
-    const run = await runProcess(makeExe, [`-j${jobs}`, "all"], buildDir, [path24.join(tc.dir, "bin"), install.makeBin], timeoutSec * 1e3, 192 * 1024);
+    const run = await runProcess(makeExe, [`-j${jobs}`, "all"], buildDir, [path25.join(tc.dir, "bin"), install.makeBin], timeoutSec * 1e3, 192 * 1024);
     recordBuildOutputs(root, buildDir, candidateOutputs, preBuildSnap);
     const ok = run.exitCode === 0 && !run.timedOut;
     configs.push({
@@ -12712,13 +13225,13 @@ var EXTRA_OPTION_FIELDS = {
 function normalizeStoredPath(root, value) {
   const v = value.trim();
   if (!v || v.startsWith("$")) return v;
-  const abs = path24.resolve(root, v);
+  const abs = path25.resolve(root, v);
   const rootF = foldPathOnPlatform(root);
   const absF = foldPathOnPlatform(abs);
   if (absF === rootF) return "${workspace_loc:/${ProjName}}";
-  const sep12 = rootF.endsWith(path24.sep) ? "" : path24.sep;
-  if (absF.startsWith(rootF + sep12)) {
-    const rel = path24.relative(path24.resolve(root), abs).replace(/\\/g, "/");
+  const sep13 = rootF.endsWith(path25.sep) ? "" : path25.sep;
+  if (absF.startsWith(rootF + sep13)) {
+    const rel = path25.relative(path25.resolve(root), abs).replace(/\\/g, "/");
     return "${workspace_loc:/${ProjName}/" + rel + "}";
   }
   return v;
@@ -12726,13 +13239,13 @@ function normalizeStoredPath(root, value) {
 function projectWriteTargets(root) {
   const names = [".cproject", ".project"];
   try {
-    const entries = fs23.readdirSync(root);
+    const entries = fs24.readdirSync(root);
     for (const n of entries) {
       if (n.toLowerCase().endsWith(".wvproj") || n.toLowerCase().endsWith(".launch")) names.push(n);
     }
   } catch {
   }
-  if (fs23.existsSync(path24.join(root, ".template"))) names.push(".template");
+  if (fs24.existsSync(path25.join(root, ".template"))) names.push(".template");
   return names;
 }
 function reparseWritten(root, basename12, backupFile) {
@@ -12743,23 +13256,23 @@ function reparseWritten(root, basename12, backupFile) {
   } else if (basename12 === ".template") {
     readTemplate(root);
   } else if (basename12.toLowerCase().endsWith(".launch")) {
-    parseXml(fs23.readFileSync(path24.join(root, basename12), "utf-8"));
+    parseXml(fs24.readFileSync(path25.join(root, basename12), "utf-8"));
   } else {
-    const now = fs23.readFileSync(path24.join(root, basename12));
-    const was = fs23.readFileSync(backupFile);
+    const now = fs24.readFileSync(path25.join(root, basename12));
+    const was = fs24.readFileSync(backupFile);
     if (!now.equals(was)) JSON.parse(now.toString("utf-8"));
   }
 }
 var backupSeq = 0;
 function newBackupDir(root) {
   const parent = containedJoin(root, ".vscode", "mrvc", "mcp-backup");
-  fs23.mkdirSync(parent, { recursive: true });
+  fs24.mkdirSync(parent, { recursive: true });
   const base = (/* @__PURE__ */ new Date()).toISOString().replace(/\D/g, "").slice(0, 17);
   for (; ; ) {
     const stamp = `${base}-${String(process.pid % 1e4).padStart(4, "0")}-${String(backupSeq++ % 1e5).padStart(5, "0")}`;
-    const dir = path24.join(parent, stamp);
+    const dir = path25.join(parent, stamp);
     try {
-      fs23.mkdirSync(dir);
+      fs24.mkdirSync(dir);
       return dir;
     } catch (e) {
       if (e.code === "EEXIST") continue;
@@ -12770,13 +13283,13 @@ function newBackupDir(root) {
 function withBackup(root, mutate) {
   const backupDir = newBackupDir(root);
   const targets = projectWriteTargets(root);
-  for (const b of targets) fs23.copyFileSync(path24.join(root, b), path24.join(backupDir, b));
+  for (const b of targets) fs24.copyFileSync(path25.join(root, b), path25.join(backupDir, b));
   try {
     const result = mutate();
-    for (const b of targets) reparseWritten(root, b, path24.join(backupDir, b));
+    for (const b of targets) reparseWritten(root, b, path25.join(backupDir, b));
     return { ...result, backupDir, backedUp: targets };
   } catch (e) {
-    for (const b of targets) fs23.copyFileSync(path24.join(backupDir, b), path24.join(root, b));
+    for (const b of targets) fs24.copyFileSync(path25.join(backupDir, b), path25.join(root, b));
     throw e;
   }
 }
@@ -12796,7 +13309,7 @@ async function bestEffortPowerOn(opts) {
     const logPath = freshLogPath(opts.root, opts.buildDir, opts.logBase, attempt);
     const passArgs = preparePowerPass({ boardCfg: opts.boardCfg, voltage: opts.voltage, state: "on", logPath });
     const run = await runProcess(opts.openocd, passArgs, opts.root, [], 6e4, 64 * 1024);
-    const logText = fs23.existsSync(logPath) ? fs23.readFileSync(logPath, "utf-8") : "";
+    const logText = fs24.existsSync(logPath) ? fs24.readFileSync(logPath, "utf-8") : "";
     const verdict = powerPassVerdict("on", run.exitCode ?? void 0, logText, attempt);
     if (verdict.action === "done") return true;
     if (verdict.action === "fail") return false;
@@ -12807,10 +13320,10 @@ async function bestEffortPowerOn(opts) {
 var handlers = {
   async mrvc_discover_projects(args) {
     var _a;
-    const root = path24.resolve(
+    const root = path25.resolve(
       typeof args["root"] === "string" && args["root"].trim() ? args["root"].trim() : ((_a = process.env["MRVC_MCP_DEFAULT_ROOT"]) == null ? void 0 : _a.trim()) || process.cwd()
     );
-    if (!fs23.existsSync(root) || !fs23.statSync(root).isDirectory()) {
+    if (!fs24.existsSync(root) || !fs24.statSync(root).isDirectory()) {
       throw new ToolError(`not a directory: ${root}`);
     }
     const depth = typeof args["depth"] === "number" && args["depth"] > 0 ? Math.floor(args["depth"]) : DEFAULT_DISCOVERY_DEPTH;
@@ -12956,7 +13469,7 @@ var handlers = {
       return buildAllConfigs({ root, cp: cp2, target, jobs, analysis, install, timeoutSec });
     }
     const cwd = containedJoin(root, cp2.configName);
-    const hasMakefile = fs23.existsSync(containedJoin(cwd, "makefile"));
+    const hasMakefile = fs24.existsSync(containedJoin(cwd, "makefile"));
     const timeoutMs = timeoutSec * 1e3;
     const makeOnly = () => [install.makeBin];
     const runClean = () => runProcess(requireMake(install), ["clean", ...legacyPrintSizeCleanOverride(cwd)], cwd, makeOnly(), timeoutMs, 96 * 1024);
@@ -12998,7 +13511,7 @@ var handlers = {
     const gen = generateMakefiles(cp2, tc, { analysis });
     const candidateOutputs = gen.outputs ?? buildOutputFiles(cp2);
     const preBuildSnap = snapshotExistingOutputs(cwd, candidateOutputs);
-    const buildRun = await runProcess(makeExe, [`-j${jobs}`, "all"], cwd, [path24.join(tc.dir, "bin"), install.makeBin], timeoutMs, 192 * 1024);
+    const buildRun = await runProcess(makeExe, [`-j${jobs}`, "all"], cwd, [path25.join(tc.dir, "bin"), install.makeBin], timeoutMs, 192 * 1024);
     recordBuildOutputs(root, cwd, candidateOutputs, preBuildSnap);
     const result = {
       ok: buildRun.exitCode === 0 && !buildRun.timedOut,
@@ -13030,7 +13543,7 @@ var handlers = {
     const rawFile = typeof args["file"] === "string" ? args["file"] : "";
     if (!rawFile.trim()) throw new ToolError("file is required \u2014 the logic path of the source file");
     const { logic, abs } = resolveLogicPath(root, cp2, rawFile);
-    if (!fs23.statSync(abs).isFile()) {
+    if (!fs24.statSync(abs).isFile()) {
       throw new ToolError(`"${logic}" is a directory \u2014 compile_file takes a single source file`);
     }
     if (logicallyRemoved(root, logic)) {
@@ -13061,7 +13574,7 @@ var handlers = {
     if (arg.error || !arg.arg) throw new ToolError(`cannot hand the target to make safely: ${arg.error ?? "invalid target"}`);
     const candidateOutputs = [objTarget, objTarget.slice(0, -2) + ".d", objTarget.slice(0, -2) + ".su"];
     const preBuildSnap = snapshotExistingOutputs(buildDir, candidateOutputs);
-    const run = await runProcess(makeExe, [arg.arg], buildDir, [path24.join(tc.dir, "bin"), install.makeBin], buildTimeoutSec(args["timeoutSec"]) * 1e3, 192 * 1024);
+    const run = await runProcess(makeExe, [arg.arg], buildDir, [path25.join(tc.dir, "bin"), install.makeBin], buildTimeoutSec(args["timeoutSec"]) * 1e3, 192 * 1024);
     recordBuildOutputs(root, buildDir, candidateOutputs, preBuildSnap);
     return {
       ok: run.exitCode === 0 && !run.timedOut,
@@ -13085,7 +13598,7 @@ var handlers = {
     const keepImages = args["keepImages"] === true;
     if (scope === "active") {
       const dir = containedJoin(root, cp2.configName);
-      if (!fs23.existsSync(dir)) {
+      if (!fs24.existsSync(dir)) {
         return { ok: true, scope, skipped: true, note: "no output directory \u2014 the project has never been built" };
       }
       const shared = activeDirSharedOutput(root, cp2);
@@ -13400,21 +13913,21 @@ var handlers = {
         `newName contains a make/shell metacharacter ($ = \` ' & ;) that the generated makefiles cannot express: "${newName}"`
       );
     }
-    const oldName = readProjectFile(root, { repair: false }).name ?? path24.basename(root);
+    const oldName = readProjectFile(root, { repair: false }).name ?? path25.basename(root);
     if (newName === oldName) {
       return { ok: true, oldName, newName, changed: false, note: "same name \u2014 nothing written" };
     }
     const backupDir = newBackupDir(root);
     const targets = projectWriteTargets(root);
-    for (const b of targets) fs23.copyFileSync(containedJoin(root, b), path24.join(backupDir, b));
+    for (const b of targets) fs24.copyFileSync(containedJoin(root, b), path25.join(backupDir, b));
     try {
       renameProject(root, newName);
       readProjectFile(root, { repair: false });
       const newMarker = containedJoin(root, `${newName}.wvproj`);
-      if (!fs23.existsSync(newMarker)) {
+      if (!fs24.existsSync(newMarker)) {
         throw new ToolError(`rename did not produce the ${newName}.wvproj marker`);
       }
-      const launchesNow = fs23.readdirSync(root).filter((f) => f.toLowerCase().endsWith(".launch"));
+      const launchesNow = fs24.readdirSync(root).filter((f) => f.toLowerCase().endsWith(".launch"));
       for (const b of targets) {
         if (!b.toLowerCase().endsWith(".launch")) continue;
         const expected = b.toLowerCase() === `${oldName.toLowerCase()}.launch` ? `${newName.toLowerCase()}.launch` : b.toLowerCase();
@@ -13422,16 +13935,16 @@ var handlers = {
         if (!actual) {
           throw new ToolError(`rename lost the launch configuration ${b}`);
         }
-        parseXml(fs23.readFileSync(containedJoin(root, actual), "utf-8"));
+        parseXml(fs24.readFileSync(containedJoin(root, actual), "utf-8"));
       }
       return { ok: true, oldName, newName, backupDir, backedUp: targets };
     } catch (e) {
-      for (const b of targets) fs23.copyFileSync(path24.join(backupDir, b), containedJoin(root, b));
+      for (const b of targets) fs24.copyFileSync(path25.join(backupDir, b), containedJoin(root, b));
       for (const stale of [`${newName}.wvproj`, `${newName}.launch`]) {
         try {
           if (targets.some((b) => foldPathOnPlatform(b) === foldPathOnPlatform(stale))) continue;
           const p = containedJoin(root, stale);
-          if (fs23.existsSync(p)) fs23.rmSync(p, { force: true });
+          if (fs24.existsSync(p)) fs24.rmSync(p, { force: true });
         } catch {
         }
       }
@@ -13463,7 +13976,7 @@ var handlers = {
       type: l.type,
       locationUri: l.locationUri,
       location: l.location,
-      exists: fs23.existsSync(l.location) && fs23.statSync(l.location).isDirectory()
+      exists: fs24.existsSync(l.location) && fs24.statSync(l.location).isDirectory()
     }));
     return { ok: true, count: folders.length, folders };
   },
@@ -13483,11 +13996,11 @@ var handlers = {
     }
     const location = typeof args["location"] === "string" ? args["location"].trim() : "";
     if (!location) throw new ToolError("location is required \u2014 an absolute path to an existing directory");
-    if (!path24.isAbsolute(location)) {
+    if (!path25.isAbsolute(location)) {
       throw new ToolError(`location must be an ABSOLUTE path (got "${location}")`);
     }
-    const abs = path24.resolve(location);
-    if (!fs23.existsSync(abs) || !fs23.statSync(abs).isDirectory()) {
+    const abs = path25.resolve(location);
+    if (!fs24.existsSync(abs) || !fs24.statSync(abs).isDirectory()) {
       throw new ToolError(`location is not an existing directory: ${abs}`);
     }
     assertSafeLinkTarget(root, abs);
@@ -13537,8 +14050,8 @@ var handlers = {
     if (!rawName) throw new ToolError("name is required \u2014 the link name to re-target");
     const newTargetRaw = typeof args["newTarget"] === "string" ? args["newTarget"].trim() : "";
     if (!newTargetRaw) throw new ToolError("newTarget is required \u2014 an absolute directory path");
-    if (!path24.isAbsolute(newTargetRaw)) throw new ToolError(`newTarget must be an ABSOLUTE path (got "${newTargetRaw}")`);
-    const newTarget = path24.resolve(newTargetRaw);
+    if (!path25.isAbsolute(newTargetRaw)) throw new ToolError(`newTarget must be an ABSOLUTE path (got "${newTargetRaw}")`);
+    const newTarget = path25.resolve(newTargetRaw);
     const foldN = (s) => process.platform === "win32" ? s.toLowerCase() : s;
     const present = readProjectFile(root, { repair: false }).linkedResources;
     const link = present.find((l) => foldN(l.name) === foldN(rawName));
@@ -13660,10 +14173,10 @@ var handlers = {
     requireCproject(root);
     const record = buildRecordFile(root);
     const lines = typeof args["lines"] === "number" && args["lines"] > 0 ? Math.floor(args["lines"]) : 100;
-    if (!fs23.existsSync(record)) {
+    if (!fs24.existsSync(record)) {
       return { ok: true, exists: false, recordFile: record, tail: "" };
     }
-    const content = fs23.readFileSync(record, "utf-8");
+    const content = fs24.readFileSync(record, "utf-8");
     const all = content.split(/\r?\n/);
     return { ok: true, exists: true, recordFile: record, tail: all.slice(-lines).join("\n") };
   },
@@ -13674,9 +14187,9 @@ var handlers = {
     const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
     if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
     const tc = requireToolchain(install, cp2);
-    const file = path24.join(root, "CMakeLists.txt");
+    const file = path25.join(root, "CMakeLists.txt");
     const overwrite = args["overwrite"] === true;
-    if (fs23.existsSync(file) && !overwrite) {
+    if (fs24.existsSync(file) && !overwrite) {
       throw new ToolError(
         `${file} already exists \u2014 a hand-maintained CMakeLists.txt is not silently replaced; pass overwrite: true to replace it`
       );
@@ -13694,13 +14207,13 @@ var handlers = {
     const entries = buildCompileEntries(cp2, tc);
     const realVsDir = resolveContainedMetaDir(root, [".vscode"], true);
     const fileInfo = assertContainedMetaFile(realVsDir, "compile_commands.json", true);
-    const tmp = path24.join(realVsDir, `compile_commands.json.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
+    const tmp = path25.join(realVsDir, `compile_commands.json.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
     try {
-      fs23.writeFileSync(tmp, JSON.stringify(entries, null, 1), { encoding: "utf-8", flag: "wx" });
+      fs24.writeFileSync(tmp, JSON.stringify(entries, null, 1), { encoding: "utf-8", flag: "wx" });
       assertContainedMetaFile(realVsDir, "compile_commands.json", true);
       for (let attempt = 0; ; attempt++) {
         try {
-          fs23.renameSync(tmp, fileInfo.path);
+          fs24.renameSync(tmp, fileInfo.path);
           break;
         } catch (e) {
           const code = e == null ? void 0 : e.code;
@@ -13713,7 +14226,7 @@ var handlers = {
       }
     } catch (e) {
       try {
-        fs23.unlinkSync(tmp);
+        fs24.unlinkSync(tmp);
       } catch {
       }
       throw e;
@@ -13723,68 +14236,94 @@ var handlers = {
   async mrvc_flash(args) {
     const root = toolRoot(args);
     const cp2 = requireCproject(root);
-    const ackGate = requireVerifiedFlash(root);
-    const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
-    if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
-    const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path24.resolve(args["openocdPath"].trim()) : install.openocdExe;
-    if (!fs23.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
-    const boardCfg = selectBoardCfgHeadless(install, root, cp2, typeof args["openocdCfg"] === "string" ? args["openocdCfg"] : void 0);
-    if (!fs23.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
-    const tpl = readTemplate(root);
-    const fw = resolveFirmware(root, cp2, tpl, typeof args["targetFile"] === "string" ? args["targetFile"] : void 0);
-    const sourcePaths = [...scanSources(cp2).values()].flat().map((f) => f.fullpath);
-    const address = typeof args["address"] === "string" && args["address"].trim() || (tpl.values["Address"] ?? "").trim() || inferFlashAddress(sourcePaths) || "0x00000000";
-    const verify = args["verify"] !== false;
-    const reset = args["reset"] !== false;
-    const eraseAll = String(tpl.values["Erase All"] ?? "").trim().toLowerCase() === "true";
-    const banks = isDualCoreProject(root) ? 2 : 1;
-    const plan = prepareFlash({
-      buildDir: path24.join(root, cp2.configName),
-      address,
-      verify,
-      reset,
-      boardCfg,
-      firmware: fw.file,
-      eraseAll,
-      banks
-    });
-    if (!ackGate.ack.plan) {
-      throw new ToolError(
-        "the flash receipt lacks a plan fingerprint (legacy receipt) \u2014 ask the user to re-run Download in the MRVC extension once with the current build so the receipt records the verified plan"
-      );
+    const forced = args["force"] === true;
+    const gate = checkFlashAck(root);
+    if (!gate.ok && !forced) {
+      let plan2;
+      try {
+        plan2 = describeFlashPlanInputs(flashPlanInputs(args, root, cp2));
+      } catch {
+        plan2 = void 0;
+      }
+      throw unverifiedFlashError(gate.message, gate.reason, plan2);
     }
+    const inputs = flashPlanInputs(args, root, cp2);
+    const plan = prepareFlash({
+      buildDir: inputs.buildDir,
+      address: inputs.address,
+      verify: inputs.verify,
+      reset: inputs.reset,
+      boardCfg: inputs.boardCfg,
+      firmware: inputs.fw.file,
+      eraseAll: inputs.eraseAll,
+      banks: inputs.banks
+    });
     const fp = fingerprintFlashPlan({
       scriptPath: plan.scriptPath,
-      firmware: fw.file,
-      boardCfg,
-      openocdExe: openocd,
-      address,
-      verify,
-      reset,
-      eraseAll,
-      banks,
+      firmware: inputs.fw.file,
+      boardCfg: inputs.boardCfg,
+      openocdExe: inputs.openocd,
+      address: inputs.address,
+      verify: inputs.verify,
+      reset: inputs.reset,
+      eraseAll: inputs.eraseAll,
+      banks: inputs.banks,
       powerOn: null
     });
-    if (!samePlanFingerprint(fp, ackGate.ack.plan)) {
-      const rec = ackGate.ack.plan;
-      const hint = rec.powerOn ? " The verified download used the power-off-reset rail flow (powerOn=" + rec.powerOn + "), which this tool does not replicate \u2014 ask the user to download via the extension, or run mrvc_power_off_reset separately." : "";
-      throw new ToolError(
-        "the requested flash plan differs from the verified one \u2014 recorded plan: " + describePlanFingerprint(rec) + " [computed: " + describePlanFingerprint(fp) + "]. Re-run Download in the MRVC extension with the current parameters, or pass exactly the recorded parameters (they were captured from the extension settings, which this server does not read)." + hint
-      );
+    let unverifiedPlan = false;
+    let unverified = "missing";
+    let refusal = "";
+    if (!gate.ok) {
+      unverifiedPlan = true;
+      unverified = gate.reason;
+      refusal = gate.message;
+    } else if (!gate.ack.plan) {
+      unverifiedPlan = true;
+      unverified = "legacy";
+      refusal = "the flash receipt lacks a plan fingerprint (legacy receipt) \u2014 ask the user to re-run Download in the MRVC extension once with the current build so the receipt records the verified plan";
+    } else {
+      const rec = gate.ack.plan;
+      const diff = diffPlanFingerprint(fp, rec);
+      if (diff.length > 0) {
+        unverifiedPlan = true;
+        unverified = "mismatch";
+        const hints = [];
+        if (rec.powerOn) {
+          hints.push(
+            " The verified download used the power-off-reset rail flow (powerOn=" + rec.powerOn + "), which this tool does not replicate \u2014 ask the user to download via the extension, or run mrvc_power_off_reset separately."
+          );
+        }
+        if (diff.length === 1 && diff[0] === "script") {
+          hints.push(
+            " Only the flash script differs while every recorded field matches. The script hash is taken over the lower-cased script text, so letter case is never the cause; common causes are a firmware HEX base address / bank offset change (e.g. linker script ORIGIN change), a receipt written before this rule (its hash was taken over the original text \u2014 one more manual Download records it anew), or an extension and MCP server build that generate different scripts \u2014 re-run Download in the MRVC extension and re-export the MCP server so both come from the same version."
+          );
+        }
+        refusal = "the requested flash plan differs from the verified one (differing: " + diff.join(", ") + ") \u2014 recorded plan: " + describePlanFingerprint(rec) + " [computed: " + describePlanFingerprint(fp) + "]. Re-run Download in the MRVC extension with the current parameters, or pass exactly the recorded parameters (they were captured from the extension settings, which this server does not read)." + hints.join("");
+      }
     }
-    const run = await runProcess(openocd, plan.args, root, [], 3e5, 192 * 1024);
+    if (unverifiedPlan && !forced) throw unverifiedFlashError(refusal, unverified, describeFlashPlanInputs(inputs));
+    const run = await runProcess(inputs.openocd, plan.args, root, [], 3e5, 192 * 1024);
+    const succeeded = run.exitCode === 0 && !run.timedOut;
     const result = {
-      ok: run.exitCode === 0 && !run.timedOut,
+      ok: succeeded,
       exitCode: run.exitCode,
       timedOut: run.timedOut,
-      firmware: fw.file,
-      address,
-      boardCfg,
-      verifiedBy: ackGate.ok ? ackGate.ack.time : "",
+      firmware: inputs.fw.file,
+      address: inputs.address,
+      boardCfg: inputs.boardCfg,
+      verifiedBy: !unverifiedPlan && gate.ok ? gate.ack.time : "",
       outputTail: run.tail,
       outputTruncated: run.truncated
     };
-    if (fw.note) result["note"] = fw.note;
+    if (inputs.fw.note) result["note"] = inputs.fw.note;
+    if (forced && unverifiedPlan) {
+      result["forced"] = true;
+      const written = succeeded && writeFlashAck(root, fp) !== null;
+      result["receiptWritten"] = written;
+      if (succeeded && !written) {
+        result["note"] = (result["note"] ? String(result["note"]) + " " : "") + "the verification receipt could not be written (.vscode/mrvc not writable or its .gitignore could not be confirmed) \u2014 the next silent flash will ask again";
+      }
+    }
     if (!result["ok"]) {
       result["hint"] = "openocd ended without success \u2014 see outputTail; common causes: no WCH-Link attached / another tool holds it, wrong board cfg, target not powered";
     }
@@ -13798,10 +14337,10 @@ var handlers = {
     const pAck = pGate.ack;
     const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
     if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
-    const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path24.resolve(args["openocdPath"].trim()) : install.openocdExe;
-    if (!fs23.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
+    const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path25.resolve(args["openocdPath"].trim()) : install.openocdExe;
+    if (!fs24.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
     const boardCfg = selectBoardCfgHeadless(install, root, cp2, typeof args["openocdCfg"] === "string" ? args["openocdCfg"] : void 0);
-    if (!fs23.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
+    if (!fs24.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
     const voltageRaw = args["voltage"];
     let voltage;
     if (voltageRaw === void 0 || voltageRaw === null) voltage = "3v3";
@@ -13823,7 +14362,7 @@ var handlers = {
     if (fw && fw.linkId !== void 0 && linkSupportsPowerOutput(fw.linkId) === false) {
       throw new ToolError(`${fw.linkName ?? "WCH-Link"} cannot switch the target power rail \u2014 only WCH-LinkE / DAPLink / LinkW can`);
     }
-    const buildDir = path24.join(root, cp2.configName);
+    const buildDir = path25.join(root, cp2.configName);
     let offAttempted = false;
     let offRestored = false;
     const restoreOff = async () => {
@@ -13839,7 +14378,7 @@ var handlers = {
           const logPath = freshLogPath(root, buildDir, state === "off" ? "mrvc_power_off" : "mrvc_power_on", attempt);
           const passArgs = preparePowerPass({ boardCfg, voltage, state, logPath });
           const run = await runProcess(openocd, passArgs, root, [], 6e4, 64 * 1024);
-          const logText = fs23.existsSync(logPath) ? fs23.readFileSync(logPath, "utf-8") : "";
+          const logText = fs24.existsSync(logPath) ? fs24.readFileSync(logPath, "utf-8") : "";
           const verdict = powerPassVerdict(state, run.exitCode ?? void 0, logText, attempt);
           if (verdict.action === "done") {
             done = true;
@@ -13891,14 +14430,14 @@ var handlers = {
         `the verified Power-Off Reset receipt was recorded at ${pAck.plan.voltage} \u2014 switching to ${rail} needs the user to run Power-Off Reset in the MRVC extension at ${rail} once first (each rail is anchored to its own manual verification)`
       );
     }
-    const openocdArg = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path24.resolve(args["openocdPath"].trim()) : install.openocdExe;
-    if (foldPathOnPlatform(path24.resolve(openocdArg)) !== foldPathOnPlatform(path24.resolve(pAck.plan.openocdExe))) {
+    const openocdArg = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path25.resolve(args["openocdPath"].trim()) : install.openocdExe;
+    if (foldPathOnPlatform(path25.resolve(openocdArg)) !== foldPathOnPlatform(path25.resolve(pAck.plan.openocdExe))) {
       throw new ToolError("the openocd binary differs from the verified one \u2014 recorded: " + describePowerFingerprint(pAck.plan));
     }
     const openocd = openocdArg;
-    if (!fs23.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
+    if (!fs24.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
     const boardCfg = selectBoardCfgHeadless(install, root, cp2, typeof args["openocdCfg"] === "string" ? args["openocdCfg"] : void 0);
-    if (!fs23.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
+    if (!fs24.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
     const reqFp = fingerprintPowerPlan({ voltage: rail, delayMs: pAck.plan.delayMs, boardCfg, openocdExe: openocd });
     if (!samePowerFingerprint(reqFp, pAck.plan)) {
       throw new ToolError("the power plan differs from the verified one \u2014 recorded: " + describePowerFingerprint(pAck.plan));
@@ -13913,7 +14452,7 @@ var handlers = {
     if (fw && fw.linkId !== void 0 && linkSupportsPowerOutput(fw.linkId) === false) {
       throw new ToolError(`${fw.linkName ?? "WCH-Link"} cannot switch the target power rail \u2014 only WCH-LinkE / DAPLink / LinkW can`);
     }
-    const buildDir = path24.join(root, cp2.configName);
+    const buildDir = path25.join(root, cp2.configName);
     let offAttempted = false;
     let offRestored = false;
     const restoreOff = async () => {
@@ -13929,7 +14468,7 @@ var handlers = {
           const logPath = freshLogPath(root, buildDir, state === "off" ? "mrvc_rail_off" : "mrvc_rail_on", attempt);
           const passArgs = preparePowerPass({ boardCfg, voltage: rail, state, logPath });
           const run = await runProcess(openocd, passArgs, root, [], 6e4, 64 * 1024);
-          const logText = fs23.existsSync(logPath) ? fs23.readFileSync(logPath, "utf-8") : "";
+          const logText = fs24.existsSync(logPath) ? fs24.readFileSync(logPath, "utf-8") : "";
           const verdict = powerPassVerdict(state, run.exitCode ?? void 0, logText, attempt);
           if (verdict.action === "done") {
             done = true;
@@ -13985,8 +14524,111 @@ var handlers = {
       response["note"] = "no WCH-Link attached \u2014 attach one and retry";
     }
     return response;
+  },
+  async mrvc_list_project_templates(args) {
+    var _a;
+    const { catalog, install } = loadTemplateCatalog(args);
+    const series = templateKeyArg(args, "series");
+    const rtos = templateKeyArg(args, "rtos");
+    const chip = templateKeyArg(args, "chip");
+    let seriesName;
+    if (series) {
+      seriesName = [...catalog.series.keys()].find((s) => foldPathOnPlatform(s) === foldPathOnPlatform(series));
+      if (!seriesName) {
+        throw new ToolError('unknown series "' + series + '" \u2014 available: ' + [...catalog.series.keys()].sort().join(", "));
+      }
+    }
+    if (rtos && !series) {
+      throw new ToolError("rtos filter requires series (the RTOS names exist per series)");
+    }
+    let osName;
+    if (rtos && seriesName) {
+      const osNames = [...((_a = catalog.series.get(seriesName)) == null ? void 0 : _a.keys()) ?? []].sort();
+      osName = osNames.find((o) => foldPathOnPlatform(o) === foldPathOnPlatform(rtos));
+      if (!osName) {
+        throw new ToolError('unknown rtos "' + rtos + '" for series ' + seriesName + " \u2014 available: " + osNames.join(", "));
+      }
+    }
+    const templates = {};
+    let count = 0;
+    for (const s of [...catalog.series.keys()].sort()) {
+      if (seriesName && s !== seriesName) continue;
+      const osMap = catalog.series.get(s);
+      if (!osMap) continue;
+      for (const o of [...osMap.keys()].sort()) {
+        if (osName && o !== osName) continue;
+        const names = (osMap.get(o) ?? []).map((c) => c.chip).filter((n) => !chip || n.toLowerCase().includes(chip.toLowerCase())).sort();
+        if (!names.length) continue;
+        (templates[s] ??= {})[o] = names;
+        count += names.length;
+      }
+    }
+    if (chip && count === 0) {
+      let availHint = "";
+      if (seriesName) {
+        const osMap = catalog.series.get(seriesName);
+        const scoped = osName ? ((osMap == null ? void 0 : osMap.get(osName)) ?? []).map((c) => c.chip).sort() : [...(osMap == null ? void 0 : osMap.values()) ?? []].flatMap((l) => l.map((c) => c.chip)).sort();
+        if (scoped.length) {
+          const shown = scoped.length > 30 ? scoped.slice(0, 30).join(", ") + `, ... (+${scoped.length - 30} more)` : scoped.join(", ");
+          availHint = " \u2014 available: " + shown;
+        }
+      } else {
+        availHint = " \u2014 available series: " + [...catalog.series.keys()].sort().join(", ") + " (omit chip or filter by series)";
+      }
+      throw new ToolError('no template matches series="' + (series || "-") + '" rtos="' + (rtos || "-") + '" chip="' + chip + '"' + availHint);
+    }
+    return { sdkRoot: sdkRoot(install.resourcesDir), count, templates };
+  },
+  // the ONE write tool outside withBackup: it never touches an existing
+  // project, and the core removes a half-made folder on failure
+  async mrvc_create_project(args) {
+    const name = templateKeyArg(args, "name");
+    if (!name) throw new ToolError("name is required");
+    const parentRaw = templateKeyArg(args, "parentDir");
+    if (!parentRaw) throw new ToolError("parentDir is required and must be an absolute path");
+    if (!isAbsoluteParentDir(parentRaw)) {
+      throw new ToolError(
+        'parentDir must be an absolute path (got "' + parentRaw + '") \u2014 a relative or drive-relative path would be created against this server\u2019s working directory'
+      );
+    }
+    let artifactType = "exe";
+    if (args["artifactType"] !== void 0) {
+      const rawType = args["artifactType"];
+      if (rawType !== "exe" && rawType !== "lib") throw new ToolError('artifactType must be "exe" or "lib"');
+      artifactType = rawType;
+    }
+    const { catalog } = loadTemplateCatalog(args);
+    const template = matchProjectTemplate(catalog, templateKeyArg(args, "series"), templateKeyArg(args, "rtos"), templateKeyArg(args, "chip"));
+    let created;
+    try {
+      created = createProjectFromTemplate(template, { projectName: name, parentDir: path25.resolve(parentRaw), artifactType });
+    } catch (e) {
+      throw new ToolError(e instanceof Error ? e.message : String(e));
+    }
+    const result = {
+      ok: true,
+      projectRoot: created.projectRoot,
+      name: created.finalName,
+      template: { series: template.series, rtos: template.os, chip: template.chip },
+      artifactType: created.artifactType,
+      nextStep: "mrvc_build with root = projectRoot"
+    };
+    if (created.warning !== void 0) result["warning"] = created.warning;
+    return result;
   }
 };
+function isAbsoluteParentDir(p) {
+  if (process.platform === "win32") {
+    return /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(p) || /^\/\/[^\\/]+[\\/][^\\/]+/.test(p);
+  }
+  return path25.isAbsolute(p);
+}
+function toolErrorBody(e) {
+  const message = e instanceof Error ? e.message : String(e);
+  const extra = e == null ? void 0 : e.extra;
+  const fields = extra && typeof extra === "object" ? extra : {};
+  return { ...fields, ok: false, error: message };
+}
 function toolErrorResult(extra) {
   return { content: [{ type: "text", text: JSON.stringify(extra, null, 2) }], isError: true };
 }
@@ -14000,8 +14642,7 @@ async function callTool(name, args, options) {
     () => handler(args ?? {}).then(
       (result) => ({ content: [{ type: "text", text: JSON.stringify(result, null, 2) }] }),
       (e) => {
-        const message = e instanceof Error ? e.message : String(e);
-        return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: message }, null, 2) }], isError: true };
+        return { content: [{ type: "text", text: JSON.stringify(toolErrorBody(e), null, 2) }], isError: true };
       }
     )
   );
@@ -14053,15 +14694,14 @@ async function callTool(name, args, options) {
     }
     return await invoke();
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: message }, null, 2) }], isError: true };
+    return { content: [{ type: "text", text: JSON.stringify(toolErrorBody(e), null, 2) }], isError: true };
   }
 }
 
 // src/mcp/server.ts
 function packageVersion(file, expectName) {
   try {
-    const pkg = JSON.parse(fs24.readFileSync(file, "utf8"));
+    const pkg = JSON.parse(fs25.readFileSync(file, "utf8"));
     if (expectName && (!pkg || pkg.name !== expectName)) return void 0;
     return typeof pkg.version === "string" ? pkg.version : void 0;
   } catch {
@@ -14069,8 +14709,8 @@ function packageVersion(file, expectName) {
   }
 }
 var MRVC_FAMILY_PACKAGE_NAMES = ["mrvc", "mrvc-ai"];
-var parentPkg = path25.join(__dirname, "..", "package.json");
-var serverVersion = packageVersion(path25.join(__dirname, "package.json"), MCP_EXPORT_PACKAGE_NAME) ?? MRVC_FAMILY_PACKAGE_NAMES.map((n) => packageVersion(parentPkg, n)).find((v) => v !== void 0) ?? "0.0.0";
+var parentPkg = path26.join(__dirname, "..", "package.json");
+var serverVersion = packageVersion(path26.join(__dirname, "package.json"), MCP_EXPORT_PACKAGE_NAME) ?? MRVC_FAMILY_PACKAGE_NAMES.map((n) => packageVersion(parentPkg, n)).find((v) => v !== void 0) ?? "0.0.0";
 function send(payload) {
   process.stdout.write(JSON.stringify(payload) + "\n");
 }

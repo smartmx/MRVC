@@ -33,7 +33,7 @@ export interface CompileCommandEntry {
  * `--specs=picolibc.specs` into `-isystem <root>/picolibc/riscv-wch-elf/
  * include`; cpptools/clangd do not understand specs, so the directory is
  * added explicitly when the project uses picolibc. */
-function picolibcIncludeDir(tc: ToolchainInfo): string | undefined {
+export function picolibcIncludeDir(tc: ToolchainInfo): string | undefined {
   const candidates = [
     path.join(tc.dir, 'riscv-wch-elf', 'picolibc', 'riscv-wch-elf', 'include'),
     path.join(tc.dir, 'picolibc', 'riscv-wch-elf', 'include'),

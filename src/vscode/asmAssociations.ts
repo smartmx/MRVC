@@ -15,7 +15,12 @@
  *
  * A glob is only written when it has NO value (user settings, workspace
  * settings or an earlier MRVC write all count: the user may re-point it at
- * any other mode and MRVC never fights). An earlier build scoped the map
+ * any other mode and MRVC never fights). A hand-written file may carry the
+ * setting in NESTED form (`files: { associations: { … } }`) — the editor
+ * resolves two definitions of one setting by "the later top-level key in the
+ * file wins", so the honoured form is read back and new entries merge INSIDE
+ * the nested object; a second top-level definition (which would shadow the
+ * user's form) is never created. An earlier build scoped the map
  * family to per-project output dirs (`adc/adc_x/obj/*.map`, one glob per
  * project — user feedback 2026-11-26: an EVT-style tree exploded that into
  * dozens of lines), so THIS build additionally PRUNES those generated
@@ -33,7 +38,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { stripJsonc } from '../core/jsonc';
+import { stripJsonc, objectProps } from '../core/jsonc';
 import { foldPathOnPlatform } from '../core/cproject';
 import { isOutsideRelPath } from '../core/macros';
 import { assertContainedMetaFile, resolveContainedMetaDir } from '../core/outputHistory';
@@ -71,6 +76,13 @@ export interface AsmAssociationsResult {
  * off; the written entry can always be re-pointed by hand */
 function needsAssociationWrite(v: unknown): boolean {
   return v === undefined || v === null;
+}
+
+/** plain (non-array) object test — `typeof [] === 'object'` would let an
+ * array through the association guards (hand-edited settings are never
+ * overwritten) */
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 /** is `target` the folder itself or somewhere below it (case-folded on
@@ -121,6 +133,11 @@ export function applyAsmAssociations(projectRoots: readonly string[] = []): AsmA
         raw = ''; // absent — created fresh by the writer below
       }
       let existingAssoc: Record<string, string> = {};
+      // whether the editor-effective definition lives INSIDE a nested
+      // `files` object — the writer must merge there, because a NEW
+      // top-level definition would shadow the user's form (the editor
+      // applies the later top-level key in the file)
+      let honouredNested = false;
       // plain JSON (or an absent file) can take key REMOVALS; a JSONC file
       // cannot (surgical deletion would need comma/comment reconstruction),
       // so the per-dir migration below must not count its prunes toward the
@@ -138,15 +155,54 @@ export function applyAsmAssociations(projectRoots: readonly string[] = []): AsmA
           unreadable.push(wf.name);
           continue;
         }
-        const a = parsed['files.associations'];
-        if (a !== undefined && a !== null && (typeof a !== 'object' || Array.isArray(a))) {
-          // a hand edit turned the key into something unrecognizable — never
-          // touch what we do not understand
+        // Reject duplicate top-level `files` or `files.associations` keys so
+        // surgical JSONC edits never touch a shadowed earlier definition (P3-6)
+        const topProps = objectProps(stripped, trailingCommas);
+        if (
+          topProps &&
+          (topProps.filter((p) => p.key === 'files').length > 1 ||
+            topProps.filter((p) => p.key === 'files.associations').length > 1)
+        ) {
           unreadable.push(wf.name);
           continue;
         }
-        if (a && typeof a === 'object') {
-          existingAssoc = a as Record<string, string>;
+        // Follow VS Code's `toValuesTree` semantics (2026-12-10 P3-6): keys
+        // apply in file order; a non-object `files` (scalar/array/null) breaks
+        // any `files.associations` setting (before OR after it), and a later
+        // `files` object replaces the whole `files` subtree — even when it has
+        // no `associations` member yet.
+        const hasFlat = Object.prototype.hasOwnProperty.call(parsed, 'files.associations');
+        const hasFiles = Object.prototype.hasOwnProperty.call(parsed, 'files');
+        const flatAssoc = parsed['files.associations'];
+        const rawFiles = parsed['files'];
+        if (hasFiles && !isPlainObject(rawFiles)) {
+          unreadable.push(wf.name);
+          continue;
+        }
+        const filesObj = hasFiles ? (rawFiles as Record<string, unknown>) : undefined;
+        const nestedAssoc = filesObj ? filesObj['associations'] : undefined;
+        // Pick the effective carrier first by top-level key order (toValuesTree),
+        // then validate ONLY the effective carrier's shape (2026-12-11 R-6 / sup-6):
+        // a shadowed dead definition with a non-object shape must not reject a
+        // valid winning carrier.
+        const keys = Object.keys(parsed);
+        const filesIdx = hasFiles ? keys.lastIndexOf('files') : -1;
+        const flatIdx = hasFlat ? keys.lastIndexOf('files.associations') : -1;
+        if (filesIdx > flatIdx) {
+          if (nestedAssoc !== undefined && nestedAssoc !== null && !isPlainObject(nestedAssoc)) {
+            unreadable.push(wf.name);
+            continue;
+          }
+          // `files` object appears later (or alone): write INSIDE it so our
+          // entries actually take effect under VS Code's `toValuesTree`
+          existingAssoc = isPlainObject(nestedAssoc) ? (nestedAssoc as Record<string, string>) : {};
+          honouredNested = true;
+        } else if (flatIdx >= 0) {
+          if (flatAssoc !== undefined && flatAssoc !== null && !isPlainObject(flatAssoc)) {
+            unreadable.push(wf.name);
+            continue;
+          }
+          existingAssoc = isPlainObject(flatAssoc) ? (flatAssoc as Record<string, string>) : {};
         }
       }
       // merge every family into ONE desired value; the assembler pair is
@@ -190,7 +246,7 @@ export function applyAsmAssociations(projectRoots: readonly string[] = []): AsmA
       const wfVscode = resolveContainedMetaDir(wf.uri.fsPath, ['.vscode'], true)!;
       const settingsInfo = assertContainedMetaFile(wfVscode, 'settings.json', true);
       const r = writeWorkspaceCacheSettings(settingsInfo.path, [
-        { key: 'files.associations', value: desired, kind: 'object', removeKeys },
+        { key: 'files.associations', value: desired, kind: 'object', removeKeys, container: honouredNested ? 'files' : undefined },
       ]);
       if (r === 'unreadable') unreadable.push(wf.name);
       else if (r === 'unchanged') skipped.push(wf.name); // nothing to write — the disk already carries the entries

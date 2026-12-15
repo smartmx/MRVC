@@ -204,8 +204,20 @@ if (HAS_LED) {
   check('c_cpp_properties has the MRVC configuration', !!mine);
   check('MRVC config compileCommands is the two-database array', Array.isArray(mine.compileCommands) && mine.compileCommands.length === 2 && mine.compileCommands[1].endsWith('_active.json'));
   check('MRVC config carries the toolchain compiler', mine.compilerPath === tc.compilerC);
-  check('MRVC config has the wildcard browse fallback', Array.isArray(mine.includePath) && mine.includePath[0] === '${workspaceFolder}/**');
-  check('browse fallback lists the project absolute include dirs', Array.isArray(mine.includePath) && mine.includePath.slice(1).some((p) => /[A-Za-z]:[\\/]/.test(p) && p.includes('SRC')));
+  // this fixture loads the real EVT project OUTSIDE WS, so WS itself holds no
+  // MRS project and keeps its own `${workspaceFolder}/**` fallback; the
+  // in-folder wildcard drop is asserted once `proj2` is placed inside WS below
+  // (and in the fixture-independent `perf:` section).
+  check('MRVC config keeps ${workspaceFolder}/** fallback when workspace folder holds no MRS project', Array.isArray(mine.includePath) && mine.includePath[0] === '${workspaceFolder}/**');
+  check('includePath lists the project absolute include dirs', Array.isArray(mine.includePath) && mine.includePath.some((p) => /[A-Za-z]:[\\/]/.test(p) && p.includes('SRC')));
+  check(
+    'MRVC config carries scoped browse.path with limitSymbolsToIncludedHeaders (excludes obj/)',
+    !!mine.browse &&
+      mine.browse.limitSymbolsToIncludedHeaders === true &&
+      Array.isArray(mine.browse.path) &&
+      mine.browse.path.some((p) => p.includes('SRC')) &&
+      !mine.browse.path.some((p) => /[\\/]obj$/i.test(p))
+  );
 
   // hash gate: identical content must not rewrite
   const r2 = ensureIntellisenseConfig(store);
@@ -483,6 +495,9 @@ if (HAS_LED) {
     ],
   };
   ensureIntellisenseConfig(store2);
+  const propsInWs = JSON.parse(fs.readFileSync(path.join(WS, '.vscode', 'c_cpp_properties.json'), 'utf-8'));
+  const mineInWs = propsInWs.configurations.find((c) => c.name === 'MRVC');
+  check('MRVC config drops the slow ${workspaceFolder}/** wildcard once workspace folder holds an MRS project', Array.isArray(mineInWs?.includePath) && !mineInWs.includePath.includes('${workspaceFolder}/**'));
   const dbA = path.join(dbDir(WS), dbFileName(PROJ, 'LED'));
   const dbB = path.join(dbDir(WS), dbFileName(proj2, 'proj2'));
   check('switch: two databases written', fs.existsSync(dbA) && fs.existsSync(dbB) && dbA !== dbB);
@@ -1048,10 +1063,624 @@ if (HAS_LED) {
   }
 }
 
+// ---- cpptools perf Batch 1 & 2 (fixture-independent): shared-file stickiness,
+// compact cc JSON, picolibc two-token -isystem, and scoped browse.path ----
+{
+  const { ensureIntellisenseConfig, resolveProjectForFile, sharedDbFile, activeCcFile, dbDir, dbFileName } = require('../out/vscode/intellisense.js');
+  // 1. shared-file stickiness in resolveProjectForFile
+  const sharedFile = path.join(WS, 'shared', 'gpio.c');
+  const privA = path.join(WS, 'projA', 'main.c');
+  const privB = path.join(WS, 'projB', 'main.c');
+  const projA = path.join(WS, 'projA');
+  const projB = path.join(WS, 'projB');
+  const owners = [
+    { root: projA, projectName: 'A', isOwner: (f) => f === privA || f === sharedFile },
+    { root: projB, projectName: 'B', isOwner: (f) => f === privB || f === sharedFile },
+  ];
+  check('resolveProjectForFile: without preference, first owner wins', resolveProjectForFile(owners, sharedFile)?.projectName === 'A');
+  check('resolveProjectForFile: preferred active owner stays sticky on shared file', resolveProjectForFile(owners, sharedFile, projB)?.projectName === 'B');
+  check('resolveProjectForFile: preferred owner yields when file belongs only to another project', resolveProjectForFile(owners, privA, projB)?.projectName === 'A');
+
+  // 2. scoped browse.path + converged includePath + picolibc -isystem + compact JSON
+  const perfWs = path.join(WS, 'perf-ws');
+  const pDir = path.join(perfWs, 'App');
+  const sharedLib = path.join(perfWs, 'SharedLib');
+  const fakeTcDir = path.join(perfWs, 'tc');
+  const piclInc = path.join(fakeTcDir, 'riscv-wch-elf', 'picolibc', 'riscv-wch-elf', 'include');
+  fs.rmSync(perfWs, { recursive: true, force: true });
+  fs.mkdirSync(path.join(pDir, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(pDir, 'obj'), { recursive: true });
+  fs.mkdirSync(path.join(pDir, 'Release'), { recursive: true });
+  fs.mkdirSync(path.join(pDir, '.hidden'), { recursive: true });
+  fs.mkdirSync(path.join(sharedLib, 'inc'), { recursive: true });
+  fs.mkdirSync(piclInc, { recursive: true });
+  fs.writeFileSync(path.join(pDir, 'src', 'main.c'), 'int main(void){return 0;}\n');
+  fs.writeFileSync(path.join(sharedLib, 'drv.c'), 'int drv(void){return 1;}\n');
+  fs.writeFileSync(path.join(sharedLib, 'inc', 'drv.h'), '#pragma once\n');
+  fs.writeFileSync(
+    path.join(pDir, '.project'),
+    `<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>App</name><natures><nature>org.eclipse.cdt.core.cnature</nature></natures>` +
+      `<linkedResources><link><name>SharedLib</name><type>2</type><location>${sharedLib}</location></link></linkedResources></projectDescription>`
+  );
+  fs.writeFileSync(
+    path.join(pDir, '.cproject'),
+    `<?xml version="1.0" encoding="UTF-8"?><cproject>` +
+      `<cconfiguration id="c1" name="obj"><folderInfo><toolChain>` +
+      `<option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.c.compiler.include.paths" valueType="includePath">` +
+      `<listOptionValue value="${path.join(sharedLib, 'inc')}"/>` +
+      `<listOptionValue value="${pDir}"/>` +
+      `</option>` +
+      `<option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.c.linker.picolibc" value="ilg.gnumcueclipse.managedbuild.cross.riscv.option.c.linker.picolibc.minimal" valueType="enumerated"/>` +
+      `<sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries>` +
+      `</toolChain></folderInfo></cconfiguration>` +
+      `<cconfiguration id="c2" name="Release"><folderInfo><toolChain><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></toolChain></folderInfo></cconfiguration>` +
+      `</cproject>`
+  );
+  const savedFolders = vscodeStub.workspace.workspaceFolders;
+  vscodeStub.workspace.workspaceFolders = [{ uri: { fsPath: perfWs }, name: 'perf-ws', index: 0 }];
+  try {
+    const cpPerf = Cproject.load(pDir);
+    const tcPerf = {
+      name: 'GCC12', dir: fakeTcDir, compilerC: path.join(fakeTcDir, 'bin', 'riscv-wch-elf-gcc.exe'), compilerCpp: path.join(fakeTcDir, 'bin', 'riscv-wch-elf-g++.exe'),
+      linkerC: 'gcc', linkerCpp: 'g++', debugger: 'gdb', objcopy: 'o', objdump: 'o', size: 's', prefix: 'riscv-wch-elf-',
+    };
+    const rPerf = ensureIntellisenseConfig({ all: [{ root: pDir, projectName: 'App', cproject: cpPerf, toolchain: () => tcPerf }] });
+    check('perf: ensureIntellisenseConfig succeeds cleanly', !rPerf.error && rPerf.updated === true);
+    const sharedRaw = fs.readFileSync(sharedDbFile(perfWs), 'utf-8');
+    const dbRaw = fs.readFileSync(path.join(dbDir(perfWs), dbFileName(pDir, 'App')), 'utf-8');
+    check('perf: cc/*.json written in compact JSON (no pretty-print newlines)', !sharedRaw.includes('\n') && !dbRaw.includes('\n'));
+    const propsPerf = JSON.parse(fs.readFileSync(path.join(perfWs, '.vscode', 'c_cpp_properties.json'), 'utf-8'));
+    const minePerf = propsPerf.configurations.find((c) => c.name === 'MRVC');
+    const normList = (arr) => (arr || []).map((x) => x.toLowerCase());
+    const incNorm = normList(minePerf.includePath);
+    const brNorm = normList(minePerf.browse && minePerf.browse.path);
+    check('perf: includePath has no ${workspaceFolder}/** wildcard', !incNorm.includes('${workspacefolder}/**'));
+    check('perf: two-token picolibc -isystem dir reaches includePath', incNorm.includes(path.resolve(piclInc).toLowerCase()));
+    check('perf: browse.limitSymbolsToIncludedHeaders is true', minePerf.browse?.limitSymbolsToIncludedHeaders === true);
+    check('perf: browse.path includes src/, SharedLib, picolibc and non-recursive root/*',
+      brNorm.includes(path.resolve(pDir, 'src').toLowerCase()) &&
+        brNorm.includes(path.resolve(sharedLib).toLowerCase()) &&
+        brNorm.includes(path.resolve(piclInc).toLowerCase()) &&
+        brNorm.includes(path.join(path.resolve(pDir), '*').toLowerCase())
+    );
+    check('perf: browse.path excludes obj/, Release/ and .hidden/',
+      !brNorm.some((x) => x.endsWith(path.sep + 'obj') || x.endsWith(path.sep + 'release') || x.endsWith(path.sep + '.hidden')) &&
+        !brNorm.includes(path.resolve(pDir).toLowerCase())
+    );
+    check('perf: browse.path prunes redundant child SharedLib/inc covered by recursive SharedLib', !brNorm.includes(path.resolve(sharedLib, 'inc').toLowerCase()));
+    const rPerf2 = ensureIntellisenseConfig({ all: [{ root: pDir, projectName: 'App', cproject: cpPerf, toolchain: () => tcPerf }] });
+    check('perf: second pass is a complete no-op', rPerf2.updated === false && rPerf2.failedProjects === 0);
+
+    // P3-4: a failed project (toolchain null) keeps recursive non-output subdirs
+    // AND its explicit external -I/-isystem include dirs in includePath (excluding obj/)
+    const extOnlyInc = path.join(perfWs, 'ExternalCommonInc');
+    fs.mkdirSync(extOnlyInc, { recursive: true });
+    fs.writeFileSync(path.join(extOnlyInc, 'common.h'), '#pragma once\n');
+    const cpFailExt = Cproject.load(pDir);
+    cpFailExt.addToListOption('c.compiler.include.paths', extOnlyInc);
+    fs.mkdirSync(path.join(pDir, 'inc'), { recursive: true });
+    fs.writeFileSync(path.join(pDir, 'inc', 'app.h'), '#pragma once\n');
+    const rFailPerf = ensureIntellisenseConfig({ all: [{ root: pDir, projectName: 'App', cproject: cpFailExt, toolchain: () => null }] });
+    const propsFail = JSON.parse(fs.readFileSync(path.join(perfWs, '.vscode', 'c_cpp_properties.json'), 'utf-8'));
+    const incFail = (propsFail.configurations.find((c) => c.name === 'MRVC')?.includePath || []).map((x) => x.toLowerCase());
+    check(
+      'perf P3-4: failed project gets recursive non-output subdir fallback + external -I include dir (without obj/)',
+      rFailPerf.failedProjects === 1 &&
+        Array.isArray(rFailPerf.failedProjectRoots) &&
+        rFailPerf.failedProjectRoots.length === 1 &&
+        incFail.includes(path.join(path.resolve(pDir, 'inc'), '**').toLowerCase()) &&
+        incFail.includes(path.join(path.resolve(sharedLib), '**').toLowerCase()) &&
+        incFail.includes(path.resolve(extOnlyInc).toLowerCase()) &&
+        !incFail.some((x) => x.includes(path.sep + 'obj' + path.sep) || x.endsWith(path.sep + 'obj'))
+    );
+
+    // P3-6: parameter/toolchain change refreshes _active.json even without a
+    // prior switchContext call (e.g. cold restart before ctxProject is set)
+    {
+      const p2Dir = path.join(perfWs, 'App2');
+      fs.cpSync(pDir, p2Dir, { recursive: true });
+      const cpPerf2 = Cproject.load(p2Dir);
+      const tcA = { ...tcPerf, compilerC: path.join(fakeTcDir, 'bin', 'tcA-gcc.exe') };
+      const tcB = { ...tcPerf, compilerC: path.join(fakeTcDir, 'bin', 'tcB-gcc.exe') };
+      const twoProjs = (tcNow) => ({
+        all: [
+          { root: pDir, projectName: 'App', cproject: cpPerf, toolchain: () => tcNow },
+          { root: p2Dir, projectName: 'App2', cproject: cpPerf2, toolchain: () => tcNow },
+        ],
+      });
+      ensureIntellisenseConfig(twoProjs(tcA));
+      const activeA = fs.readFileSync(activeCcFile(perfWs), 'utf-8');
+      ensureIntellisenseConfig(twoProjs(tcB));
+      const activeB = fs.readFileSync(activeCcFile(perfWs), 'utf-8');
+      check(
+        'perf P3-6: toolchain change refreshes _active.json without explicit switchContext',
+        activeA.includes('tcA-gcc.exe') && activeB.includes('tcB-gcc.exe') && !activeB.includes('tcA-gcc.exe')
+      );
+      // P3-8: ensureIntellisenseConfig passes mrvc.toolchain setting (not hardcoded 'auto')
+      const origGetCfg = vscodeStub.workspace.getConfiguration;
+      let seenReq = '';
+      vscodeStub.workspace.getConfiguration = (section) => {
+        const base = origGetCfg(section);
+        return {
+          ...base,
+          get: (k, d) => (section === 'mrvc' && k === 'toolchain' ? 'GCC8' : base.get(k, d)),
+        };
+      };
+      try {
+        ensureIntellisenseConfig({
+          all: [{ root: pDir, projectName: 'App', cproject: cpPerf, toolchain: (_inst, req) => { seenReq = req; return tcPerf; } }],
+        });
+      } finally {
+        vscodeStub.workspace.getConfiguration = origGetCfg;
+      }
+      check('perf P3-8: ensureIntellisenseConfig honors mrvc.toolchain setting', seenReq === 'GCC8');
+      fs.rmSync(p2Dir, { recursive: true, force: true });
+    }
+
+    // P3-5: secondary non-MRS workspace folder in multi-root workspace keeps its own ${workspaceFolder}/** fallback
+    const perfWs2 = path.join(WS, 'perf-ws-nonmrs');
+    fs.rmSync(perfWs2, { recursive: true, force: true });
+    fs.mkdirSync(perfWs2, { recursive: true });
+    vscodeStub.workspace.workspaceFolders = [
+      { uri: { fsPath: perfWs }, name: 'perf-ws', index: 0 },
+      { uri: { fsPath: perfWs2 }, name: 'perf-ws-nonmrs', index: 1 },
+    ];
+    ensureIntellisenseConfig({ all: [{ root: pDir, projectName: 'App', cproject: cpPerf, toolchain: () => tcPerf }] });
+    const propsNonMrs = JSON.parse(fs.readFileSync(path.join(perfWs2, '.vscode', 'c_cpp_properties.json'), 'utf-8'));
+    const mineNonMrs = propsNonMrs.configurations.find((c) => c.name === 'MRVC');
+    check(
+      'perf P3-5: non-MRS secondary folder keeps ${workspaceFolder}/** includePath and ${workspaceFolder} browse.path',
+      Array.isArray(mineNonMrs?.includePath) &&
+        mineNonMrs.includePath[0] === '${workspaceFolder}/**' &&
+        Array.isArray(mineNonMrs?.browse?.path) &&
+        mineNonMrs.browse.path[0] === '${workspaceFolder}'
+    );
+
+    // P2: primary non-MRS workspace folder in multi-root workspace ALSO keeps its own ${workspaceFolder}/** fallback
+    vscodeStub.workspace.workspaceFolders = [
+      { uri: { fsPath: perfWs2 }, name: 'perf-ws-nonmrs-primary', index: 0 },
+      { uri: { fsPath: perfWs }, name: 'perf-ws-mrs-secondary', index: 1 },
+    ];
+    ensureIntellisenseConfig({ all: [{ root: pDir, projectName: 'App', cproject: cpPerf, toolchain: () => tcPerf }] });
+    const propsNonMrsPrimary = JSON.parse(fs.readFileSync(path.join(perfWs2, '.vscode', 'c_cpp_properties.json'), 'utf-8'));
+    const mineNonMrsPrimary = propsNonMrsPrimary.configurations.find((c) => c.name === 'MRVC');
+    const propsMrsSecondary = JSON.parse(fs.readFileSync(path.join(perfWs, '.vscode', 'c_cpp_properties.json'), 'utf-8'));
+    const mineMrsSecondary = propsMrsSecondary.configurations.find((c) => c.name === 'MRVC');
+    check(
+      'perf P2: non-MRS primary folder keeps ${workspaceFolder}/** includePath and ${workspaceFolder} browse.path',
+      Array.isArray(mineNonMrsPrimary?.includePath) &&
+        mineNonMrsPrimary.includePath[0] === '${workspaceFolder}/**' &&
+        Array.isArray(mineNonMrsPrimary?.browse?.path) &&
+        mineNonMrsPrimary.browse.path[0] === '${workspaceFolder}'
+    );
+    check(
+      'perf P2: MRS secondary folder stays scoped without ${workspaceFolder}/**',
+      Array.isArray(mineMrsSecondary?.includePath) &&
+        !mineMrsSecondary.includePath.some((x) => x.toLowerCase() === '${workspacefolder}/**')
+    );
+
+    // P3-2: when compilerC === compilerCpp (same executable path), C++ include dirs are still collected
+    const cppDir = path.join(perfWs, 'CppApp');
+    const cOnlyInc = path.join(cppDir, 'c_inc');
+    const cppOnlyInc = path.join(cppDir, 'cpp_inc');
+    fs.mkdirSync(path.join(cppDir, 'src'), { recursive: true });
+    fs.mkdirSync(cOnlyInc, { recursive: true });
+    fs.mkdirSync(cppOnlyInc, { recursive: true });
+    fs.writeFileSync(path.join(cppDir, 'src', 'a.c'), 'int a(void){return 0;}\n');
+    fs.writeFileSync(path.join(cppDir, 'src', 'b.cpp'), 'int b(){return 1;}\n');
+    fs.writeFileSync(
+      path.join(cppDir, '.project'),
+      '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>CppApp</name><natures>' +
+        '<nature>org.eclipse.cdt.core.cnature</nature><nature>org.eclipse.cdt.core.ccnature</nature>' +
+        '</natures></projectDescription>'
+    );
+    fs.writeFileSync(
+      path.join(cppDir, '.cproject'),
+      '<?xml version="1.0" encoding="UTF-8"?><cproject><cconfiguration id="c1" name="obj"><folderInfo><toolChain>' +
+        `<option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.c.compiler.include.paths" valueType="includePath"><listOptionValue value="${cOnlyInc}"/></option>` +
+        `<option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.cpp.compiler.include.paths" valueType="includePath"><listOptionValue value="${cppOnlyInc}"/></option>` +
+        '<sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries>' +
+        '</toolChain></folderInfo></cconfiguration></cproject>'
+    );
+    const cpCpp = Cproject.load(cppDir);
+    const sameExe = path.join(fakeTcDir, 'bin', 'riscv-wch-elf-gcc.exe');
+    const tcSameExe = { ...tcPerf, compilerC: sameExe, compilerCpp: sameExe };
+    vscodeStub.workspace.workspaceFolders = [{ uri: { fsPath: perfWs }, name: 'perf-ws', index: 0 }];
+    ensureIntellisenseConfig({ all: [{ root: cppDir, projectName: 'CppApp', cproject: cpCpp, toolchain: () => tcSameExe }] });
+    const propsSameExe = JSON.parse(fs.readFileSync(path.join(perfWs, '.vscode', 'c_cpp_properties.json'), 'utf-8'));
+    const incSameExe = (propsSameExe.configurations.find((c) => c.name === 'MRVC')?.includePath || []).map((x) => x.toLowerCase());
+    check(
+      'perf P3-2: C and C++ sharing one compiler executable collect both C and C++ include dirs',
+      incSameExe.includes(path.resolve(cOnlyInc).toLowerCase()) && incSameExe.includes(path.resolve(cppOnlyInc).toLowerCase())
+    );
+    fs.rmSync(perfWs2, { recursive: true, force: true });
+  } finally {
+    vscodeStub.workspace.workspaceFolders = savedFolders;
+    fs.rmSync(perfWs, { recursive: true, force: true });
+  }
+}
+
 function parseJsoncSafe(t) {
   return JSON.parse(t.replace(/("(?:[^"\\]|\\.)*")|\/\/.*/g, '$1').replace(/,(\s*[}\]])/g, '$1'));
 }
 
-fs.rmSync(WS, { recursive: true, force: true });
-console.log(failures ? `\n${failures} FAILURES` : '\nall intellisense tests passed');
-process.exit(failures ? 1 : 0);
+// ---- Batch 3: IntellisenseCache (per-project incremental) + ensureIntellisenseConfigAsync (time-sliced + cancellable) ----
+(async () => {
+  const {
+    ensureIntellisenseConfig,
+    ensureIntellisenseConfigAsync,
+    IntellisenseCache,
+    sharedDbFile,
+  } = require('../out/vscode/intellisense.js');
+  const b3Ws = path.join(WS, 'batch3-ws');
+  const pA = path.join(b3Ws, 'ProjA');
+  const pB = path.join(b3Ws, 'ProjB');
+  const fakeTc = path.join(b3Ws, 'tc');
+  fs.rmSync(b3Ws, { recursive: true, force: true });
+  fs.mkdirSync(path.join(pA, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(pB, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(pA, 'src', 'a.c'), 'int a(void){return 0;}\n');
+  fs.writeFileSync(path.join(pB, 'src', 'b.c'), 'int b(void){return 1;}\n');
+  for (const [dir, name] of [[pA, 'ProjA'], [pB, 'ProjB']]) {
+    fs.writeFileSync(
+      path.join(dir, '.project'),
+      `<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>${name}</name><natures><nature>org.eclipse.cdt.core.cnature</nature></natures></projectDescription>`
+    );
+    fs.writeFileSync(
+      path.join(dir, '.cproject'),
+      '<?xml version="1.0" encoding="UTF-8"?><cproject><cconfiguration id="c1" name="obj"><folderInfo><toolChain>' +
+        '<sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries>' +
+        '</toolChain></folderInfo></cconfiguration></cproject>'
+    );
+  }
+  const cpA = Cproject.load(pA);
+  const cpB = Cproject.load(pB);
+  const tc1 = {
+    name: 'GCC12', dir: fakeTc, compilerC: path.join(fakeTc, 'bin', 'gcc12.exe'), compilerCpp: path.join(fakeTc, 'bin', 'g++12.exe'),
+    linkerC: 'gcc', linkerCpp: 'g++', debugger: 'gdb', objcopy: 'o', objdump: 'o', size: 's', prefix: 'riscv-wch-elf-',
+  };
+  const savedFolders = vscodeStub.workspace.workspaceFolders;
+  vscodeStub.workspace.workspaceFolders = [{ uri: { fsPath: b3Ws }, name: 'batch3-ws', index: 0 }];
+  try {
+    const cache = new IntellisenseCache();
+    const storeB3 = {
+      all: [
+        { root: pA, projectName: 'ProjA', cproject: cpA, toolchain: () => tc1 },
+        { root: pB, projectName: 'ProjB', cproject: cpB, toolchain: () => tc1 },
+      ],
+    };
+    const r1 = ensureIntellisenseConfig(storeB3, cache);
+    check('batch3 cache: cold pass succeeds and caches both projects', !r1.error && r1.entries === 2 && cache.size === 2);
+
+    // Warm pass: spy on fs.readdirSync inside pA/pB — neither should be re-walked
+    const origReaddir = fs.readdirSync;
+    let readdirsA = 0;
+    let readdirsB = 0;
+    fs.readdirSync = function (p, ...args) {
+      const s = String(p);
+      if (s.startsWith(pA)) readdirsA++;
+      if (s.startsWith(pB)) readdirsB++;
+      return origReaddir.call(fs, p, ...args);
+    };
+    try {
+      const rWarm = ensureIntellisenseConfig(storeB3, cache);
+      check('batch3 cache: warm pass skips disk scan on all cached projects', !rWarm.error && readdirsA === 0 && readdirsB === 0, `A=${readdirsA} B=${readdirsB}`);
+
+      // Selective invalidation of ProjB only rescans ProjB, keeping ProjA cached
+      cache.invalidate([pB]);
+      ensureIntellisenseConfig(storeB3, cache);
+      check('batch3 cache: invalidate([pB]) rescans ONLY ProjB (ProjA stays 0)', readdirsA === 0 && readdirsB > 0, `A=${readdirsA} B=${readdirsB}`);
+
+      // In-memory Cproject mutation bumps cp.rev and auto-busts ProjA only
+      readdirsA = 0;
+      readdirsB = 0;
+      cpA.addToListOption('c.compiler.defs', 'B3_MUT=1');
+      ensureIntellisenseConfig(storeB3, cache);
+      const sharedText = fs.readFileSync(sharedDbFile(b3Ws), 'utf-8');
+      check(
+        'batch3 cache: Cproject.rev mutation auto-busts ProjA only and updates compile args',
+        readdirsA > 0 && readdirsB === 0 && sharedText.includes('-DB3_MUT=1'),
+        `A=${readdirsA} B=${readdirsB}`
+      );
+    } finally {
+      fs.readdirSync = origReaddir;
+    }
+
+    // Async time-sliced pass yields to event loop (sliceMs: 0) and completes cleanly
+    cache.clear();
+    let yielded = false;
+    setImmediate(() => { yielded = true; });
+    const rAsync = await ensureIntellisenseConfigAsync(storeB3, { cache, sliceMs: 0 });
+    check('batch3 async: time-sliced pass yields to event loop and succeeds', !rAsync.error && !rAsync.cancelled && rAsync.entries === 2 && yielded === true, JSON.stringify({ rAsync, yielded }));
+
+    // Cancellation mid-scan stops cleanly and writes nothing
+    cache.clear();
+    fs.rmSync(path.join(b3Ws, '.vscode'), { recursive: true, force: true });
+    let checks = 0;
+    const rCancelled = await ensureIntellisenseConfigAsync(storeB3, {
+      cache,
+      sliceMs: 0,
+      isCancelled: () => ++checks >= 2,
+    });
+    check(
+      'batch3 async: cancelled pass aborts before writing .vscode files',
+      rCancelled.cancelled === true && !fs.existsSync(path.join(b3Ws, '.vscode', 'c_cpp_properties.json')),
+      JSON.stringify(rCancelled)
+    );
+
+    // 2026-12-11 P3-2: failed scan is NOT cached, so transient recovery self-heals on next pass with the same cache
+    const pLink = path.join(b3Ws, 'ProjLink');
+    const missingTarget = path.join(b3Ws, 'SharedLink');
+    fs.mkdirSync(path.join(pLink, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(pLink, 'src', 'local.c'), 'int local_fn(void){return 0;}\n');
+    fs.writeFileSync(
+      path.join(pLink, '.project'),
+      '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>ProjLink</name>' +
+        '<natures><nature>org.eclipse.cdt.core.cnature</nature></natures>' +
+        '<linkedResources><link><name>Shared</name><type>2</type>' +
+        `<location>${missingTarget.replace(/\\/g, '/')}</location></link></linkedResources></projectDescription>`
+    );
+    fs.writeFileSync(
+      path.join(pLink, '.cproject'),
+      '<?xml version="1.0" encoding="UTF-8"?><cproject><cconfiguration id="c1" name="obj"><folderInfo><toolChain>' +
+        '<sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries>' +
+        '</toolChain></folderInfo></cconfiguration></cproject>'
+    );
+    const cpLink = Cproject.load(pLink, { repairProject: false });
+    const failCache = new IntellisenseCache();
+    const storeLink = { all: [{ root: pLink, projectName: 'ProjLink', cproject: cpLink, toolchain: () => tc1 }] };
+    const rFail1 = ensureIntellisenseConfig(storeLink, failCache);
+    check(
+      'batch3 P3-2: transient missing linked folder fails without entering cache',
+      rFail1.failedProjects === 1 && rFail1.entries === 0 && failCache.size === 0,
+      JSON.stringify({ rFail1, size: failCache.size })
+    );
+    // C-P3-1 (2026-12-11): a project whose toolchain RESOLVED but whose
+    // entries failed to build still supplies compilerPath / cStandard — an
+    // all-failed workspace keeps naming its compiler (pre-scan-cache behavior)
+    {
+      const propsFail = JSON.parse(fs.readFileSync(path.join(b3Ws, '.vscode', 'c_cpp_properties.json'), 'utf-8'));
+      const mineFail = propsFail.configurations.find((c) => c.name === 'MRVC');
+      check(
+        'batch3 C-P3-1: entries-failed project with a resolved toolchain still yields compilerPath + cStandard',
+        typeof mineFail.compilerPath === 'string' && mineFail.compilerPath.length > 0 && typeof mineFail.cStandard === 'string',
+        JSON.stringify({ compilerPath: mineFail.compilerPath, cStandard: mineFail.cStandard })
+      );
+    }
+    fs.mkdirSync(missingTarget, { recursive: true });
+    fs.writeFileSync(path.join(missingTarget, 'shared.c'), 'int shared_fn(void){return 1;}\n');
+    const rRecovered = ensureIntellisenseConfig(storeLink, failCache);
+    check(
+      'batch3 P3-2: next pass with SAME cache retries and self-heals once linked folder appears',
+      rRecovered.failedProjects === 0 && rRecovered.entries === 2 && failCache.size === 1,
+      JSON.stringify({ rRecovered, size: failCache.size })
+    );
+
+    // 2026-12-11 nit-3: Cproject.rev bumps on excludeResource / includeResource / C++ inputType mutators
+    {
+      const rev0 = cpA.rev;
+      cpA.excludeResource('src/a.c');
+      const rev1 = cpA.rev;
+      cpA.includeResource('src/a.c');
+      const rev2 = cpA.rev;
+      check('batch3 nit-3: Cproject.rev bumps on excludeResource and includeResource', rev1 > rev0 && rev2 > rev1, `${rev0}->${rev1}->${rev2}`);
+      const cppRevDir = path.join(b3Ws, 'CppRev');
+      fs.mkdirSync(cppRevDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(cppRevDir, '.cproject'),
+        '<?xml version="1.0" encoding="UTF-8"?><cproject><cconfiguration id="c1" name="obj"><folderInfo><toolChain>' +
+          '<tool name="GNU RISC-V Cross C++ Compiler"/>' +
+          '</toolChain></folderInfo></cconfiguration></cproject>'
+      );
+      const cpRev = Cproject.load(cppRevDir);
+      const r0 = cpRev.rev;
+      const added = cpRev.ensureCppCompilerInputType();
+      const r1 = cpRev.rev;
+      const removed = cpRev.removeCppCompilerInputType();
+      const r2 = cpRev.rev;
+      check(
+        'batch3 nit-3: Cproject.rev bumps on ensureCppCompilerInputType and removeCppCompilerInputType',
+        added && removed && r1 > r0 && r2 > r1,
+        `${added}/${removed} ${r0}->${r1}->${r2}`
+      );
+    }
+
+    // C-P3-2 (2026-12-11): IntellisensePassRunner — a REPORTING caller whose
+    // pass was superseded waits for the successor's outcome (the manual
+    // Update IntelliSense command used to return without any message)
+    {
+      const { IntellisensePassRunner } = require('../out/vscode/intellisense.js');
+      const ok = (entries) => ({ projects: 1, entries, updated: true });
+      /** a pass body resolved by hand; honors isCancelled exactly like the
+       *  real scan (a superseded scan returns before writing disk). The gate
+       *  is pushed synchronously by run(), in call order. */
+      const gates = [];
+      const makeRunner = (onCompleted) =>
+        new IntellisensePassRunner(
+          (isCancelled) =>
+            new Promise((resolve) => {
+              gates.push({ finish: (r) => resolve(isCancelled() ? { ...r, cancelled: true } : r) });
+            }),
+          onCompleted
+        );
+      {
+        const done = [];
+        const runner = makeRunner((r) => done.push(r));
+        const p = runner.run();
+        gates.pop().finish(ok(3));
+        const r = await p;
+        check(
+          'pass runner: a plain pass resolves with its own result and reports completion',
+          r.entries === 3 && r.cancelled === undefined && done.length === 1 && done[0] === r,
+          JSON.stringify(r)
+        );
+      }
+      {
+        const done = [];
+        const runner = makeRunner((r) => done.push(r));
+        const pA = runner.run();
+        runner.invalidate();
+        gates.pop().finish(ok(1));
+        const rA = await pA;
+        check(
+          'pass runner: a superseded plain pass resolves cancelled and reports nothing',
+          rA.cancelled === true && done.length === 0,
+          JSON.stringify(rA)
+        );
+      }
+      {
+        const done = [];
+        const runner = makeRunner((r) => done.push(r));
+        const pA = runner.run(true);
+        const gA = gates.pop();
+        runner.invalidate(); // a newer refresh request
+        const pB = runner.run();
+        gates.pop().finish(ok(7));
+        const rB = await pB;
+        gA.finish(ok(5)); // A's scan now notices it was superseded
+        const rA = await pA;
+        check(
+          'pass runner: a superseded reporting pass resolves with the SUCCESSOR result (no silent return)',
+          rA === rB && rA.entries === 7 && rA.cancelled === undefined && done.length === 1,
+          JSON.stringify({ rA, done: done.length })
+        );
+      }
+      {
+        const runner = makeRunner();
+        const pA = runner.run(true);
+        const gA = gates.pop();
+        runner.invalidate();
+        const pB = runner.run();
+        gates.pop().finish(ok(9));
+        const rB = await pB;
+        gA.finish(ok(5)); // successor already completed before A returned
+        const rA = await pA;
+        check('pass runner: a successor that already completed is handed back at once', rA === rB && rA.entries === 9, JSON.stringify(rA));
+      }
+      {
+        const runner = makeRunner();
+        const pA = runner.run(true);
+        const gA = gates.pop();
+        runner.invalidate();
+        const pB = runner.run();
+        const gB = gates.pop();
+        runner.invalidate();
+        const pC = runner.run();
+        gates.pop().finish(ok(11));
+        const rC = await pC;
+        gB.finish(ok(4));
+        gA.finish(ok(5));
+        const rB = await pB;
+        const rA = await pA;
+        check(
+          'pass runner: through a chain of superseded passes the caller gets the last completed outcome',
+          rA === rC && rA.entries === 11 && rB.cancelled === true,
+          JSON.stringify({ rA, rB })
+        );
+      }
+      {
+        // a promise nobody resolves leaves NO pending handle: node would exit
+        // 0 with the suite silently truncated — so every wait is raced
+        const withTimeout = (p) =>
+          Promise.race([p, new Promise((r) => setTimeout(() => r({ timeout: true }), 2000))]);
+        const tick = () => new Promise((r) => setImmediate(r));
+        // (a) already waiting for a successor when the extension goes away
+        const runnerA = makeRunner();
+        let settledA = false;
+        const pA = runnerA
+          .run(true)
+          .then((r) => {
+            settledA = true;
+            return r;
+          });
+        const gA = gates.pop();
+        runnerA.invalidate(); // the successor is only scheduled, never started
+        gA.finish(ok(5)); // A's scan returns cancelled -> A waits for the successor
+        await tick();
+        runnerA.dispose(); // …and the extension goes away first
+        const rA = await withTimeout(pA);
+        check(
+          'pass runner: dispose resolves a caller already waiting for a successor with a cancelled result',
+          !rA.timeout && settledA && rA.cancelled === true,
+          JSON.stringify(rA)
+        );
+        // (b) its scan still in flight when the extension goes away
+        const runnerB = makeRunner();
+        let settledB = false;
+        const pB = runnerB
+          .run(true)
+          .then((r) => {
+            settledB = true;
+            return r;
+          });
+        const gB = gates.pop();
+        runnerB.invalidate();
+        runnerB.dispose();
+        gB.finish(ok(5)); // the real scan returns promptly once it sees it is cancelled
+        const rB = await withTimeout(pB);
+        check(
+          'pass runner: a reporting pass whose scan returns after dispose resolves cancelled (never hangs)',
+          !rB.timeout && settledB && rB.cancelled === true,
+          JSON.stringify(rB)
+        );
+      }
+      {
+        const runner = makeRunner(() => {
+          throw new Error('bookkeeping');
+        });
+        const pA = runner.run(true);
+        const gA = gates.pop();
+        runner.invalidate();
+        const pB = runner.run().catch((e) => e.message);
+        gates.pop().finish(ok(2));
+        const errB = await pB;
+        gA.finish(ok(1));
+        const rA = await pA;
+        check(
+          'pass runner: a throwing onCompleted still releases the waiting caller (the plain caller sees the error)',
+          errB === 'bookkeeping' && rA.entries === 2,
+          JSON.stringify({ errB, rA })
+        );
+      }
+      {
+        // 2026-12-11 R-7: if the successor pass ITSELF throws, waiting reporting callers
+        // must be released promptly with an error result instead of hanging until dispose()
+        const withTimeout = (p) =>
+          Promise.race([p, new Promise((r) => setTimeout(() => r({ timeout: true }), 1500))]);
+        let call = 0;
+        let finishA;
+        let rejectB;
+        const runner = new IntellisensePassRunner(
+          () =>
+            new Promise((resolve, reject) => {
+              if (++call === 1) finishA = resolve;
+              else rejectB = reject;
+            })
+        );
+        const pA = runner.run(true);
+        runner.invalidate();
+        const pB = runner.run().catch((e) => e.message);
+        finishA(ok(1)); // A notices supersession and enters waiters
+        await new Promise((r) => setImmediate(r));
+        rejectB(new Error('scan exploded'));
+        const [errB, rA] = await Promise.all([pB, withTimeout(pA)]);
+        check(
+          'pass runner R-7: throwing successor pass releases waiting reporting caller with error (never hangs)',
+          errB === 'scan exploded' && !rA.timeout && rA.error === 'scan exploded',
+          JSON.stringify({ errB, rA })
+        );
+      }
+    }
+  } finally {
+    vscodeStub.workspace.workspaceFolders = savedFolders;
+    fs.rmSync(b3Ws, { recursive: true, force: true });
+  }
+
+  fs.rmSync(WS, { recursive: true, force: true });
+  console.log(failures ? `\n${failures} FAILURES` : '\nall intellisense tests passed');
+  process.exit(failures ? 1 : 0);
+})().catch((e) => {
+  console.error('UNCAUGHT', e);
+  fs.rmSync(WS, { recursive: true, force: true });
+  process.exit(1);
+});

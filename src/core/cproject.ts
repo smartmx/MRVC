@@ -176,6 +176,9 @@ export class Cproject {
    *  (config sets change only through reload/configSwitch on a new model) */
   private configElementsCache?: XElement[];
   private configNamesCache?: string[];
+  /** monotonic revision bumped on every in-memory mutation or save — lets
+   *  IntelliSense / asmNavigation caches detect in-place edits immediately */
+  public rev = 0;
 
   constructor(file: string, configIndex = 0, opts?: { repairProject?: boolean }) {
     this.file = file;
@@ -441,6 +444,7 @@ export class Cproject {
     outputPrefix?: string;
     artifactType?: 'exe' | 'staticLib';
   }): void {
+    this.rev++;
     const b = this.builderEl;
     const setB = (name: string, value?: string): void => {
       if (value === undefined) return;
@@ -639,6 +643,7 @@ export class Cproject {
    * gone; includeResource rebuilds it).
    */
   excludeResource(logicPath: string): void {
+    this.rev++;
     this.sourceEntriesRaw = undefined; // XML is about to change
     if (!logicPath.includes('/')) {
       const named = this.namedEntryEl(logicPath);
@@ -681,6 +686,7 @@ export class Cproject {
    * (round16 P3-18).
    */
   includeResource(logicPath: string): void {
+    this.rev++;
     this.sourceEntriesRaw = undefined; // XML is about to change
     const top = logicPath.includes('/') ? logicPath.slice(0, logicPath.indexOf('/')) : '';
     const rel = logicPath.includes('/') ? logicPath.slice(logicPath.indexOf('/') + 1) : logicPath;
@@ -932,6 +938,7 @@ export class Cproject {
   }
 
   setOptionValue(suffix: string, value: string | undefined): void {
+    this.rev++;
     const opt = this.option(suffix);
     if (!opt) {
       if (value === undefined) return;
@@ -956,6 +963,7 @@ export class Cproject {
   }
 
   setOptionBool(suffix: string, value: boolean, create = false): void {
+    this.rev++;
     const opt = this.option(suffix);
     if (!opt) {
       // create materializes the EXPLICIT choice, false included: several
@@ -1014,6 +1022,7 @@ export class Cproject {
   private mirrorListOption(source: string, twin: string): void {
     const src = this.option(source);
     if (!src) return;
+    this.rev++;
     let dst = this.option(twin);
     if (!dst) dst = this.createOption(twin, '', guessValueType(twin));
     for (const c of dst.childrenNamed('listOptionValue')) {
@@ -1032,6 +1041,7 @@ export class Cproject {
 
   /** replace the whole list of a list-valued option */
   setOptionList(suffix: string, values: string[]): void {
+    this.rev++;
     let opt = this.option(suffix);
     if (!opt) {
       opt = this.createOption(suffix, '', guessValueType(suffix));
@@ -1063,6 +1073,7 @@ export class Cproject {
     }
     const existing = this.listOption(suffix).values;
     if (existing.includes(value)) return;
+    this.rev++;
     const e = new XElement('listOptionValue');
     e.setAttr('builtIn', 'false');
     e.setAttr('value', `"${value}"`);
@@ -1079,6 +1090,7 @@ export class Cproject {
     for (const c of opt.childrenNamed('listOptionValue')) {
       if ((c.attr('value') ?? '') === target || c.attr('value') === value) {
         opt.removeChild(c);
+        this.rev++;
         break;
       }
     }
@@ -1103,6 +1115,7 @@ export class Cproject {
     el.setAttr('id', TOOL_BASE + 'cpp.compiler.input.1079228323');
     el.setAttr('superClass', TOOL_BASE + 'cpp.compiler.input');
     tool.append(el);
+    this.rev++;
     return true;
   }
 
@@ -1116,6 +1129,7 @@ export class Cproject {
       .find((e) => (e.attr('superClass') ?? '').endsWith('.tool.cpp.compiler.input'));
     if (!tool || !el) return false;
     tool.removeChild(el);
+    this.rev++;
     return true;
   }
 
@@ -1185,6 +1199,7 @@ export class Cproject {
     // callers may have reordered/mutated the XML tree directly (configuration
     // switch reorders cconfiguration elements in place); drop every derived
     // cache so the next read reflects what is being written
+    this.rev++;
     this.sourceEntriesRaw = undefined;
     this.configElementsCache = undefined;
     this.configNamesCache = undefined;

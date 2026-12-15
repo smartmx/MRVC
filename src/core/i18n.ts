@@ -749,8 +749,12 @@ const strings: Record<string, { en: string; 'zh-cn': string }> = {
   deletedMsg: { en: 'MRVC: deleted {0}', 'zh-cn': 'MRVC：已删除 {0}' },
   newProjectName: { en: 'new project name', 'zh-cn': '新工程名称' },
   invalidProjectName: {
-    en: "Invalid project name (no spaces or \\ / : * ? \" < > |)",
-    'zh-cn': "工程名称无效（不能含空格或 \\ / : * ? \" < > |）",
+    en: "Invalid project name (no spaces, \\ / : * ? \" < > | & ; = $ ` ' \", pure-dot names, trailing dots, or reserved names like CON/AUX/NUL)",
+    'zh-cn': "工程名称无效（不能含空格、特殊符号、结尾句点、纯句点或 CON/AUX/NUL 等保留名称）",
+  },
+  invalidRenameProjectName: {
+    en: "Invalid project name (no spaces or \\ / : * ? \" < > | & ; = $ ` ')",
+    'zh-cn': "工程名称无效（不能含空格或 \\ / : * ? \" < > | & ; = $ ` '）",
   },
 
   // analysis reports

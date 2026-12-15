@@ -10,49 +10,38 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { ASM_LANGUAGE_ID } from './asmAssociations';
-import { MrsProject, ProjectStore } from './projects';
+import { MrsProject, ProjectStore, resolveProjectOwner } from './projects';
 import { foldPathOnPlatform } from '../core/cproject';
 import { convertLogicToFullPath } from '../core/macros';
 import { intellisenseArgs } from '../core/flags';
-import { scanSources } from '../core/scan';
+import { assertScannableLinkedFolders, scanSources } from '../core/scan';
 import {
   extractAsmCursorTarget,
   findLocalAsmDefinitions,
-  findLinkerScriptSymbol,
+  indexAsmDefinitions,
+  indexLinkerScriptSymbolsFromText,
   isInBlockComment,
   resolveIncludeDir,
   resolveIncludeFile,
   rankWorkspaceSymbolCandidates,
+  TextPos,
   WorkspaceSymbolCandidate,
 } from '../core/asmNav';
 
 /**
- * Locate the MRS project that owns `fsPath`. Ownership uses the CHEAP
- * `logicPathOf` check (path arithmetic + the linkedResources list) per
- * project — scanning EVERY project's full source tree on every F12 would
- * cost tens of milliseconds each on an EVT-sized workspace; only the owner
- * gets the one real scanSources walk (for the sibling-assembly list and the
- * project file set). A SHARED file (EVT trees link the SAME Startup/*.S into
- * dozens of examples) may match several projects — the ACTIVE one wins, so
- * F12 in project B resolves with B's file set, linker script and includes
- * and never lands on the first-registered sibling's SystemInit (review P2).
+ * Locate the MRS project that owns `fsPath` via the shared `resolveProjectOwner`
+ * helper (project root + explicit `.project` links + implicit `.cproject`
+ * `linkedFolders`, active-first tie-break, unique physical owner, else `null` —
+ * never guesses via `matches[0]`/`store.active`/`store.all[0]`, 2026-12-11 R-2).
  */
-function findOwningProject(store: ProjectStore, fsPath: string): { proj: MrsProject | null; files: Set<string>; asmFiles: string[] } {
-  const matches: MrsProject[] = [];
-  for (const p of store.all) {
-    try {
-      if (p.logicPathOf(fsPath)) {
-        matches.push(p);
-      }
-    } catch {
-      // an unreadable .project must not kill navigation
-    }
-  }
-  const active = store.active;
-  const owner = matches.find((p) => p === active) ?? matches[0] ?? active ?? store.all[0] ?? null;
-  if (!owner) return { proj: null, files: new Set(), asmFiles: [] };
+function pickOwningProject(store: ProjectStore, fsPath: string): MrsProject | null {
+  return resolveProjectOwner(store, fsPath);
+}
+
+function scanOwnerFiles(owner: MrsProject): { files: Set<string>; asmFiles: string[]; failed: boolean } {
   const files = new Set<string>();
   const asmFiles: string[] = [];
+  let failed = false;
   try {
     const map = scanSources(owner.cproject, { includeExcluded: true });
     for (const list of map.values()) {
@@ -62,16 +51,25 @@ function findOwningProject(store: ProjectStore, fsPath: string): { proj: MrsProj
         if (/\.[sS]$/.test(abs)) asmFiles.push(abs);
       }
     }
+    // scanSources silently skips missing linked folders; check active linked
+    // targets so a temporarily absent link is not permanently cached (2026-12-11 P3-3)
+    assertScannableLinkedFolders(owner.cproject);
   } catch {
-    // a stale linked folder (ScanError) must degrade navigation gracefully —
-    // workspace symbols, .ld and include resolution still work
+    // a stale linked folder or unreadable directory (ScanError) must degrade
+    // navigation gracefully — workspace symbols, .ld and include resolution
+    // still work; flag failure so getProjNav does not permanently cache the
+    // partial/empty scan (2026-12-11 P3-3)
+    failed = true;
   }
-  return { proj: owner, files, asmFiles };
+  return { files, asmFiles, failed };
 }
 
-/** Collect existing linker script paths configured on the project's active
+/** Collect configured linker script paths on the project's active
  * configuration (`c/cpp.linker.scriptfile`, the same chain the makefile
- * builder resolves: list values → linked-folder logic paths → on-disk) */
+ * builder resolves: list values → linked-folder logic paths). Intentionally
+ * does NOT filter by `fs.existsSync` before caching (2026-12-11 P3-3): a script
+ * created or mounted after the first F12 is picked up automatically by
+ * `getLdSymbols`'s `statSync` without needing a project-level invalidation. */
 function projectLinkerScripts(proj: MrsProject): string[] {
   const cp = proj.cproject;
   const key = cp.isCpp ? 'cpp.linker.scriptfile' : 'c.linker.scriptfile';
@@ -80,15 +78,17 @@ function projectLinkerScripts(proj: MrsProject): string[] {
   for (const raw of cp.listOption(key).values) {
     const unquoted = raw.replace(/^"(.*)"$/, '$1').trim();
     const abs = convertLogicToFullPath(cp.projectRoot, cp.projectName, unquoted, linked);
-    if (abs && fs.existsSync(abs)) out.push(abs);
+    if (abs) out.push(abs);
   }
   return out;
 }
 
 /** Collect assembler + C/C++ include search directories for `#include` /
- * `.include` lookup (intellisenseArgs emits `-I<path>` / `-isystem<path>`
- * attached — same args cpptools receives). A C++-converted project mirrors
- * the makefile/intellisense families (asm + cpp + c). */
+ * `.include` lookup (`intellisenseArgs` emits `-I<path>` / `-isystem<path>`
+ * attached and filters absent directories via `dropMissing` — same args
+ * cpptools receives). A C++-converted project mirrors the makefile/intellisense
+ * families (asm + cpp + c). Called per lookup and deliberately not cached so a
+ * directory created or restored after the first F12 is seen immediately. */
 function projectIncludeDirs(proj: MrsProject): string[] {
   const dirs = new Set<string>();
   const kinds = proj.cproject.isCpp ? (['asm', 'cpp', 'c'] as const) : (['asm', 'c'] as const);
@@ -117,6 +117,189 @@ function projectIncludeDirs(proj: MrsProject): string[] {
  * stays behind the view-click memo and must never block an F12.
  */
 export function registerAsmNavigation(store: ProjectStore, ensureWorkspaceInit?: () => Promise<void>): vscode.Disposable {
+  // Batch 3 three-tier read-only navigation cache:
+  //   1. per-project scanned file set, sibling .s/.S list and .ld paths
+  //      (invalidated on store project/source changes, pruned against live
+  //      projects, bounded LRU, or busted if cp.rev changed in place). Include
+  //      directories are computed per lookup rather than cached here because
+  //      `intellisenseArgs` filters missing directories via `dropMissing`, and
+  //      a directory created later fires no project event (2026-12-11 P3-3 / nit-4).
+  //   2. per-.ld symbol index keyed by (open document + its version) or
+  //      (mtimeMs, ctimeMs, size, ino) (2026-12-11 R-3), bounded LRU (nit-2);
+  //   3. per-sibling-.s/.S symbol index keyed the same way, bounded LRU.
+  // An open-document entry holds the document object itself and is dropped
+  // when it closes: a document reopened later is a NEW model whose version
+  // counter starts over at 1, so `version` alone would validate a stale entry
+  // (2026-12-11 sup-4).
+  const MAX_PROJ_CACHE_ENTRIES = 512;
+  const MAX_FILE_INDEX_ENTRIES = 2000;
+  interface ProjNavCacheEntry {
+    cp: MrsProject['cproject'];
+    cpRev: number;
+    files: Set<string>;
+    asmFiles: string[];
+    ldFiles?: string[];
+  }
+  interface LdCacheEntry {
+    /** the open document this entry was indexed from (disk entry when undefined) */
+    openDoc?: vscode.TextDocument;
+    openVersion?: number;
+    mtimeMs: number;
+    ctimeMs: number;
+    size: number;
+    ino: number;
+    symbols: Map<string, TextPos>;
+  }
+  interface AsmCacheEntry {
+    /** the open document this entry was indexed from (disk entry when undefined) */
+    openDoc?: vscode.TextDocument;
+    openVersion?: number;
+    mtimeMs: number;
+    ctimeMs: number;
+    size: number;
+    ino: number;
+    symbols: Map<string, TextPos[]>;
+  }
+  const projCache = new Map<MrsProject, ProjNavCacheEntry>();
+  const ldCache = new Map<string, LdCacheEntry>();
+  const asmCache = new Map<string, AsmCacheEntry>();
+
+  const lruGet = <K, V>(map: Map<K, V>, key: K): V | undefined => {
+    const val = map.get(key);
+    if (val !== undefined) {
+      map.delete(key);
+      map.set(key, val);
+    }
+    return val;
+  };
+  const lruSet = <K, V>(map: Map<K, V>, key: K, val: V, maxSize: number): void => {
+    if (map.has(key)) map.delete(key);
+    else if (map.size >= maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, val);
+  };
+
+  const findOpenDoc = (fsPath: string): vscode.TextDocument | undefined => {
+    const docs = vscode.workspace?.textDocuments;
+    if (!Array.isArray(docs) || !docs.length) return undefined;
+    const key = foldPathOnPlatform(path.resolve(fsPath));
+    return docs.find((d) => d.uri?.scheme === 'file' && foldPathOnPlatform(path.resolve(d.uri.fsPath)) === key);
+  };
+
+  const getProjNav = (proj: MrsProject): ProjNavCacheEntry => {
+    const rev = proj.cproject.rev ?? 0;
+    const hit = lruGet(projCache, proj);
+    if (hit && hit.cp === proj.cproject && hit.cpRev === rev) return hit;
+    const { files, asmFiles, failed } = scanOwnerFiles(proj);
+    const entry: ProjNavCacheEntry = { cp: proj.cproject, cpRev: rev, files, asmFiles };
+    if (failed) {
+      projCache.delete(proj);
+    } else {
+      lruSet(projCache, proj, entry, MAX_PROJ_CACHE_ENTRIES);
+    }
+    return entry;
+  };
+
+  const getProjLdFiles = (proj: MrsProject, entry: ProjNavCacheEntry): string[] => {
+    if (!entry.ldFiles) entry.ldFiles = projectLinkerScripts(proj);
+    return entry.ldFiles;
+  };
+
+  const getLdSymbols = (ldFile: string): Map<string, TextPos> => {
+    const key = foldPathOnPlatform(path.resolve(ldFile));
+    const open = findOpenDoc(ldFile);
+    const hit = lruGet(ldCache, key);
+    if (open) {
+      if (hit && hit.openDoc === open && hit.openVersion === open.version) return hit.symbols;
+      const symbols = indexLinkerScriptSymbolsFromText(open.getText());
+      lruSet(ldCache, key, { openDoc: open, openVersion: open.version, mtimeMs: -1, ctimeMs: -1, size: -1, ino: -1, symbols }, MAX_FILE_INDEX_ENTRIES);
+      return symbols;
+    }
+    try {
+      const st = fs.statSync(ldFile);
+      if (
+        hit &&
+        hit.openVersion === undefined &&
+        hit.mtimeMs === st.mtimeMs &&
+        hit.ctimeMs === st.ctimeMs &&
+        hit.size === st.size &&
+        hit.ino === st.ino
+      ) {
+        return hit.symbols;
+      }
+      const symbols = indexLinkerScriptSymbolsFromText(fs.readFileSync(ldFile, 'utf-8'));
+      lruSet(ldCache, key, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino, symbols }, MAX_FILE_INDEX_ENTRIES);
+      return symbols;
+    } catch {
+      ldCache.delete(key);
+      return new Map();
+    }
+  };
+
+  const getSiblingAsmSymbols = (asmFile: string): Map<string, TextPos[]> => {
+    const key = foldPathOnPlatform(path.resolve(asmFile));
+    const open = findOpenDoc(asmFile);
+    const hit = lruGet(asmCache, key);
+    if (open) {
+      if (hit && hit.openDoc === open && hit.openVersion === open.version) return hit.symbols;
+      const symbols = indexAsmDefinitions(open.getText());
+      lruSet(asmCache, key, { openDoc: open, openVersion: open.version, mtimeMs: -1, ctimeMs: -1, size: -1, ino: -1, symbols }, MAX_FILE_INDEX_ENTRIES);
+      return symbols;
+    }
+    try {
+      const st = fs.statSync(asmFile);
+      if (
+        hit &&
+        hit.openVersion === undefined &&
+        hit.mtimeMs === st.mtimeMs &&
+        hit.ctimeMs === st.ctimeMs &&
+        hit.size === st.size &&
+        hit.ino === st.ino
+      ) {
+        return hit.symbols;
+      }
+      const symbols = indexAsmDefinitions(fs.readFileSync(asmFile, 'utf-8'));
+      lruSet(asmCache, key, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino, symbols }, MAX_FILE_INDEX_ENTRIES);
+      return symbols;
+    } catch {
+      asmCache.delete(key);
+      return new Map();
+    }
+  };
+
+  // invalidate per-project scan caches whenever the project/source set changes
+  // (fall back to onDidChange when a lightweight test stub omits onDidChangeProjects)
+  const storeSub =
+    typeof store.onDidChangeProjects === 'function'
+      ? store.onDidChangeProjects((ev) => {
+          if (!ev || ev.all || !ev.roots?.length) {
+            projCache.clear();
+            return;
+          }
+          const live = new Set(store.all);
+          const dirty = new Set(ev.roots.map((r) => foldPathOnPlatform(path.resolve(r))));
+          for (const p of [...projCache.keys()]) {
+            if (!live.has(p) || dirty.has(foldPathOnPlatform(path.resolve(p.root)))) projCache.delete(p);
+          }
+        })
+      : typeof store.onDidChange === 'function'
+        ? store.onDidChange(() => projCache.clear())
+        : undefined;
+
+  // drop open-document entries when their document closes: they must not pin
+  // the closed document, and the next lookup reads the file from disk
+  const closeSub =
+    typeof vscode.workspace?.onDidCloseTextDocument === 'function'
+      ? vscode.workspace.onDidCloseTextDocument((doc) => {
+          if (doc?.uri?.scheme !== 'file') return;
+          const key = foldPathOnPlatform(path.resolve(doc.uri.fsPath));
+          ldCache.delete(key);
+          asmCache.delete(key);
+        })
+      : undefined;
+
   const provider: vscode.DefinitionProvider = {
     async provideDefinition(document, position, token) {
       if (document.uri.scheme !== 'file') return null;
@@ -144,15 +327,21 @@ export function registerAsmNavigation(store: ProjectStore, ensureWorkspaceInit?:
       }
 
       const fsPath = document.uri.fsPath;
-      const { proj, files, asmFiles } = findOwningProject(store, fsPath);
+      const proj = pickOwningProject(store, fsPath);
+      const nav = proj ? getProjNav(proj) : undefined;
+      const files = nav ? nav.files : new Set<string>();
+      const asmFiles = nav ? nav.asmFiles : [];
 
       if (target.kind === 'include') {
-        const incDirs = proj ? projectIncludeDirs(proj) : [];
+        // evaluated per lookup on purpose: `intellisenseArgs` filters missing
+        // directories via `dropMissing`, and a directory created later fires no
+        // project event (2026-12-11 P3-3 / nit-4)
+        const incDirs = proj && nav ? projectIncludeDirs(proj) : [];
         const resolved = resolveIncludeFile(target.spec, fsPath, incDirs);
         return resolved ? new vscode.Location(vscode.Uri.file(resolved), new vscode.Position(0, 0)) : null;
       }
 
-      const localHits = findLocalAsmDefinitions(document.getText(), target, position.line, position.character);
+      const localHits = findLocalAsmDefinitions(docText, target, position.line, position.character);
       if (target.kind === 'numeric-label') {
         return localHits.map((h) => new vscode.Location(document.uri, new vscode.Position(h.line, h.col)));
       }
@@ -191,10 +380,10 @@ export function registerAsmNavigation(store: ProjectStore, ensureWorkspaceInit?:
         locations.push(new vscode.Location(vscode.Uri.file(r.file), new vscode.Position(r.line, r.col)));
       }
 
-      if (proj) {
-        for (const ld of projectLinkerScripts(proj)) {
-          const hit = findLinkerScriptSymbol(ld, target.name);
-          if (hit) locations.push(new vscode.Location(vscode.Uri.file(hit.file), new vscode.Position(hit.line, hit.col)));
+      if (proj && nav) {
+        for (const ld of getProjLdFiles(proj, nav)) {
+          const hit = getLdSymbols(ld).get(target.name);
+          if (hit) locations.push(new vscode.Location(vscode.Uri.file(ld), new vscode.Position(hit.line, hit.col)));
         }
       }
 
@@ -205,13 +394,10 @@ export function registerAsmNavigation(store: ProjectStore, ensureWorkspaceInit?:
       const curKey = foldPathOnPlatform(path.resolve(fsPath));
       for (const otherAsm of asmFiles) {
         if (foldPathOnPlatform(otherAsm) === curKey) continue;
-        try {
-          const txt = fs.readFileSync(otherAsm, 'utf-8');
-          for (const h of findLocalAsmDefinitions(txt, target, -1)) {
-            locations.push(new vscode.Location(vscode.Uri.file(otherAsm), new vscode.Position(h.line, h.col)));
-          }
-        } catch {
-          // ignore unreadable sibling assembly file
+        const hits = getSiblingAsmSymbols(otherAsm).get(target.name);
+        if (!hits) continue;
+        for (const h of hits) {
+          locations.push(new vscode.Location(vscode.Uri.file(otherAsm), new vscode.Position(h.line, h.col)));
         }
       }
 
@@ -219,5 +405,15 @@ export function registerAsmNavigation(store: ProjectStore, ensureWorkspaceInit?:
     },
   };
 
-  return vscode.languages.registerDefinitionProvider({ language: ASM_LANGUAGE_ID, scheme: 'file' }, provider);
+  const reg = vscode.languages.registerDefinitionProvider({ language: ASM_LANGUAGE_ID, scheme: 'file' }, provider);
+  return {
+    dispose: () => {
+      reg.dispose();
+      storeSub?.dispose();
+      closeSub?.dispose();
+      projCache.clear();
+      ldCache.clear();
+      asmCache.clear();
+    },
+  };
 }

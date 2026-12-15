@@ -139,8 +139,12 @@ const vscodeStub = {
     /** fake watchers so a real ProjectStore can be constructed and driven:
      *  every created watcher is recorded with its handlers for the tests */
     createFileSystemWatcher: (pattern) => {
+      // `base` records the RelativePattern's folder (workspace folder or
+      // linked dir) so a test can pick one specific watcher
+      const base = pattern && typeof pattern === 'object' && pattern.base !== undefined ? pattern.base : '';
       const w = {
         pattern: String(pattern.pattern ?? pattern),
+        base: base && typeof base === 'object' ? String(base.uri ? base.uri.fsPath : base) : String(base),
         handlers: { change: [], create: [], delete: [] },
         onDidChange: (fn) => {
           w.handlers.change.push(fn);
@@ -544,6 +548,76 @@ const last = () => messages[messages.length - 1];
     projWatcher.handlers.delete.forEach((fn) => fn({ fsPath: path.join(projRoot, '.cproject') }));
     check('watch: deleting .cproject drops the zombie from the store', store.get(projRoot) === null || store.get(projRoot) === undefined);
     store.dispose();
+  }
+  {
+    // sup-3 (2026-12-11): a source file appearing in an IMPLICIT linked
+    // folder (a sourceEntries-only link — newer EVT projects keep their
+    // shared folders in the MRS2 model, not in .project linkedResources)
+    // must fire the scoped project event: the linked-dir watcher always
+    // delivered it, but the owner lookup only knew the root + explicit links
+    const evtRoot = inside(ROOT, 'evt-shape/EXAM/PDF');
+    const sharedStartup = inside(ROOT, 'evt-shape/SRC/Startup');
+    const unrelated = inside(ROOT, 'evt-shape/Outside');
+    const wsRoot = inside(ROOT, 'evt-shape');
+    fs.mkdirSync(inside(ROOT, 'evt-shape/EXAM/PDF'), { recursive: true });
+    fs.mkdirSync(sharedStartup, { recursive: true });
+    fs.mkdirSync(unrelated, { recursive: true });
+    fs.writeFileSync(inside(ROOT, 'evt-shape/EXAM/PDF/Pdf.wvproj'), 'Pdf');
+    fs.writeFileSync(
+      inside(ROOT, 'evt-shape/EXAM/PDF/.project'),
+      '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>Pdf</name></projectDescription>'
+    );
+    fs.writeFileSync(
+      inside(ROOT, 'evt-shape/EXAM/PDF/.cproject'),
+      '<?xml version="1.0" encoding="UTF-8"?>\n<cproject>\n<cconfiguration id="c" name="obj" artifactName="${ProjName}">\n<folderInfo>\n<toolChain>\n<sourceEntries>\n<entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/>\n<entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name="Startup"/>\n</sourceEntries>\n</toolChain>\n</folderInfo>\n</cconfiguration>\n</cproject>'
+    );
+    const { ProjectStore } = require('../out/vscode/projects.js');
+    const savedFolders = vscodeStub.workspace.workspaceFolders;
+    vscodeStub.workspace.workspaceFolders = [{ uri: { fsPath: wsRoot }, name: 'evt-shape', index: 0 }];
+    const store = new ProjectStore({
+      subscriptions: [],
+      workspaceState: { get: () => undefined, update: async () => {} },
+      globalState: { get: () => undefined, update: async () => {} },
+    });
+    try {
+      const proj = store.add(evtRoot);
+      const fold = (p) => (process.platform === 'win32' ? path.resolve(String(p)).toLowerCase() : path.resolve(String(p)));
+      const linkW = fakeWatchers.find((w) => fold(w.base) === fold(sharedStartup));
+      const wsW = fakeWatchers.find((w) => w.base === wsRoot && w.pattern.includes('cxx'));
+      const events = [];
+      store.onDidChangeProjects((ev) => events.push(ev));
+      const linkNames = proj ? [...proj.cproject.linkedFolders.keys()] : [];
+      check(
+        'implicit link: the EVT-shaped project resolves its shared folder as an implicit link',
+        linkNames.includes('Startup'),
+        JSON.stringify(linkNames)
+      );
+      check('implicit link: the implicit linked folder gets its own file watcher', !!linkW, `bases=${JSON.stringify(fakeWatchers.map((w) => w.base))}`);
+      // the editor hands extension code its own path spelling (lower-case
+      // drive letter on Windows) — ownership must not depend on it
+      const editorSpelling = (p) => p.replace(/^[A-Z]:/, (d) => d.toLowerCase());
+      if (linkW) {
+        linkW.handlers.create.forEach((fn) => fn({ fsPath: editorSpelling(path.join(sharedStartup, 'new.S')) }));
+      }
+      check(
+        'implicit link: a source file created there fires the scoped project event for its owner',
+        events.length === 1 && JSON.stringify(events[0]) === JSON.stringify({ roots: [evtRoot] }),
+        JSON.stringify(events)
+      );
+      if (linkW) {
+        linkW.handlers.delete.forEach((fn) => fn({ fsPath: path.join(sharedStartup, 'new.S') }));
+      }
+      check('implicit link: a source file deleted there fires it too (project-root spelling)', events.length === 2, JSON.stringify(events));
+      if (wsW) {
+        wsW.handlers.create.forEach((fn) => fn({ fsPath: path.join(unrelated, 'stray.c') }));
+      }
+      check('implicit link: a file outside every project fires no project event', !!wsW && events.length === 2, JSON.stringify(events));
+      // let the scoped tree-dir debounce (400 ms) fire before the store dies
+      await new Promise((r) => setTimeout(r, 460));
+    } finally {
+      store.dispose();
+      vscodeStub.workspace.workspaceFolders = savedFolders;
+    }
   }
 
   // ============ 0.3.0-3: install probe cache + toolchain memo ============

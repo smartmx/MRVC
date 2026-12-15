@@ -230,6 +230,60 @@ check(spPrebuilds.length === 4, 'serialport N-API prebuilds are packaged (win32-
 check([...zip.keys()].some((n) => n === 'extension/mrvc-skills/SKILL.md'), 'mrvc-skills SKILL.md is packaged');
 check([...zip.keys()].some((n) => n === 'extension/mrvc-skills/references/mrvc-mcp.md'), 'mrvc-skills references/mrvc-mcp.md is packaged');
 check([...zip.keys()].some((n) => n === 'extension/mrvc-skills/scripts/mrs2.py'), 'mrvc-skills scripts/mrs2.py is packaged');
+// 8. STATIC PAYLOAD BYTE-EQUALITY (2026-12-10 P3-14; icon + stray-zip check 2026-12-11 nit-1) —
+//    syntaxes, media/*.svg, mrvc-skills (excluding __pycache__ / *.pyc),
+//    resources/icon.png, and LICENSE.txt do not go through esbuild; verify
+//    every static asset matches the repo byte-for-byte and no extra static
+//    entries linger inside the VSIX.
+const staticFiles = [
+  'LICENSE',
+  'resources/icon.png',
+  'syntaxes/qingke-risc-v.tmLanguage',
+  'syntaxes/qingke-risc-v-language-configuration.json',
+  'syntaxes/qingke-objdump-lst.tmLanguage.json',
+  'syntaxes/gnu-ld-map.tmLanguage.json',
+];
+const mediaDir = path.join(root, 'media');
+if (fs.existsSync(mediaDir)) {
+  for (const name of fs.readdirSync(mediaDir)) {
+    if (name.endsWith('.svg')) staticFiles.push('media/' + name);
+  }
+}
+const walkSkills = (abs, rel) => {
+  for (const e of fs.readdirSync(abs, { withFileTypes: true })) {
+    if (e.name === '__pycache__' || e.name.endsWith('.pyc')) continue;
+    const r = rel + '/' + e.name;
+    if (e.isDirectory()) walkSkills(path.join(abs, e.name), r);
+    else staticFiles.push(r);
+  }
+};
+const skillsDir = path.join(root, 'mrvc-skills');
+if (fs.existsSync(skillsDir)) walkSkills(skillsDir, 'mrvc-skills');
+const staticDiffs = [];
+const expectedStaticZip = new Set();
+for (const rel of staticFiles) {
+  // vsce renames the root LICENSE to LICENSE.txt inside the package
+  const zipName = 'extension/' + (rel === 'LICENSE' ? 'LICENSE.txt' : rel);
+  expectedStaticZip.add(zipName);
+  const packaged = file(zipName);
+  const disk = fs.readFileSync(path.join(root, ...rel.split('/')));
+  if (!packaged || !packaged.equals(disk)) staticDiffs.push(rel);
+}
+check(
+  staticDiffs.length === 0,
+  `all ${staticFiles.length} static payload files (syntaxes, media, mrvc-skills, icon, LICENSE) byte-equal repo`,
+  staticDiffs.length ? staticDiffs.join(', ') : undefined
+);
+const extraStaticInZip = [...zip.keys()].filter(
+  (n) =>
+    (/^extension\/(?:syntaxes|media|mrvc-skills)\//.test(n) || n === 'extension/resources/icon.png') &&
+    !expectedStaticZip.has(n)
+);
+check(
+  extraStaticInZip.length === 0,
+  'no extra static payload files in vsix beyond repo syntaxes/media/mrvc-skills/icon',
+  extraStaticInZip.length ? extraStaticInZip.join(', ') : undefined
+);
 // the extension icon must be present AND a real 128x128 PNG (IHDR: bytes
 // 16..20 = width, 20..24 = height, byte 25 = color type 6 = RGBA); the
 // length guard covers the WHOLE IHDR read so a truncated 9..25-byte file

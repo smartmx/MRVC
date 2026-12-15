@@ -21,7 +21,7 @@ export async function renameProjectCmd(store: ProjectStore, node?: TreeNode): Pr
     prompt: t('renameProjectTitle', oldName),
     value: oldName,
     placeHolder: t('newProjectName'),
-    validateInput: (v) => (!v || /[\\/:*?"<>|\s&;=$`']/.test(v) ? t('invalidProjectName') : undefined),
+    validateInput: (v) => (!v || /[\\/:*?"<>|\s&;=$`']/.test(v) ? t('invalidRenameProjectName') : undefined),
   });
   if (!name || name === oldName) return;
   try {

@@ -106,10 +106,39 @@ export interface CreateProjectResult {
   projectRoot: string;
   /** display name renameProject actually applied */
   finalName: string;
-  /** set when the final rename failed midway (locked files etc.) — the
-   *  project is created and usable under `finalName`, and the pre-rename
-   *  state (launches, .project, markers, .template) has been restored */
+  /** artifact type actually written into .cproject ('lib' only when the
+   *  static-library flip succeeded; falls back to 'exe' with `warning` when
+   *  .cproject could not be rewritten) */
+  artifactType: 'exe' | 'lib';
+  /** set when static-lib conversion or final rename failed — the project is
+   *  created and usable under `finalName` / `artifactType` */
   warning?: string;
+}
+
+/** Windows strips trailing dots/spaces from path segments and reserves DOS
+ *  device names: Node checks/creates literal "Blink." while PowerShell's
+ *  Expand-Archive normalizes it to existing "Blink", overwriting user files
+ *  (2026-12-09 review P1-1). Exported so the wizard shares the exact rule. */
+export function isUnsafeWinSegment(seg: string): boolean {
+  return /^\.+$/.test(seg) || /[. ]$/.test(seg) || /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(seg);
+}
+
+/** Shared project-name predicate used by both core creation and the VS Code
+ *  New Project wizard (first-step validation parity, P3-1). */
+export function isValidProjectName(raw: string): boolean {
+  const name = raw.trim();
+  return !!name && !/[\\/:*?"<>|\s]/.test(name) && !/[$`'"&;=]/.test(name) && !isUnsafeWinSegment(name);
+}
+
+function findUnsafeWinParentSegment(parentDir: string): string | undefined {
+  let rest = parentDir;
+  if (/^[A-Za-z]:/.test(rest)) rest = rest.slice(2);
+  else if (/^(?:\\\\|\/\/)/.test(rest)) rest = rest.replace(/^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/, '');
+  for (const seg of rest.split(/[\\/]+/)) {
+    if (!seg || seg === '.' || seg === '..') continue;
+    if (isUnsafeWinSegment(seg)) return seg;
+  }
+  return undefined;
 }
 
 /**
@@ -133,7 +162,9 @@ export function normalizeParentDirInput(raw: string): string {
   // separator and be mistaken for a cancelled pick — keep the root itself
   if (v && /^[\\/]+$/.test(v)) return path.parse(v).root;
   if (v && path.parse(v).root === v) return v;
-  return v.replace(/[\\/]+$/, '');
+  const cleaned = v.replace(/[\\/]+$/, '').trim();
+  if (/^[A-Za-z]:$/.test(cleaned)) return cleaned + '\\';
+  return cleaned;
 }
 
 /**
@@ -174,11 +205,20 @@ export function createProjectFromTemplate(template: TemplateChip, opts: CreatePr
   // later (artifactName defaults to ${ProjName}), so the rename inside the
   // template flow must reject them HERE — the wizard alone is not a guard
   // for programmatic callers. Whitespace too — renameProject rejects it, and
-  // letting a spaced name through would fail creation halfway.
-  if (!name || /[\\/:*?"<>|\s]/.test(name) || /[$`'"&;=]/.test(name)) {
+  // letting a spaced name through would fail creation halfway. Trailing dots,
+  // pure-dot names and DOS reserved device names are refused so Win32 path
+  // normalization in Expand-Archive can never alias an existing folder.
+  if (!isValidProjectName(name)) {
     throw new Error(`Invalid project name "${opts.projectName}"`);
   }
-  const parent = path.resolve(opts.parentDir);
+  const rawParent = opts.parentDir.trim();
+  if (process.platform === 'win32') {
+    const badSeg = findUnsafeWinParentSegment(rawParent);
+    if (badSeg) {
+      throw new Error(`Invalid parent directory "${opts.parentDir}" (unsafe Windows path segment "${badSeg}")`);
+    }
+  }
+  const parent = path.resolve(rawParent);
   const projectRoot = path.resolve(parent, name);
   // containment: the name is user input — prove the target stays inside
   // the chosen parent folder before touching the disk. path.relative is
@@ -260,13 +300,31 @@ export function createProjectFromTemplate(template: TemplateChip, opts: CreatePr
   // steps. Artifact extension flips to CDT's static-lib default "a".
   // Non-fatal: the project is created and usable either way, and the
   // properties page (Build Artifact) can switch the type later.
+  let actualArtifactType: 'exe' | 'lib' = 'exe';
+  let libWarning: string | undefined;
   if (opts.artifactType === 'lib') {
+    let cp: Cproject;
     try {
-      const cp = Cproject.load(projectRoot);
+      cp = Cproject.load(projectRoot);
+    } catch (e) {
+      // missing or unparsable .cproject means there is NO usable executable
+      // project on disk either — clean up the partial folder and fail clearly
+      // rather than falsely claiming "kept as executable" (2026-12-10 P3-3)
+      try {
+        fs.rmSync(projectRoot, { recursive: true, force: true });
+      } catch {
+        // keep the partial dir rather than masking the load error
+      }
+      throw new Error(`Template is not a valid MRS project (.cproject unreadable: ${e instanceof Error ? e.message : String(e)})`);
+    }
+    try {
       cp.setBuildIdentity({ artifactType: 'staticLib', artifactExtension: 'a' });
       cp.save();
-    } catch {
-      // keep the template's exe build setup rather than failing creation
+      actualArtifactType = 'lib';
+    } catch (e) {
+      // .cproject loaded cleanly as an executable project, but flipping it to
+      // staticLib failed — keep the valid exe project and report actual type
+      libWarning = `static-library conversion failed (${e instanceof Error ? e.message : String(e)}) — project was kept as executable ("exe")`;
     }
   }
 
@@ -414,14 +472,18 @@ export function createProjectFromTemplate(template: TemplateChip, opts: CreatePr
           // best effort — the warning below still reports the failure
         }
       }
+      const renameWarn = `project rename failed (${e instanceof Error ? e.message : String(e)}) — files were restored to the pre-rename state; the project is created as "${actual}" instead of "${name}"`;
       return {
         projectRoot,
         finalName: actual,
-        warning: `project rename failed (${e instanceof Error ? e.message : String(e)}) — files were restored to the pre-rename state; the project is created as "${actual}" instead of "${name}"`,
+        artifactType: actualArtifactType,
+        warning: libWarning ? `${libWarning}; ${renameWarn}` : renameWarn,
       };
     }
   }
-  return { projectRoot, finalName: name };
+  return libWarning
+    ? { projectRoot, finalName: name, artifactType: actualArtifactType, warning: libWarning }
+    : { projectRoot, finalName: name, artifactType: actualArtifactType };
 }
 
 /** the template's .project display name (undefined when unparsable) */

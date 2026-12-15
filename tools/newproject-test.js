@@ -13,7 +13,7 @@ const check = (name, cond) => {
   if (!cond) failures++;
 };
 
-const { sdkRoot, scanTemplates, createProjectFromTemplate, normalizeParentDirInput, extractZipArchivePosix, isInsideParent } = require('../out/core/newProject.js');
+const { sdkRoot, scanTemplates, createProjectFromTemplate, isValidProjectName, isUnsafeWinSegment, normalizeParentDirInput, extractZipArchivePosix, isInsideParent } = require('../out/core/newProject.js');
 const { chipDbRoot } = require('../out/core/chipdb.js');
 const { Cproject } = require('../out/core/cproject.js');
 const { scanSources } = require('../out/core/scan.js');
@@ -456,6 +456,76 @@ check('contain: the bare parent marker is outside', isInsideParent(WS, path.join
       brokenMsg = e instanceof Error ? e.message : String(e);
     }
     check(`posix extract: a broken zip fails loudly (${JSON.stringify(brokenMsg.slice(0, 40))})`, brokenMsg.includes('unzip failed'));
+  }
+}
+
+// ---- P3-1 / P3-9 (2026-12-10): shared project-name validation parity +
+// trailing-space parentDir normalization (no literal trailing-space dirs) ----
+{
+  check('name predicate: rejects trailing dot, pure dots, and DOS reserved names', !isValidProjectName('Blink.') && !isValidProjectName('...') && !isValidProjectName('CON') && !isValidProjectName('NUL.txt') && !isValidProjectName('aux'));
+  check('name predicate: accepts normal project names', isValidProjectName('Blink') && isValidProjectName('my_app-1.2'));
+  check('isUnsafeWinSegment: flags trailing space and trailing dot', isUnsafeWinSegment('Blink ') && isUnsafeWinSegment('Blink.'));
+  // core creation refuses unsafe names BEFORE touching an existing sibling
+  // whose .project matches a template entry name
+  const blinkDir = path.join(WS, 'Blink');
+  fs.mkdirSync(blinkDir, { recursive: true });
+  const sentinelProject = path.join(blinkDir, '.project');
+  fs.writeFileSync(sentinelProject, 'SENTINEL_PROJECT_DO_NOT_OVERWRITE', 'utf-8');
+  for (const bad of ['Blink.', '...', 'CON', 'NUL.txt', 'AUX']) {
+    let err = '';
+    try {
+      createProjectFromTemplate(rct, { projectName: bad, parentDir: WS, artifactType: 'exe' });
+    } catch (e) {
+      err = String(e.message || e);
+    }
+    check(`create: unsafe name "${bad}" refused`, err.includes('Invalid project name'));
+  }
+  check('create: existing Blink/.project sentinel untouched after unsafe-name attempts', fs.readFileSync(sentinelProject, 'utf-8') === 'SENTINEL_PROJECT_DO_NOT_OVERWRITE');
+  // P3-9: normalizeParentDirInput strips trailing separators AND trailing space
+  check('normalizeParentDirInput: strips trailing space before slash', normalizeParentDirInput('C:\\work\\Blink \\') === 'C:\\work\\Blink');
+  check('normalizeParentDirInput: drive root with stray space + slash keeps backslash', normalizeParentDirInput('C: \\') === 'C:\\');
+  if (process.platform === 'win32') {
+    let spErr = '';
+    try {
+      createProjectFromTemplate(rct, { projectName: 'Child', parentDir: path.join(WS, 'Blink ') + '\\', artifactType: 'exe' });
+    } catch (e) {
+      spErr = String(e.message || e);
+    }
+    check('create P3-9: Windows parentDir with trailing-space segment before slash is refused', spErr.includes('Invalid parent directory'));
+    const trimTarget = path.join(WS, 'TrimTarget');
+    fs.mkdirSync(trimTarget, { recursive: true });
+    const trimCreated = createProjectFromTemplate(rct, { projectName: 'TrimChild', parentDir: trimTarget + ' ', artifactType: 'exe' });
+    check(
+      'create P3-9: parentDir with trailing whitespace trims consistently (no literal space dir)',
+      path.resolve(trimCreated.projectRoot) === path.resolve(trimTarget, 'TrimChild') && fs.existsSync(path.join(trimTarget, 'TrimChild', '.project'))
+    );
+  }
+  // P3-3: when Cproject.load succeeds (valid exe project) but saving the
+  // staticLib flip fails (e.g. transient EPERM), creation keeps the usable exe
+  // project, reports actual artifactType='exe' + warning, and remains loadable
+  {
+    const origSave = Cproject.prototype.save;
+    let threwOnce = false;
+    Cproject.prototype.save = function () {
+      if (!threwOnce) {
+        threwOnce = true;
+        throw new Error('EPERM: simulated transient lock');
+      }
+      return origSave.call(this);
+    };
+    let libFailRes;
+    try {
+      libFailRes = createProjectFromTemplate(rct, { projectName: 'LibSaveFail', parentDir: WS, artifactType: 'lib' });
+    } finally {
+      Cproject.prototype.save = origSave;
+    }
+    const loadedExe = Cproject.load(libFailRes.projectRoot);
+    check(
+      'create P3-3: loadable project with failed lib save keeps usable exe, reports artifactType="exe" + warning',
+      libFailRes.artifactType === 'exe' &&
+        /static-library conversion failed/i.test(String(libFailRes.warning || '')) &&
+        loadedExe.artifactType === 'exe'
+    );
   }
 }
 

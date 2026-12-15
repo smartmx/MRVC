@@ -42,13 +42,14 @@ import { MacroBatchPage } from './vscode/macroBatch';
 import { comTransmitCmd, hexBinToolCmd, ispToolCmd, touchkeyToolCmd, uiDesignerCmd, wchToolKitCmd } from './vscode/mrsTools';
 import { MRS_TOOL_CONTEXT_KEYS, mrsToolAvailability } from './core/mrsTools';
 import { openWithMrsCmd } from './vscode/openMrs';
-import { mrsValidateCmd, mrsValidateAllCmd, buildWithMrsCmd } from './vscode/mrsValidate';
+import { mrsValidateCmd, mrsValidateAllCmd, buildWithMrsCmd, consumeMrsBuildFinished } from './vscode/mrsValidate';
 import { initSdiMonitor, sdiPrintMonitorCmd, sdiPrintStopCmd } from './vscode/sdiMonitor';
 import { onSdiPrintfStatusChanged } from './core/sdiState';
 import { notePowerOutputRail, onPowerOutputRailChanged, powerOutputRail } from './core/powerState';
-import { ensureIntellisenseConfig, applyCacheOverrides, resolveProjectForFile, switchContext, maybePromptCppTools } from './vscode/intellisense';
+import { ensureIntellisenseConfigAsync, IntellisenseCache, IntellisensePassRunner, IntellisenseResult, applyCacheOverrides, resolveProjectForFile, switchContext, maybePromptCppTools } from './vscode/intellisense';
 import { applyAsmAssociations } from './vscode/asmAssociations';
 import { registerAsmNavigation } from './vscode/asmNavigation';
+import { registerAsmInactiveRegions } from './vscode/asmInactive';
 import { addProjectToSolutionCmd, addProjectsByBatchCmd, setBuildOrderCmd, closeSolutionCmd, modifySolutionToolchainCmd, recoverSolutionPath } from './vscode/solutionLife';
 import { generateCMakeListCmd, exportAsCMakeCmd } from './vscode/cmakeExport';
 import { exportMcpServerCmd } from './vscode/mcpExport';
@@ -232,6 +233,34 @@ function startExtension(context: vscode.ExtensionContext): void {
   // the SDI Printf row reflects MRVC's own last write (no hardware read-back
   // exists); refresh the Info view as soon as a download pass changes it
   context.subscriptions.push(onSdiPrintfStatusChanged(() => info.refresh()));
+  let intellisenseTimer: NodeJS.Timeout | undefined;
+  const intellisenseCache = new IntellisenseCache();
+  const failedIntellisenseRoots = new Set<string>();
+  let lastIntellisenseGlobalError = false;
+  const recordIntellisenseResult = (r: { failedProjectRoots?: string[]; error?: string }): void => {
+    if (r.failedProjectRoots !== undefined) {
+      failedIntellisenseRoots.clear();
+      for (const k of r.failedProjectRoots) failedIntellisenseRoots.add(k);
+      lastIntellisenseGlobalError = false;
+    } else if (r.error) {
+      // outer catch (e.g. transient EPERM on cc dir): preserve any known failed
+      // project roots and flag global error so a later build can self-heal (P3-5)
+      lastIntellisenseGlobalError = true;
+    }
+  };
+  // generation tracking lives in IntellisensePassRunner: a pass superseded by
+  // a newer refresh request never writes disk, and the manual Update
+  // IntelliSense command waits for the successor's outcome through it
+  // instead of returning without a message (2026-12-11 C-P3-2)
+  const intellisensePasses = new IntellisensePassRunner(
+    (isCancelled) => ensureIntellisenseConfigAsync(store, { cache: intellisenseCache, isCancelled }),
+    (r) => {
+      recordIntellisenseResult(r);
+      reportIntellisenseError(r.error);
+      refreshActiveContextAfterEnsure();
+    }
+  );
+  const runIntellisensePass = (): Promise<IntellisenseResult> => intellisensePasses.run();
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('mrvc')) {
@@ -239,6 +268,20 @@ function startExtension(context: vscode.ExtensionContext): void {
         // key input changing — drop the per-project memos, refresh the view
         store.expireToolchainMemos();
         info.refresh();
+        // toolchain / install changes alter compilerPath and -isystem paths —
+        // clear the per-project IntelliSense cache and schedule a debounced
+        // rebuild so cpptools stays in sync with builds (P3-6 / Batch 3)
+        if (
+          e.affectsConfiguration('mrvc.mrs2InstallPath') ||
+          e.affectsConfiguration('mrvc.mrs3InstallPath') ||
+          e.affectsConfiguration('mrvc.toolchainOnlyPath') ||
+          e.affectsConfiguration('mrvc.mrsVersion') ||
+          e.affectsConfiguration('mrvc.customToolchains') ||
+          e.affectsConfiguration('mrvc.toolchain')
+        ) {
+          intellisenseCache.clear();
+          scheduleIntellisenseRebuild(500);
+        }
       }
     })
   );
@@ -261,7 +304,10 @@ function startExtension(context: vscode.ExtensionContext): void {
         // project roots are only known now — a fresh workspace has no
         // restored state, so the activation-time pass had nothing to gate on
         applyAsmAssociationsSafe();
-        reportIntellisenseError(ensureIntellisenseConfig(store).error);
+        // time-sliced async build + per-project cache (Batch 3): keeps UI /
+        // F12 responsive while scanning large EVT trees, and keeps _active.json
+        // aligned with the restored active editor (P3-12)
+        await runIntellisensePass();
         // the databases are only half of code navigation — make sure the
         // extension that consumes them is present and new enough
         maybePromptCppTools(context, store);
@@ -296,6 +342,16 @@ function startExtension(context: vscode.ExtensionContext): void {
     })
   );
 
+  // Dim inactive conditional-compilation branches in .s/.S (0.4.0): the
+  // #if/#ifdef/#elif/#else chains are evaluated against the owning project's
+  // assembler -D/-U plus in-file #defines and the branches that are
+  // definitely NOT selected get a lowered-opacity decoration. Honours the
+  // 0.2.8 lazy-init contract by NOT running a synchronous full-workspace
+  // discovery when the store is empty (avoids multi-second SMB stalls on
+  // opening a `.S` file — 2026-12-10 P3-10 / B-P3-1); once projects load,
+  // store.onDidChange paints all open assembly editors automatically.
+  context.subscriptions.push(registerAsmInactiveRegions(store));
+
   // IntelliSense context switch: selecting a (different) project in the tree
   // copies that project's compile_commands database over the active one —
   // cpptools re-parses with the project's own macros/includes (the MRS2
@@ -307,39 +363,78 @@ function startExtension(context: vscode.ExtensionContext): void {
   // database was regenerated with new parameters.
   let ctxProject: { key: string; root: string; projectName: string } | undefined;
   let ctxTimer: NodeJS.Timeout | undefined;
+  let editorCtxTimer: NodeJS.Timeout | undefined;
   // opening a source file ALSO switches the context to its owning project
   // (MRS2's resolveEditorChanged model) — so the file's macros/includes are
-  // always the ones of the project being worked on
+  // always the ones of the project being worked on. Shared files (e.g. EVT's
+  // linked SRC/StdPeriphDriver/*.c) prefer the current context / active
+  // project so F12-jumping into a shared driver never flips _active.json back
+  // to store.all[0] and thrashes cpptools; genuine cross-project switches are
+  // debounced (250ms) so fast tab cycling does not spam _active.json writes.
+  // Events that do not resolve to any MRS project (e.g. README/Output panel)
+  // leave any pending project switch intact (P3-7).
   const switchToFile = (fsPath: string | undefined): void => {
     if (!fsPath || !vscode.workspace.workspaceFolders?.length) return;
-    const owner = store.all.find((p) => {
-      try {
-        return !!p.logicPathOf(fsPath);
-      } catch {
-        return false;
-      }
-    });
+    const owners = store.all.map((p) => ({
+      root: p.root,
+      projectName: p.projectName,
+      isOwner: (f: string) => {
+        try {
+          return !!p.logicPathOf(f);
+        } catch {
+          return false;
+        }
+      },
+    }));
+    const owner = resolveProjectForFile(owners, fsPath, ctxProject?.root ?? store.active?.root);
     if (!owner) return;
+    if (editorCtxTimer) {
+      clearTimeout(editorCtxTimer);
+      editorCtxTimer = undefined;
+    }
+    // cancel any pending 500ms tree-selection timer so an older tree click
+    // never overwrites this newer editor switch (2026-12-10 P3-7)
+    if (ctxTimer) {
+      clearTimeout(ctxTimer);
+      ctxTimer = undefined;
+    }
     const key = foldPathOnPlatform(owner.root);
     if (ctxProject?.key === key) return;
-    ctxProject = { key, root: owner.root, projectName: owner.projectName };
-    switchContext(vscode.workspace.workspaceFolders[0].uri.fsPath, owner.root, owner.projectName);
+    const wsRoot = vscode.workspace.workspaceFolders[0].uri.fsPath;
+    editorCtxTimer = setTimeout(() => {
+      editorCtxTimer = undefined;
+      ctxProject = { key, root: owner.root, projectName: owner.projectName };
+      switchContext(wsRoot, owner.root, owner.projectName);
+    }, 250);
   };
   context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor((ed) => switchToFile(ed?.document.uri.fsPath)));
   treeView.onDidChangeSelection((e) => {
     if (ctxTimer) clearTimeout(ctxTimer);
+    const selNow = e.selection[0] as unknown as { project?: { root?: string; projectName?: string } } | undefined;
+    const projNow = selNow?.project;
+    if (projNow?.root && projNow.projectName) {
+      // clicking a project row ACTIVATES it immediately (0.3.0 user request;
+      // 2026-12-10 recheck R-nit-3): decoupling setActive from the 500ms
+      // IntelliSense context timer guarantees an editor switch within 500ms
+      // only cancels the _active.json swap without dropping the activation.
+      const keyNow = foldPathOnPlatform(projNow.root);
+      const active = store.active;
+      if (!active || foldPathOnPlatform(active.root) !== keyNow) {
+        store.setActive(projNow as MrsProject);
+      }
+      // only cancel a pending editor context switch when the tree selection
+      // actually targets a project row (solution/empty nodes keep the context)
+      if (editorCtxTimer) {
+        clearTimeout(editorCtxTimer);
+        editorCtxTimer = undefined;
+      }
+    }
     ctxTimer = setTimeout(() => {
+      ctxTimer = undefined;
       const sel = e.selection[0] as unknown as { project?: { root?: string; projectName?: string } } | undefined;
       const proj = sel?.project;
       if (!proj?.root || !proj.projectName) return;
       const key = foldPathOnPlatform(proj.root);
-      // clicking a project row ACTIVATES it (0.3.0 user request): the Info
-      // view and every store.active consumer follow immediately — build/
-      // flash were already per-node, this makes "selected" mean "active".
-      const active = store.active;
-      if (!active || foldPathOnPlatform(active.root) !== key) {
-        store.setActive(proj as MrsProject);
-      }
       if (ctxProject?.key === key) return;
       ctxProject = { key, root: proj.root, projectName: proj.projectName };
       switchContext(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '', proj.root, proj.projectName);
@@ -399,29 +494,75 @@ function startExtension(context: vscode.ExtensionContext): void {
   refreshContext();
 
   // IntelliSense config: rebuild (hash-gated, so no-op when nothing
-  // config-related changed) whenever the store settles — covers property
-  // Apply, Exclude toggles, project add/remove, refresh
-  let intellisenseTimer: NodeJS.Timeout | undefined;
-  store.onDidChange(() => {
-    if (intellisenseTimer) clearTimeout(intellisenseTimer);
-    intellisenseTimer = setTimeout(() => {
-      reportIntellisenseError(ensureIntellisenseConfig(store).error);
-      // a config change regenerates the context project's database — refresh
-      // the _active.json slot with it so the current context picks up the new
-      // parameters (switchContext is content-gated: no-op when unchanged).
-      // A removed project just clears the context.
-      const ctx = ctxProject;
-      if (ctx) {
-        const still = store.all.find((p) => foldPathOnPlatform(p.root) === ctx.key);
-        const folder = vscode.workspace.workspaceFolders?.[0];
-        if (still && folder) {
-          switchContext(folder.uri.fsPath, still.root, still.projectName);
-        } else if (!still) {
-          ctxProject = undefined;
-        }
+  // config-related changed) whenever the project set, project config,
+  // toolchain settings, or compilable source set changes — NOT on pure
+  // active-project selection switches (setActive only swaps _active.json).
+  function refreshActiveContextAfterEnsure(): void {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    if (!folder) return;
+    const ctx = ctxProject;
+    if (ctx) {
+      const still = store.all.find((p) => foldPathOnPlatform(p.root) === ctx.key);
+      if (still) {
+        switchContext(folder.uri.fsPath, still.root, still.projectName);
+        return;
       }
-    }, 1000);
-  });
+      ctxProject = undefined;
+    }
+    // when ctxProject is not yet set (e.g. cold restart with an open editor or
+    // before any tree/tab switch), resolve the active editor's owner (fallback
+    // to store.active) so _active.json picks up new toolchain/define parameters
+    // immediately (2026-12-10 P3-6)
+    const activePath = vscode.window.activeTextEditor?.document.uri.fsPath;
+    if (activePath) {
+      const owners = store.all.map((p) => ({
+        root: p.root,
+        projectName: p.projectName,
+        isOwner: (f: string) => {
+          try {
+            return !!p.logicPathOf(f);
+          } catch {
+            return false;
+          }
+        },
+      }));
+      const owner = resolveProjectForFile(owners, activePath, store.active?.root);
+      if (owner) {
+        switchContext(folder.uri.fsPath, owner.root, owner.projectName);
+        return;
+      }
+    }
+    if (store.active) {
+      switchContext(folder.uri.fsPath, store.active.root, store.active.projectName);
+    }
+  }
+  function scheduleIntellisenseRebuild(delay = 1000): void {
+    if (intellisenseTimer) clearTimeout(intellisenseTimer);
+    // cancel any in-flight time-sliced pass immediately so it never writes
+    // stale results after this newer invalidation arrived
+    intellisensePasses.invalidate();
+    intellisenseTimer = setTimeout(() => {
+      intellisenseTimer = undefined;
+      void runIntellisensePass();
+    }, delay);
+  }
+  context.subscriptions.push(
+    store.onDidChangeProjects((ev) => {
+      if (!ev || ev.all || !ev.roots?.length) intellisenseCache.clear();
+      else intellisenseCache.invalidate(ev.roots);
+      scheduleIntellisenseRebuild(1000);
+    }),
+    {
+      dispose: () => {
+        // a manual update still waiting for a successor pass resolves cancelled
+        intellisensePasses.dispose();
+        intellisenseCache.clear();
+        if (ctxTimer) clearTimeout(ctxTimer);
+        if (editorCtxTimer) clearTimeout(editorCtxTimer);
+        if (intellisenseTimer) clearTimeout(intellisenseTimer);
+      },
+    }
+  );
 
   // a solution workspace (generated when a .wvsln was opened) reloads its
   // solution on activation — the persisted "explicitly opened this solution"
@@ -582,8 +723,18 @@ function startExtension(context: vscode.ExtensionContext): void {
   reg('mrvc.changeLinkedFolder', (item?: unknown) => changeLinkedFolderPathCmd(store, item as { linkedName?: string; project?: MrsProject } | undefined));
   reg('mrvc.openMrsTerminal', () => openMrsTerminal(store));
   reg('mrvc.revealProducts', () => revealProducts(store));
-  reg('mrvc.updateIntellisense', () => {
-    const r = ensureIntellisenseConfig(store);
+  reg('mrvc.updateIntellisense', async () => {
+    if (intellisenseTimer) {
+      clearTimeout(intellisenseTimer);
+      intellisenseTimer = undefined;
+    }
+    // manual Update IntelliSense always forces a fresh full scan; when this
+    // pass is superseded by a newer invalidation (its debounced rebuild is
+    // already scheduled or running) the runner hands back THAT pass's outcome
+    // — returning on `cancelled` left the command without any message (C-P3-2)
+    intellisenseCache.clear();
+    const r = await intellisensePasses.run(true);
+    if (r.cancelled) return;
     if (r.error) {
       vscode.window.showErrorMessage(t('intellisenseFail', r.error ?? ''));
     } else {
@@ -885,21 +1036,44 @@ function startExtension(context: vscode.ExtensionContext): void {
   );
   context.subscriptions.push(
     vscode.tasks.onDidEndTaskProcess((e) => {
-      const t = e.execution.task.definition.type;
-      if (!isTreeHeavyTask(t)) return;
-      const root = e.execution.task.definition.root as string | undefined;
-      if (root) dirtyRoots.add(root);
-      if (buildTasksActive > 0 && --buildTasksActive === 0) {
-        store.resumeTreeRefresh();
-        if (!store.isTreeRefreshSuspended()) {
-          for (const r of dirtyRoots) {
-            const p = store.all.find((x) => ProjectStore.key(x.root) === ProjectStore.key(r));
-            if (p) store.noteTreeDirs(p.buildDir);
+      const def = e.execution.task.definition as { type?: string; task?: string; root?: string };
+      const t = def.type ?? '';
+      const root = def.root;
+      if (isTreeHeavyTask(t)) {
+        if (root) dirtyRoots.add(root);
+        if (buildTasksActive > 0 && --buildTasksActive === 0) {
+          store.resumeTreeRefresh();
+          if (!store.isTreeRefreshSuspended()) {
+            for (const r of dirtyRoots) {
+              const p = store.all.find((x) => ProjectStore.key(x.root) === ProjectStore.key(r));
+              if (p) store.noteTreeDirs(p.buildDir);
+            }
           }
+          dirtyRoots.clear();
         }
-        dirtyRoots.clear();
       }
-      reportIntellisenseError(ensureIntellisenseConfig(store).error);
+      // self-heal degraded workspaces (2026-12-10 P3-5 / P3-11): trigger after
+      // a SUCCEEDED build (MRVC build exitCode === 0, or Build/Rebuild With MRS
+      // with exitCode === 0 OR Build Finished recorded before the 1.5 s kill
+      // left exitCode === undefined) AND only when either a global ensure error
+      // occurred or the finished task targeted a failed project (or build-all).
+      const isMrvcBuild = t === 'mrvc-build' || t === 'mrvc-build-all' || t === 'mrvc-compile-file';
+      const isMrsBuild = t === 'mrvc-mrs-validate' && (def.task === 'build' || def.task === 'rebuild');
+      const mrsFinished = isMrsBuild && !!root ? consumeMrsBuildFinished(root) : false;
+      const buildSucceeded =
+        (isMrvcBuild && e.exitCode === 0) ||
+        (isMrsBuild && (e.exitCode === 0 || (e.exitCode === undefined && mrsFinished)));
+      if (buildSucceeded) {
+        const shouldHeal =
+          lastIntellisenseGlobalError ||
+          (failedIntellisenseRoots.size > 0 &&
+            (t === 'mrvc-build-all' || (!!root && failedIntellisenseRoots.has(foldPathOnPlatform(path.resolve(root))))));
+        if (shouldHeal) {
+          if (lastIntellisenseGlobalError || t === 'mrvc-build-all') intellisenseCache.clear();
+          else if (root) intellisenseCache.invalidate([root]);
+          scheduleIntellisenseRebuild(500);
+        }
+      }
     })
   );
 

@@ -241,6 +241,71 @@ export function findLocalAsmDefinitions(
   return hits;
 }
 
+/**
+ * Single-pass index of ALL named label, `.equ`/`.set`/`.equiv`/`.eqv`, and
+ * `#define` definitions in an assembly document (Batch 3 perf): lets
+ * `asmNavigation` cache sibling `.s`/`.S` symbol tables per `(mtime, size)` /
+ * open-doc version and answer F12 in O(1) instead of re-reading and scanning
+ * every sibling file on every hover/F12.
+ */
+export function indexAsmDefinitions(docText: string): Map<string, TextPos[]> {
+  const index = new Map<string, TextPos[]>();
+  const lines = docText.split(/\r?\n/);
+  const labelRe = /^[ \t]*([A-Za-z0-9_$.]+):(?!:)/;
+  const equRe = /^[ \t]*\.(?:equ|set|equiv|eqv)[ \t]+([A-Za-z0-9_$.]+)(?=$|[^A-Za-z0-9_$])/;
+  const defRe = /^[ \t]*#[ \t]*define[ \t]+([A-Za-z0-9_$.]+)(?=$|[^A-Za-z0-9_$])/;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const m = labelRe.exec(line) || equRe.exec(line) || defRe.exec(line);
+    if (!m) continue;
+    const name = m[1];
+    if (/^[0-9]+$/.test(name)) continue; // numeric labels are local-only
+    const col = (m.index ?? 0) + m[0].lastIndexOf(name);
+    let list = index.get(name);
+    if (!list) {
+      list = [];
+      index.set(name, list);
+    }
+    list.push({ line: i, col });
+  }
+  return index;
+}
+
+/**
+ * Single-pass index of symbol assignments (`sym = ...`, `PROVIDE(sym = .)`,
+ * `PROVIDE_HIDDEN(...)`) in a GNU ld script's text (Batch 3 perf). Block
+ * comments are blanked preserving newlines; keeps the first occurrence per
+ * symbol name to match `findLinkerScriptSymbol`.
+ */
+export function indexLinkerScriptSymbolsFromText(raw: string): Map<string, TextPos> {
+  const index = new Map<string, TextPos>();
+  const clean = raw.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '));
+  const lines = clean.split(/\r?\n/);
+  const re = /(?:\bPROVIDE(?:_HIDDEN)?[ \t]*\([ \t]*|^[ \t]*)([A-Za-z0-9_$.]+)[ \t]*=(?!=)/g;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(line)) !== null) {
+      const name = m[1];
+      if (!index.has(name)) {
+        const col = m.index + m[0].lastIndexOf(name);
+        index.set(name, { line: i, col: Math.max(0, col) });
+      }
+    }
+  }
+  return index;
+}
+
+/** Read and index a GNU ld script file; returns an empty map if unreadable. */
+export function indexLinkerScriptSymbols(ldFile: string): Map<string, TextPos> {
+  try {
+    return indexLinkerScriptSymbolsFromText(fs.readFileSync(ldFile, 'utf-8'));
+  } catch {
+    return new Map();
+  }
+}
+
 /** Locate symbol assignments (`sym = ...` / `PROVIDE(sym = .)` /
  * `PROVIDE_HIDDEN(...)`) in a GNU ld script. Block comments are blanked
  * first (newlines preserved so line numbers stay true). */
