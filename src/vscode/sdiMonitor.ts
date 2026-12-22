@@ -17,7 +17,9 @@
 import * as vscode from 'vscode';
 import { listWchLinkSerialPorts, resolveSerialPortModule, SerialPortLike, SerialportModule } from '../core/serial';
 import { resetSdiPrintfStatus } from '../core/sdiState';
+import { enumerateWchLinks, isMultiLinkEffective, isTransientIndexDeviceId, readWchLinkBinding, resolveTargetWchLink } from '../core/wlinkDevices';
 import { t } from '../core/i18n';
+import { getInstall, ProjectStore } from './projects';
 
 /** the one live monitor terminal (a second start replaces it) */
 let terminal: vscode.Terminal | undefined;
@@ -113,7 +115,7 @@ export function initSdiMonitor(context: vscode.ExtensionContext): void {
 }
 
 /** start (or focus) the SDI PRINT monitor terminal */
-export async function sdiPrintMonitorCmd(): Promise<void> {
+export async function sdiPrintMonitorCmd(store?: ProjectStore): Promise<void> {
   // ONE start at a time (round16 P3 #63): the terminal guard below is
   // separated from the terminal creation by awaits (port enumeration, the
   // multi-link quick pick). A second invocation in that window used to pass
@@ -144,6 +146,57 @@ export async function sdiPrintMonitorCmd(): Promise<void> {
     const cfg = vscode.workspace.getConfiguration('mrvc');
     let portPath = cfg.get<string>('sdiPrint.port', '').trim();
     let label = portPath;
+    // Multi-WCH-Link auto-pairing (0.4.1): when mrvc.sdiPrint.port is empty and
+    // multi-device mode is active (requires full MRS IDE), auto-select the
+    // paired MI_01 serial port of the active project's bound WCH-Link.
+    if (!portPath && store?.active) {
+      const install = getInstall();
+      const gate = isMultiLinkEffective(cfg.get<boolean>('wchlink.multiDevice', false), install);
+      if (gate.enabled && install) {
+        const binding = readWchLinkBinding(store.active.root);
+        const rawDefault = cfg.get<string>('wchlink.defaultDevice', '').trim();
+        const defaultDevice = rawDefault && !isTransientIndexDeviceId(rawDefault) ? rawDefault : '';
+        if (binding?.deviceId || defaultDevice) {
+          const enumRes = await enumerateWchLinks(install);
+          if (!current()) return;
+          if (enumRes.error) {
+            // R9-P3-5: never fall back to generic `listWchLinkSerialPorts` when
+            // enumeration failed for a configured probe (would silently pick `ports[0]`).
+            vscode.window.showWarningMessage(t('sdiBoundProbeEnumError', enumRes.error));
+            return;
+          }
+          const res = resolveTargetWchLink(enumRes.devices, {
+            projectBinding: binding,
+            defaultDeviceId: defaultDevice || undefined,
+          });
+          if (res.ok) {
+            if (res.device.serialPort) {
+              portPath = res.device.serialPort;
+              label = res.device.serialLabel || res.device.label;
+            } else {
+              // R8-P3-11: an explicitly bound / default probe resolved online
+              // but exposes no paired MI_01 serial port — never fall back to
+              // `ports[0]`, which could silently open a different probe's port.
+              vscode.window.showWarningMessage(t('sdiBoundProbeNoPort', res.device.label));
+              return;
+            }
+          } else {
+            // R9-P3-5: fail closed when a configured bound/default probe cannot
+            // be resolved (offline binding with >=2 probes, 0 probes, etc.)
+            // instead of falling back to generic `ports[0]`.
+            if (res.reason === 'none') resetSdiPrintfStatus();
+            const msg =
+              res.reason === 'none'
+                ? t('wchLinkNoneFoundWithBinding', binding?.deviceId ?? defaultDevice)
+                : res.reason === 'not-found'
+                  ? t('wchLinkBoundMissing', store.active.projectName, res.requestedId ?? binding?.deviceId ?? defaultDevice)
+                  : t('wchLinkAmbiguous', String(res.devices.length));
+            vscode.window.showWarningMessage(msg);
+            return;
+          }
+        }
+      }
+    }
     if (!portPath) {
       let ports;
       try {

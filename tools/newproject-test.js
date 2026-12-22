@@ -527,6 +527,67 @@ check('contain: the bare parent marker is outside', isInsideParent(WS, path.join
         loadedExe.artifactType === 'exe'
     );
   }
+  // Codex P1-2: Windows extraction must survive an inherited PowerShell 7
+  // PSModulePath whose Microsoft.PowerShell.Archive calls the .NET Core-only
+  // 3-arg ZipFile.ExtractToDirectory overload (throws in Windows PowerShell 5.1).
+  if (process.platform === 'win32') {
+    const fakePwsh7Mods = path.join(WS, 'pwsh7-modules');
+    const fakeArchiveDir = path.join(fakePwsh7Mods, 'Microsoft.PowerShell.Archive');
+    fs.mkdirSync(fakeArchiveDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeArchiveDir, 'Microsoft.PowerShell.Archive.psm1'),
+      `function Expand-Archive { throw 'Cannot find an overload for "ExtractToDirectory" and the argument count: "3".' }\n`,
+      'utf-8'
+    );
+    const savedModEntries = [];
+    for (const k of Object.keys(process.env)) {
+      if (k.toLowerCase() === 'psmodulepath') {
+        savedModEntries.push([k, process.env[k]]);
+        delete process.env[k];
+      }
+    }
+    const prevModPath = savedModEntries.length ? savedModEntries[0][1] : '';
+    process.env.PSModulePath = [
+      fakePwsh7Mods,
+      'C:\\Program Files\\PowerShell\\Modules',
+      prevModPath,
+    ]
+      .filter(Boolean)
+      .join(';');
+    let pwsh7Res;
+    let pwsh7Err = '';
+    try {
+      pwsh7Res = createProjectFromTemplate(rct, { projectName: 'Pwsh7EnvApp', parentDir: WS, artifactType: 'exe' });
+    } catch (e) {
+      pwsh7Err = e instanceof Error ? e.message : String(e);
+    } finally {
+      delete process.env.PSModulePath;
+      for (const [k, v] of savedModEntries) process.env[k] = v;
+    }
+    check(
+      'create Codex P1-2 (win32): polluted PowerShell 7 PSModulePath does not break template extraction',
+      !pwsh7Err &&
+        !!pwsh7Res &&
+        fs.existsSync(path.join(pwsh7Res.projectRoot, '.project')) &&
+        fs.existsSync(path.join(pwsh7Res.projectRoot, '.cproject')),
+      pwsh7Err
+    );
+
+    // R15-P3-11: project names and parent dirs containing `[` must extract cleanly on Windows
+    // (ZipFile.ExtractToDirectory uses literal OS paths instead of Expand-Archive wildcards).
+    const bracketParent = path.join(WS, '[2026] work');
+    fs.mkdirSync(bracketParent, { recursive: true });
+    const bApp = createProjectFromTemplate(rct, { projectName: '[App]', parentDir: WS, artifactType: 'exe' });
+    const bUnpaired = createProjectFromTemplate(rct, { projectName: 'x[y', parentDir: WS, artifactType: 'exe' });
+    const bParent = createProjectFromTemplate(rct, { projectName: 'BracketParApp', parentDir: bracketParent, artifactType: 'exe' });
+    check(
+      'create R15-P3-11 (win32): bracketed project names ([App], x[y) and bracketed parentDir ([2026] work) extract cleanly',
+      fs.existsSync(path.join(bApp.projectRoot, '.project')) &&
+        fs.existsSync(path.join(bApp.projectRoot, '.cproject')) &&
+        fs.existsSync(path.join(bUnpaired.projectRoot, '.project')) &&
+        fs.existsSync(path.join(bParent.projectRoot, '.project'))
+    );
+  }
 }
 
 fs.rmSync(WS, { recursive: true, force: true });

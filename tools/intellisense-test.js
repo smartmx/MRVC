@@ -1128,7 +1128,72 @@ if (HAS_LED) {
     check('perf: ensureIntellisenseConfig succeeds cleanly', !rPerf.error && rPerf.updated === true);
     const sharedRaw = fs.readFileSync(sharedDbFile(perfWs), 'utf-8');
     const dbRaw = fs.readFileSync(path.join(dbDir(perfWs), dbFileName(pDir, 'App')), 'utf-8');
-    check('perf: cc/*.json written in compact JSON (no pretty-print newlines)', !sharedRaw.includes('\n') && !dbRaw.includes('\n'));
+    const isOneEntryPerLine = (raw) => {
+      const arr = JSON.parse(raw);
+      if (arr.length === 0) return raw === '[]\n';
+      const lines = raw.trimEnd().split('\n');
+      return lines.length === arr.length + 2 && lines[0] === '[' && lines[lines.length - 1] === ']' && lines.slice(1, -1).every((l) => l.startsWith('  {'));
+    };
+    check('perf: cc/*.json written with one compact entry per line', isOneEntryPerLine(sharedRaw) && isOneEntryPerLine(dbRaw), JSON.stringify({ sharedRaw, dbRaw }));
+
+    // Stale cc/*.json pruning: orphaned project JSONs (deleted/renamed/moved)
+    // are removed automatically while current project JSON, _shared.json,
+    // _active.json and non-.json files are preserved.
+    const staleDeleted = path.join(dbDir(perfWs), 'DeletedProj-deadbeef.json');
+    const staleWrongHash = path.join(dbDir(perfWs), 'App-00000001.json');
+    const keepNonJson = path.join(dbDir(perfWs), 'note.txt');
+    fs.writeFileSync(staleDeleted, '[]\n', 'utf-8');
+    fs.writeFileSync(staleWrongHash, '[]\n', 'utf-8');
+    fs.writeFileSync(keepNonJson, 'keep\n', 'utf-8');
+    const rPrune = ensureIntellisenseConfig({ all: [{ root: pDir, projectName: 'App', cproject: cpPerf, toolchain: () => tcPerf }] });
+    check(
+      'perf: stale cc/*.json files (unmatched project name/hash) are pruned automatically',
+      !rPrune.error &&
+        rPrune.updated === true &&
+        !fs.existsSync(staleDeleted) &&
+        !fs.existsSync(staleWrongHash) &&
+        fs.existsSync(path.join(dbDir(perfWs), dbFileName(pDir, 'App'))) &&
+        fs.existsSync(sharedDbFile(perfWs)) &&
+        fs.existsSync(activeCcFile(perfWs)) &&
+        fs.existsSync(keepNonJson)
+    );
+    const rIdem = ensureIntellisenseConfig({ all: [{ root: pDir, projectName: 'App', cproject: cpPerf, toolchain: () => tcPerf }] });
+    check('perf: second pass after pruning is idempotent (updated=false)', !rIdem.error && rIdem.updated === false);
+
+    // Codex P3-1: when all projects are removed (store.all is empty), sync refresh
+    // still prunes orphan cc/*.json files (preserving _shared, _active, non-.json)
+    // and never creates .vscode/mrvc/cc in a clean workspace. (Async empty-store
+    // pruning is checked in the async IIFE at the bottom of this suite.)
+    const orphanEmptySync = path.join(dbDir(perfWs), 'RemovedLast-deadbeef.json');
+    fs.writeFileSync(orphanEmptySync, '[]\n', 'utf-8');
+    const rEmptySync = ensureIntellisenseConfig({ all: [] });
+    check(
+      'Codex P3-1: empty store.all (sync) prunes orphan cc/*.json and keeps _shared/_active/non-.json',
+      !rEmptySync.error &&
+        rEmptySync.projects === 0 &&
+        rEmptySync.updated === true &&
+        !fs.existsSync(orphanEmptySync) &&
+        !fs.existsSync(path.join(dbDir(perfWs), dbFileName(pDir, 'App'))) &&
+        fs.existsSync(sharedDbFile(perfWs)) &&
+        fs.existsSync(activeCcFile(perfWs)) &&
+        fs.existsSync(keepNonJson)
+    );
+    const rEmptySyncIdem = ensureIntellisenseConfig({ all: [] });
+    check('Codex P3-1: second empty-store sync pass is idempotent (updated=false)', !rEmptySyncIdem.error && rEmptySyncIdem.updated === false);
+
+    // Clean non-MRS workspace with no .vscode/ must NOT be polluted on empty store
+    const cleanNonMrs = path.join(WS, 'clean-non-mrs-empty');
+    fs.rmSync(cleanNonMrs, { recursive: true, force: true });
+    fs.mkdirSync(cleanNonMrs, { recursive: true });
+    vscodeStub.workspace.workspaceFolders = [{ uri: { fsPath: cleanNonMrs }, name: 'clean', index: 0 }];
+    const rCleanEmpty = ensureIntellisenseConfig({ all: [] });
+    vscodeStub.workspace.workspaceFolders = [{ uri: { fsPath: perfWs }, name: 'perf-ws', index: 0 }];
+    check(
+      'Codex P3-1: empty store.all does NOT create .vscode in a clean workspace',
+      !rCleanEmpty.error && rCleanEmpty.updated === false && !fs.existsSync(path.join(cleanNonMrs, '.vscode'))
+    );
+    // Restore perfWs project DB for subsequent checks
+    ensureIntellisenseConfig({ all: [{ root: pDir, projectName: 'App', cproject: cpPerf, toolchain: () => tcPerf }] });
     const propsPerf = JSON.parse(fs.readFileSync(path.join(perfWs, '.vscode', 'c_cpp_properties.json'), 'utf-8'));
     const minePerf = propsPerf.configurations.find((c) => c.name === 'MRVC');
     const normList = (arr) => (arr || []).map((x) => x.toLowerCase());
@@ -1668,6 +1733,27 @@ function parseJsoncSafe(t) {
           'pass runner R-7: throwing successor pass releases waiting reporting caller with error (never hangs)',
           errB === 'scan exploded' && !rA.timeout && rA.error === 'scan exploded',
           JSON.stringify({ errB, rA })
+        );
+      }
+      {
+        // Codex P3-1 (async): empty store.all prunes orphan cc/*.json and clears cache
+        const { dbDir: dbDirAsync, sharedDbFile: sharedDbAsync, activeCcFile: activeCcAsync, IntellisenseCache: IsCacheAsync } = require('../out/vscode/intellisense.js');
+        const b3CcDir = dbDirAsync(b3Ws);
+        const orphanAsync = path.join(b3CcDir, 'RemovedAsync-cafebabe.json');
+        fs.writeFileSync(orphanAsync, '[]\n', 'utf-8');
+        const emptyAsyncCache = new IsCacheAsync();
+        emptyAsyncCache.set('stale-root', { root: 'stale-root' });
+        const rEmptyAsync = await ensureIntellisenseConfigAsync({ all: [] }, { cache: emptyAsyncCache });
+        check(
+          'Codex P3-1: empty store.all (async) prunes orphan cc/*.json, clears cache, and keeps _shared/_active',
+          !rEmptyAsync.error &&
+            rEmptyAsync.projects === 0 &&
+            rEmptyAsync.updated === true &&
+            !fs.existsSync(orphanAsync) &&
+            emptyAsyncCache.size === 0 &&
+            fs.existsSync(sharedDbAsync(b3Ws)) &&
+            fs.existsSync(activeCcAsync(b3Ws)),
+          JSON.stringify({ rEmptyAsync, cacheSize: emptyAsyncCache.size })
         );
       }
     }

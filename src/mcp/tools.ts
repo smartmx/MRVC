@@ -55,22 +55,51 @@ import {
 } from '../core/discover';
 import { Cproject, validateBuildIdentityField } from '../core/cproject';
 import { activeDirSharedOutput, buildOutputFiles, generateMakefiles, imageCandidates, imageKeepNames, legacyPrintSizeCleanOverride, makeFunctionCallProblem, objectTargetFor, productsFor as coreProductsFor, singleFileSpawnArg } from '../core/makefile';
-import { tryAcquireLinkLock, probeLinkLock, LINK_UTILITY_OWNER } from '../core/linkLock';
+import { tryAcquireLinkLock, probeLinkLock, normalizeLockProjectRoot, LINK_UTILITY_OWNER } from '../core/linkLock';
 import { assertContainedMetaFile, recordBuildOutputs, resolveContainedMetaDir, snapshotExistingOutputs } from '../core/outputHistory';
 import { flashExtensions } from '../core/flags';
 import {
   locateInstall,
+  checkToolchainPath,
   selectToolchain,
   resolveMakeExe,
   type MrsInstall,
   type ToolchainInfo,
 } from '../core/toolchain';
 import { foldPathOnPlatform } from '../core/cproject';
-import { prepareFlash, inferFlashAddress, type PowerVoltage } from '../core/flash';
+import { buildFlashPlan, cleanupFlashScript, freshFlashScriptTag, prepareFlash, inferFlashAddress, type PowerVoltage } from '../core/flash';
 import { preparePowerPass, powerPassVerdict, freshLogPath, clampPowerOffDelay } from '../core/powerCycle';
-import { checkWCHLinkFirmware, formatLinkVersion, linkSupportsPowerOutput } from '../core/wlink';
+import {
+  checkWCHLinkFirmware,
+  formatLinkVersion,
+  linkSupportsPowerOutput,
+  runWlinkFlash,
+  runWlinkOp,
+  runWlinkPower,
+  setBridgeShuttingDown,
+  terminateBridgeChildren,
+  wchlinkFirmwareCfgPath,
+} from '../core/wlink';
+import {
+  enumerateWchLinks,
+  isMultiLinkEffective,
+  isTransientIndexDeviceId,
+  matchesDeviceId,
+  matchesWchLinkBinding,
+  normalizeDeviceId,
+  readWchLinkBinding,
+  resolvePosixAdapterSerial,
+  resolveReceiptPolicy,
+  resolveTargetWchLink,
+  resolveWchLinkDll,
+  samePhysicalDeviceId,
+  type WchLinkDevice,
+} from '../core/wlinkDevices';
+import { chipDbRoot, chipForTemplate, guardLinkedChip, scanChipDb, type ChipDb } from '../core/chipdb';
 import {
   checkFlashAck,
+  readFlashAck,
+  machineId,
   fingerprintFlashPlan,
   describePlanFingerprint,
   diffPlanFingerprint,
@@ -94,7 +123,7 @@ import {
 } from '../core/scan';
 import { auditProjectConfig, repairProjectConfig } from '../core/audit';
 import { buildCMakeContent } from '../core/cmake';
-import { buildCompileEntries, type CompileCommandEntry } from '../core/intellisense';
+import { buildCompileEntries, serializeCompileDb, type CompileCommandEntry } from '../core/intellisense';
 import { buildRecordFile } from '../core/buildLog';
 import { ppDivergences } from '../core/ppConsistency';
 import { readExportRecord, installFromRecord } from '../core/mcpExport';
@@ -161,9 +190,11 @@ export const TOOL_NAMES = [
   'mrvc_export_cmake',
   'mrvc_generate_intellisense_db',
   'mrvc_flash',
+  'mrvc_flash_all_wchlinks',
   'mrvc_power_off_reset',
   'mrvc_set_power_output',
   'mrvc_check_wchlink_firmware',
+  'mrvc_list_wchlinks',
   'mrvc_list_project_templates',
   'mrvc_create_project',
 ] as const;
@@ -523,10 +554,35 @@ export function listTools(): ToolDescriptor[] {
     {
       name: 'mrvc_flash',
       description:
-        'Download the built firmware to the attached WCH chip via OpenOCD (headless: no chip-mismatch dialog, no SDI printf pass, no firmware-upgrade prompt — the user\u2019s verified manual download covers the hardware setup). ' +
+        'Download the built firmware to the attached WCH chip via OpenOCD (on Windows a probe at CH375 index >= 1 goes through the native McuCompilerDll channel instead) (headless: no chip-mismatch dialog, no SDI printf pass, no firmware-upgrade prompt — the user\u2019s verified manual download covers the hardware setup). ' +
         'HARD GATE: refuses until the user has run Download in the MRVC extension at least once with the CURRENT .template parameters (MRVC records a receipt after a successful manual download; changing the parameters afterwards invalidates it), AND the plan to run must fingerprint-match the verified plan (address / firmware path / board cfg / verify / reset / openocd binary — deviations are refused naming the differing fields, with the recorded plan quoted). On Windows letter case in paths is not a deviation: the same project may be spelled with a different drive-letter or folder case than the manual download used. ' +
-        'UNVERIFIED plans (receipt missing, stale, legacy, or not matching this plan): the tool refuses with needsUserConfirmation and the plan that awaits a decision — ask the user which way: run Download in the MRVC extension (writes the receipt) or allow this flash; only the user\u2019s explicit choice may send force: true. A successful forced flash records the receipt, so later silent flashes of the same plan need no confirmation; a failed one records nothing. force has no effect when the receipt already verifies the plan. ' +
+        'UNVERIFIED plans (receipt missing, stale, legacy, or not matching this plan): the tool refuses with needsUserConfirmation and the plan that awaits a decision — ask the user which way: run Download in the MRVC extension (writes the receipt) or allow this flash; only the user\u2019s explicit choice may send force: true. A successful forced flash records the receipt (an existing deviceId-bound receipt is preserved instead, noted in the response), so later silent flashes of the same plan need no confirmation; a failed one records nothing. force has no effect when the receipt already verifies the plan. ' +
         'The firmware target follows .template Target Path (missing files fall back to the project\u2019s own artifact) and the build must exist first.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          root: { type: 'string', description: PROJECT_ROOT_DESC },
+          targetFile: { type: 'string', description: 'Firmware file to flash (absolute, or relative to the project root). Default: .template Target Path, else the project\u2019s own hex/bin. Must match the verified plan.' },
+          address: { type: 'string', description: 'Flash address 0x00000000-form (default: .template Address, else inferred). Must match the verified plan.' },
+          verify: { type: 'boolean', description: 'Verify after write (default true). Must match the verified plan.' },
+          reset: { type: 'boolean', description: 'Reset run after the download (default true). Must match the verified plan.' },
+          openocdPath: { type: 'string', description: 'OpenOCD binary override (the extension\u2019s mrvc.openocd.path setting equivalent). Must match the verified plan.' },
+          openocdCfg: { type: 'string', description: 'Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install). Must match the verified plan.' },
+          force: { type: 'boolean', description: 'Flash WITHOUT a verified receipt. Set only after the user explicitly chose to force (the refusal asked them to decide between forcing and a manual download).' },
+          deviceId: { type: 'string', description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or wlink/probe-rs "1a86:8010:<SERIAL>"; DAP-mode 1a86:8012 probes must be switched to RV mode first). Requires a full MounRiver Studio IDE installation; omitted uses legacy single-link behavior (or Windows sole RV index >= 1 native routing) unless the project has a saved binding (without a legacy-mode receipt), a multi-mode receipt, or multiDevice is true. Must match the verified receipt\u2019s deviceId when the receipt records one (exempt when the receipt has no deviceId).' },
+          multiDevice: { type: 'boolean', description: 'Set true to enable multi-WCH-Link resolution (uses project binding or sole attached probe, refusing if multiple probes are attached); set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL while keeping legacy receipt semantics; if flash-verified.json is bound to a specific deviceId, multiDevice: false is refused unless the same physical probe is resolved; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled.' },
+          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
+        },
+        required: ['root'],
+      },
+    },
+    {
+      name: 'mrvc_flash_all_wchlinks',
+      description:
+        'Batch-download the built firmware sequentially to ALL currently connected RV-mode (1a86:8010) WCH-Link probes (continues to the next probe if one fails; stops remaining probes only on client cancellation; DAP-mode 1a86:8012 probes are skipped and reported via dapSkipped / dapDevices after completion). ' +
+        'Requires a full MounRiver Studio IDE installation (standalone toolchain packages are refused with reason "requires-ide"). ' +
+        'HARD GATE: same verified-receipt gate as mrvc_flash (address / firmware path / board cfg / verify / reset / openocd binary must match the verified receipt, except deviceId is exempted because batch flashing intentionally targets all connected RV probes). ' +
+        'UNVERIFIED plans refuse with needsUserConfirmation — only the user\u2019s explicit choice may send force: true. Never modifies wchlink-target.json.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -556,6 +612,8 @@ export function listTools(): ToolDescriptor[] {
           delayMs: { type: 'number', description: 'De-energised duration in ms, 0–10000 (default 100). Must match the verified power receipt.' },
           openocdPath: { type: 'string', description: 'OpenOCD binary override. Must match the verified power receipt.' },
           openocdCfg: { type: 'string', description: 'Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install). Must match the verified power receipt.' },
+          deviceId: { type: 'string', description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or "1a86:8010:<SERIAL>"; DAP-mode probes must switch to RV mode first). Requires a full MounRiver Studio IDE installation. Must match the verified power receipt\u2019s deviceId when the receipt records one (exempt when the receipt has no deviceId).' },
+          multiDevice: { type: 'boolean', description: 'Set true to enable multi-WCH-Link resolution; set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL; if power-verified.json is bound to a specific deviceId, multiDevice: false is refused unless the same physical probe is resolved; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled.' },
           mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
         },
         required: ['root'],
@@ -571,10 +629,12 @@ export function listTools(): ToolDescriptor[] {
         type: 'object',
         properties: {
           root: { type: 'string', description: PROJECT_ROOT_DESC },
-          rail: { type: 'string', enum: ['3v3', '5v'], description: 'The rail to apply (default 3v3).' },
+          rail: { type: 'string', enum: ['3v3', '5v'], description: 'The rail to apply ("3v3" or "5v"). Required — validated strictly against the verified Power-Off Reset receipt.' },
           delayMs: { type: 'number', description: 'De-energised duration in ms, 0–10000 (default 100).' },
           openocdPath: { type: 'string', description: 'OpenOCD binary override.' },
           openocdCfg: { type: 'string', description: 'Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install).' },
+          deviceId: { type: 'string', description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or "1a86:8010:<SERIAL>"; DAP-mode probes must switch to RV mode first). Requires a full MounRiver Studio IDE installation. Must match the verified power receipt\u2019s deviceId when the receipt records one (exempt when the receipt has no deviceId).' },
+          multiDevice: { type: 'boolean', description: 'Set true to enable multi-WCH-Link resolution; set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL; if power-verified.json is bound to a specific deviceId, multiDevice: false is refused unless the same physical probe is resolved; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled.' },
           mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
         },
         required: ['root', 'rail'],
@@ -588,6 +648,22 @@ export function listTools(): ToolDescriptor[] {
       inputSchema: {
         type: 'object',
         properties: {
+          root: { type: 'string', description: 'Optional MRS project directory — when supplied and multi-device is active, uses its saved WCH-Link binding if deviceId is omitted.' },
+          deviceId: { type: 'string', description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or "1a86:8010:<SERIAL>"; DAP-mode probes must switch to RV mode first). Requires a full MounRiver Studio IDE installation.' },
+          multiDevice: { type: 'boolean', description: 'Set true to enable multi-WCH-Link resolution; set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled.' },
+          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
+        },
+      },
+    },
+    {
+      name: 'mrvc_list_wchlinks',
+      description:
+        'List connected WCH-Link debug probes: count/devices contain usable RV-mode (1a86:8010) probes with deviceIds (stable sn:<USB_SERIAL> or loc:<USB_LOCATION>, or transient non-persistable idx:<n> fallback when neither serial nor USB location is available), runtime index, paired serial port (COM / ttyACM / cu.usbmodem) and optional project binding; dapCount/dapDevices/hint report any probes currently in CMSIS-DAP mode (1a86:8012, must switch to RV mode first). ' +
+        'Read-only: never opens debug sessions or modifies flash. Requires a full MounRiver Studio IDE installation (standalone toolchain packages refuse enumeration and return ok: false, multiLinkSupported: false, reason: "requires-ide", count: 0, devices: []).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          root: { type: 'string', description: 'Optional MRS project directory to also return its saved .vscode/mrvc/wchlink-target.json binding.' },
           mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
         },
       },
@@ -756,6 +832,10 @@ function sameInstallPath(requested: string, installRoot: string): boolean {
  *  AI that named a path must get a structured error instead). */
 function resolveInstall(explicit?: string): MrsInstall | null {
   const requested = explicit?.trim() || process.env['MRVC_MRS_INSTALL_PATH']?.trim() || '';
+  if (requested) {
+    const tc = checkToolchainPath(requested);
+    if (tc.ok && tc.install) return tc.install;
+  }
   const install = locateInstall(requested || undefined);
   if (!install) {
     if (!requested) {
@@ -832,6 +912,8 @@ function matchProjectTemplate(catalog: SdkTemplates, series: string, rtos: strin
  *  disk write, no hardware. The unverified refusal reuses it to show the
  *  user the plan they are being asked to approve. */
 interface FlashPlanInputs {
+  install: MrsInstall;
+  tpl: ReturnType<typeof readTemplate>;
   openocd: string;
   boardCfg: string;
   fw: { file: string; note: string };
@@ -865,6 +947,8 @@ function flashPlanInputs(args: Record<string, unknown>, root: string, cp: Cproje
     inferFlashAddress(sourcePaths) ||
     '0x00000000';
   return {
+    install,
+    tpl,
     openocd,
     boardCfg,
     fw,
@@ -878,7 +962,7 @@ function flashPlanInputs(args: Record<string, unknown>, root: string, cp: Cproje
 }
 
 /** the plan in plain fields — what the user is asked to approve */
-function describeFlashPlanInputs(i: FlashPlanInputs): Record<string, unknown> {
+function describeFlashPlanInputs(i: FlashPlanInputs, deviceId?: string): Record<string, unknown> {
   return {
     firmware: i.fw.file,
     address: i.address,
@@ -888,7 +972,393 @@ function describeFlashPlanInputs(i: FlashPlanInputs): Record<string, unknown> {
     banks: i.banks,
     boardCfg: i.boardCfg,
     openocd: i.openocd,
+    ...(deviceId ? { deviceId } : {}),
   };
+}
+
+/** Upfront argument checks shared by every multi-WCH-Link-aware tool, before
+ *  any receipt gate:
+ *  - conflicting `{ deviceId, multiDevice: false }` — so callers never get
+ *    asked to confirm `force: true` only to fail afterwards (0.4.1 R8 P3-3);
+ *  - wrong value types — a non-boolean `multiDevice` or non-string `deviceId`
+ *    used to read as "not set" and was silently rerouted through the saved
+ *    binding / receipt instead of being refused. */
+function assertNoMultiDeviceArgConflict(args: Record<string, unknown>): void {
+  const multiRaw = args['multiDevice'];
+  if (multiRaw !== undefined && multiRaw !== null && typeof multiRaw !== 'boolean') {
+    throw new ToolError(
+      `multiDevice must be a boolean (got ${JSON.stringify(multiRaw)}); pass true to enable multi-WCH-Link resolution or false for legacy single-link mode`,
+      { reason: 'invalid-args', parameter: 'multiDevice' }
+    );
+  }
+  const deviceRaw = args['deviceId'];
+  if (deviceRaw !== undefined && deviceRaw !== null && typeof deviceRaw !== 'string') {
+    throw new ToolError(
+      `deviceId must be a string such as "sn:<SERIAL>", "loc:<LOCATION>" or "1a86:8010:<SERIAL>" (got ${JSON.stringify(deviceRaw)}); call mrvc_list_wchlinks for the ids`,
+      { reason: 'invalid-args', parameter: 'deviceId' }
+    );
+  }
+  const explicitDeviceId = typeof deviceRaw === 'string' ? deviceRaw.trim() : '';
+  if (args['multiDevice'] === false && explicitDeviceId) {
+    throw new ToolError(
+      'conflicting parameters: cannot pass both deviceId and multiDevice: false — omit multiDevice (or set multiDevice: true) to target a specific WCH-Link, or omit deviceId to force legacy single-link mode',
+      { reason: 'conflicting-args', deviceId: explicitDeviceId }
+    );
+  }
+}
+
+/** Whether the caller's arguments (plus any same-machine receipt routing
+ *  metadata) activate multi-WCH-Link per-device locking rather than the legacy
+ *  global lock + `serializeHardware` queue.
+ *
+ *  R10-P3-3 / R11-nit-2:
+ *  - Explicit `deviceId` / `multiDevice: true`, a saved `wchlink-target.json`
+ *    binding (without a `linkMode: 'legacy'` receipt), or a same-machine
+ *    receipt carrying `deviceId` or `linkMode: 'multi'` returns `true` (per-
+ *    device lock, bypassing `serializeHardware`).
+ *  - `multiDevice: false`, `linkMode: 'legacy'` receipts without `deviceId`,
+ *    and unbound plain calls without a `deviceId`/`linkMode: 'multi'` receipt
+ *    intentionally keep the conservative global lock at lock-selection time
+ *    (no upfront enumeration before taking the lock), even if
+ *    `resolveMcpWchLink` later best-effort routes a sole Windows RV probe at
+ *    CH375 index >= 1 over native DLL (when only one RV probe is attached there
+ *    is no second RV probe to run concurrently). */
+function wantsMultiLinkInArgs(name: string, args: Record<string, unknown>): boolean {
+  if (args['multiDevice'] === false) return false;
+  if (typeof args['deviceId'] === 'string' && args['deviceId'].trim()) return true;
+  if (args['multiDevice'] === true) return true;
+  if (typeof args['root'] === 'string' && args['root'].trim()) {
+    try {
+      // M-4: mirror `resolveMcpWchLink` on standalone toolchains — implicit
+      // binding/receipt metadata falls back to legacy single-link mode when no
+      // full MRS IDE is installed, so stay on `serializeHardware` + global lock.
+      const install = resolveInstall(typeof args['mrsInstallPath'] === 'string' ? args['mrsInstallPath'] : undefined);
+      if (!isMultiLinkEffective(true, install).enabled) return false;
+      const root = path.resolve(args['root'].trim());
+      const receiptCtx =
+        name === 'mrvc_flash'
+          ? readRoutingFlashReceiptCtx(root)
+          : name === 'mrvc_power_off_reset' || name === 'mrvc_set_power_output'
+            ? readRoutingPowerReceiptCtx(root)
+            : undefined;
+      if (receiptCtx?.hasPlan && receiptCtx.linkMode === 'legacy' && !receiptCtx.deviceId) {
+        return false;
+      }
+      if (receiptCtx?.hasPlan && (Boolean(receiptCtx.deviceId) || receiptCtx.linkMode === 'multi')) {
+        return true;
+      }
+      return readWchLinkBinding(root) !== null;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+interface McpResolvedLink {
+  multi: boolean;
+  device?: WchLinkDevice;
+  deviceId?: string;
+  linkIndex?: number;
+  adapterSerial?: string;
+  useNativeDll: boolean;
+  deviceCount: number;
+}
+
+/** Tracks whether `callTool` already acquired the legacy global link lock for
+ *  the current invocation so `withMcpDeviceLock` never double-acquires OR leaves
+ *  a fallback call unlocked (0.4.1 P2-2 / P2-4). */
+const globalLockHeldStore = new AsyncLocalStorage<boolean>();
+
+/** Resolve the target WCH-Link for an MCP hardware tool call.
+ *
+ *  Routing rules (0.4.1 P2-2 / R8-P2-1 / R9-P2-1 / R11-nit-2):
+ *  - Explicit `deviceId` or `multiDevice: true` always requires a full MRS IDE
+ *    installation (refuses standalone toolchains with `requires-ide`).
+ *  - A disk `wchlink-target.json` binding or a same-machine receipt carrying
+ *    `deviceId` or `linkMode: 'multi'` smoothly falls back to legacy single-
+ *    link mode on a standalone toolchain; on a full IDE install it resolves via
+ *    `enumerateWchLinks` + `resolveTargetWchLink` (R5-P2-1).
+ *  - Explicit `multiDevice: false`, `linkMode: 'legacy'` receipts without
+ *    `deviceId`, or plain calls without binding/multi receipt use legacy
+ *    single-link mode (on Windows with a full MRS IDE, `resolveLegacyOrSoleWinIndexGt0`
+ *    performs a best-effort check so a sole RV probe at CH375 index >= 1 still
+ *    routes through its real index / native DLL). */
+async function resolveMcpWchLink(
+  install: MrsInstall,
+  args: Record<string, unknown>,
+  projectRoot?: string,
+  receiptCtx?: { hasPlan: boolean; deviceId?: string | null; linkMode?: 'legacy' | 'multi' },
+  requireOpenOcdSerial = true
+): Promise<McpResolvedLink> {
+  const explicitDeviceId = typeof args['deviceId'] === 'string' ? args['deviceId'].trim() : '';
+  assertNoMultiDeviceArgConflict(args);
+  // R8-P2-1 / R9-P2-1 (mirroring extension R7-P2-4): on Windows with a full
+  // MRS IDE, whenever a plain/legacy call (including explicit multiDevice:false)
+  // would otherwise default to index 0, best-effort check whether the ONLY
+  // attached RV WCH-Link sits at CH375 index >= 1 (e.g. index 0 occupied by a
+  // DAP probe or unrelated CH375 device). OpenOCD hardcodes index 0 and would
+  // fail; routing through the probe's real index / native DLL succeeds.
+  const resolveLegacyOrSoleWinIndexGt0 = async (): Promise<McpResolvedLink> => {
+    if (process.platform === 'win32' && isMultiLinkEffective(true, install).enabled) {
+      const sig = currentCall.getStore();
+      if (sig?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      try {
+        const probeEnum = await enumerateWchLinks(install, 'win32', sig);
+        if (sig?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+        if (!probeEnum.error && probeEnum.devices.length === 1 && probeEnum.devices[0].index >= 1) {
+          const sole = probeEnum.devices[0];
+          return {
+            multi: true,
+            device: sole,
+            deviceId: sole.deviceId,
+            linkIndex: sole.index,
+            useNativeDll: true,
+            deviceCount: 1,
+          };
+        }
+      } catch (e) {
+        if (e instanceof ToolError) throw e;
+        // best-effort fallback to legacy single-link mode
+      }
+    }
+    return { multi: false, useNativeDll: false, deviceCount: 0 };
+  };
+  if (args['multiDevice'] === false) {
+    return resolveLegacyOrSoleWinIndexGt0();
+  }
+  const multiFlag = args['multiDevice'] === true;
+  const binding = projectRoot ? readWchLinkBinding(projectRoot) : null;
+  // R6-P2-1: when the verified receipt explicitly recorded `linkMode: 'legacy'`
+  // (written by the extension with `mrvc.wchlink.multiDevice = false`) without
+  // a `deviceId`, keep plain calls on legacy single-link mode so MCP targets
+  // the same physical probe as the extension (even if a stale binding exists on
+  // disk). Receipts with `linkMode: 'multi'` (single-probe fallback while
+  // multiDevice=true) or legacy pre-0.4.1 receipts without `linkMode` continue
+  // to route via binding/enumeration (R5-P2-1).
+  if (!explicitDeviceId && !multiFlag && receiptCtx?.hasPlan && receiptCtx.linkMode === 'legacy' && !receiptCtx.deviceId) {
+    return resolveLegacyOrSoleWinIndexGt0();
+  }
+  // R3-P2-1 defense-in-depth: if an older receipt on disk recorded a `deviceId`
+  // even though no `wchlink-target.json` exists, honor it on IDE installs so
+  // plain `mrvc_flash` / `mrvc_power_off_reset` calls still resolve that probe
+  // instead of failing unconditionally with `differing: deviceId`.
+  // R7-P2-2: an unbound receipt explicitly tagged `linkMode: 'multi'` must also
+  // enter multi-device resolution (enumerating real index / native DLL / refusing
+  // ambiguity) instead of short-circuiting to zero-enum legacy index 0.
+  const receiptDeviceId = receiptCtx?.hasPlan && receiptCtx.deviceId ? receiptCtx.deviceId : '';
+  const receiptMulti = Boolean(receiptCtx?.hasPlan && receiptCtx.linkMode === 'multi');
+  if (!explicitDeviceId && !multiFlag && !binding && !receiptDeviceId && !receiptMulti) {
+    return resolveLegacyOrSoleWinIndexGt0();
+  }
+  const explicitMulti = Boolean(explicitDeviceId) || multiFlag;
+  if (!isMultiLinkEffective(true, install).enabled) {
+    if (!explicitMulti) {
+      // Stale wchlink-target.json (or legacy receipt deviceId) on a standalone
+      // toolchain: mirror extension's graceful fallback to single-link mode.
+      return { multi: false, useNativeDll: false, deviceCount: 0 };
+    }
+    throw new ToolError(
+      'multi-WCH-Link support requires a full MounRiver Studio IDE installation (standalone toolchain packages only support default single-link mode)',
+      { reason: 'requires-ide', installKind: install.kind }
+    );
+  }
+  const signal = currentCall.getStore();
+  if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+  const enumRes = await enumerateWchLinks(install, process.platform, signal);
+  if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+  if (enumRes.error && enumRes.devices.length === 0) {
+    throw new ToolError(`failed to enumerate WCH-Link probes: ${enumRes.error}`, {
+      reason: 'enum-failed',
+    });
+  }
+  const devices = enumRes.devices;
+  const dapDevices = enumRes.dapDevices ?? [];
+  const res = resolveTargetWchLink(devices, {
+    explicitDeviceId: explicitDeviceId || undefined,
+    projectBinding: binding,
+    projectDeviceId: !binding ? (receiptDeviceId || undefined) : undefined,
+  });
+  if (!res.ok) {
+    const summary = devices.map((d) => ({
+      deviceId: d.deviceId,
+      index: d.index,
+      label: d.label,
+      serialPort: d.serialPort ?? null,
+    }));
+    // R7-P3-1 (Rule #1): ONLY surface DAP probes / switch hints when ZERO RV-mode
+    // WCH-Links are connected; when active RV probes exist, ignore DAP probes.
+    const includeDap = devices.length === 0 && dapDevices.length > 0;
+    const dapSummary = includeDap
+      ? dapDevices.map((d) => ({
+          deviceId: d.deviceId,
+          index: d.index,
+          label: d.label,
+          mode: 'dap' as const,
+        }))
+      : [];
+    const dapHint = !includeDap ? '' : formatDapSwitchGuidance(dapDevices, 'inline');
+    if (res.reason === 'none') {
+      throw new ToolError(`no RV-mode WCH-Link probe is connected${dapHint} — connect one and retry (or call mrvc_list_wchlinks)`, {
+        reason: 'no-link',
+        devices: summary,
+        ...(dapSummary.length ? { dapDevices: dapSummary } : {}),
+      });
+    }
+    if (res.reason === 'not-found') {
+      const legacyHint = !explicitDeviceId && binding ? ', or pass multiDevice: false for legacy single-link mode' : '';
+      throw new ToolError(
+        `bound/requested WCH-Link "${res.requestedId ?? ''}" is not currently connected${dapHint} — call mrvc_list_wchlinks to see available devices${legacyHint}`,
+        {
+          reason: 'not-found',
+          requestedDeviceId: res.requestedId ?? null,
+          devices: summary,
+          ...(dapSummary.length ? { dapDevices: dapSummary } : {}),
+        }
+      );
+    }
+    throw new ToolError(
+      `multiple WCH-Link probes (${devices.length}) are connected — pass deviceId explicitly (from mrvc_list_wchlinks) or bind the project first`,
+      { reason: 'ambiguous', devices: summary }
+    );
+  }
+  const dev = res.device;
+  const isWin = process.platform === 'win32';
+  const useNativeDll = isWin && dev.index >= 1;
+  const posixSer = resolvePosixAdapterSerial(dev, devices.length);
+  if (!isWin && requireOpenOcdSerial && !posixSer.ok) {
+    throw new ToolError(posixSer.message, { reason: posixSer.reason });
+  }
+  const adapterSerial = posixSer.ok ? posixSer.adapterSerial : undefined;
+  return {
+    multi: true,
+    device: dev,
+    deviceId: dev.deviceId,
+    linkIndex: dev.index,
+    adapterSerial,
+    useNativeDll,
+    deviceCount: devices.length,
+  };
+}
+
+/** Extract routing metadata (`deviceId` / `linkMode`) from a same-machine,
+ *  well-formed on-disk flash receipt even when `.template` changed and caused
+ *  `checkFlashAck` to report `stale` (0.4.1 R7-P2-3). Never bypasses the gate. */
+function readRoutingFlashReceiptCtx(
+  root: string
+): { hasPlan: boolean; deviceId?: string | null; linkMode?: 'legacy' | 'multi' } | undefined {
+  const ack = readFlashAck(root);
+  if (!ack || ack.corrupt || !ack.plan || ack.machine !== machineId()) return undefined;
+  const deviceId = ack.plan.deviceId && !isTransientIndexDeviceId(ack.plan.deviceId) ? ack.plan.deviceId : undefined;
+  return { hasPlan: true, deviceId, linkMode: ack.plan.linkMode };
+}
+
+/** Extract routing metadata (`deviceId` / `linkMode`) from a same-machine,
+ *  well-formed on-disk power receipt (0.4.1 R8 P3-1). */
+function readRoutingPowerReceiptCtx(
+  root: string
+): { hasPlan: boolean; deviceId?: string | null; linkMode?: 'legacy' | 'multi' } | undefined {
+  const ack = readPowerAck(root);
+  if (!ack || ack.corrupt || !ack.plan || ack.machine !== machineId()) return undefined;
+  const deviceId = ack.plan.deviceId && !isTransientIndexDeviceId(ack.plan.deviceId) ? ack.plan.deviceId : undefined;
+  return { hasPlan: true, deviceId, linkMode: ack.plan.linkMode };
+}
+
+/** Shared DAP-to-RV switching guidance text so every MCP error/hint/note states
+ *  the exact preconditions: one-click native switch in MRVC requires exactly 1
+ *  non-CH549 DAP probe with CommunicationLib available; >=2 DAP probes must
+ *  disconnect extras first or use MounRiver Studio (R10-P3-4 / R10-P3-5). */
+function formatDapSwitchGuidance(
+  dapDevices: ReadonlyArray<Pick<WchLinkDevice, 'deviceId'>>,
+  style: 'inline' | 'standalone' | 'list' | 'batch-skipped',
+  hasRvProbes = false
+): string {
+  if (dapDevices.length === 0) return '';
+  const ids = dapDevices.map((d) => d.deviceId).join(', ');
+  if (style === 'inline') {
+    return dapDevices.length === 1
+      ? ` (the only connected WCH-Link [${dapDevices[0].deviceId}] is in DAP mode [1a86:8012] — ask the user whether to switch it to RV mode [1a86:8010] first; one-click native switch in MRVC "Select WCH-Link Debugger" / Download requires exactly 1 non-CH549 DAP probe with CommunicationLib available, or use MounRiver Studio)`
+      : ` (${dapDevices.length} probes detected in DAP mode [1a86:8012]: ${ids} — leave only the single target non-CH549 DAP probe connected to switch in MRVC [requires CommunicationLib], or switch to RV mode [1a86:8010] in MounRiver Studio first)`;
+  }
+  if (style === 'standalone') {
+    return dapDevices.length === 1
+      ? `No RV-mode WCH-Link found, but the only connected WCH-Link (${dapDevices[0].deviceId}) is in DAP mode (1a86:8012) — ask the user whether to switch it to RV mode (1a86:8010) first (one-click native switch in MRVC "Select WCH-Link Debugger" / Download requires exactly 1 non-CH549 DAP probe with CommunicationLib available; legacy CH549 probes require MounRiver Studio).`
+      : `No RV-mode WCH-Link found, but ${dapDevices.length} WCH-Link probes are in DAP mode (1a86:8012: ${ids}) — leave only the single target non-CH549 DAP probe connected to switch in MRVC ("Select WCH-Link Debugger" / Download, requires CommunicationLib), or switch them to RV mode (1a86:8010) in MounRiver Studio first.`;
+  }
+  if (style === 'list') {
+    if (dapDevices.length === 1) {
+      // R11-P3-4: when >=1 RV probe is connected, Download never prompts for DAP
+      // (product Rule #3); only "Select WCH-Link Debugger" surfaces DAP items.
+      const entryPoint = hasRvProbes
+        ? `MRVC's "Select WCH-Link Debugger"`
+        : `MRVC's "Select WCH-Link Debugger" / Download prompt`;
+      return `1 WCH-Link probe (${dapDevices[0].deviceId}) is currently in DAP mode (1a86:8012) and cannot flash RISC-V chips until switched to RV mode (1a86:8010) — one-click native switch in ${entryPoint} requires exactly 1 non-CH549 DAP probe with CommunicationLib available (legacy CH549 probes require MounRiver Studio).`;
+    }
+    return `${dapDevices.length} WCH-Link probes are currently in DAP mode (1a86:8012: ${ids}) and cannot flash RISC-V chips until switched to RV mode (1a86:8010) — leave only the single target non-CH549 DAP probe connected to switch in MRVC (requires CommunicationLib), or switch in MounRiver Studio.`;
+  }
+  // batch-skipped
+  return dapDevices.length === 1
+    ? `Skipped 1 WCH-Link probe in DAP mode (${dapDevices[0].deviceId}) — to include it, switch it to RV mode (1a86:8010) first (one-click native switch in MRVC "Select WCH-Link Debugger" requires exactly 1 non-CH549 DAP probe with CommunicationLib available; legacy CH549 probes require MounRiver Studio).`
+    : `Skipped ${dapDevices.length} WCH-Link probes in DAP mode (${ids}) — to include them, leave only one target non-CH549 DAP probe connected to switch in MRVC (requires CommunicationLib), or switch to RV mode (1a86:8010) in MounRiver Studio.`;
+}
+
+/** Best-effort DAP-only diagnosis after a legacy MCP hardware failure (R6-P3-8).
+ *  Strict product rule: ONLY reports DAP when ZERO RV-mode WCH-Links are
+ *  connected (if an active RV probe exists, returns null with zero interference). */
+async function bestEffortDapOnlyHint(
+  install: MrsInstall,
+  signal?: AbortSignal
+): Promise<{
+  dapDevices: Array<{ deviceId: string; index: number; label: string; mode: 'dap' }>;
+  hint: string;
+} | null> {
+  if (!isMultiLinkEffective(true, install).enabled || signal?.aborted) return null;
+  try {
+    const enumRes = await enumerateWchLinks(install, process.platform, signal);
+    const dapDevices = enumRes.dapDevices ?? [];
+    if (enumRes.devices.length > 0 || dapDevices.length === 0) return null;
+    const summary = dapDevices.map((d) => ({
+      deviceId: d.deviceId,
+      index: d.index,
+      label: d.label,
+      mode: 'dap' as const,
+    }));
+    const hint = formatDapSwitchGuidance(dapDevices, 'standalone');
+    return { dapDevices: summary, hint };
+  } catch {
+    return null;
+  }
+}
+
+/** Acquire a per-device cross-process lock for an MCP hardware operation when
+ *  multi-link mode is active, or fall back to acquiring the global lock if
+ *  `callTool` delegated locking to the handler (0.4.1 P2-2 / P2-4). */
+async function withMcpDeviceLock<T>(
+  toolName: string,
+  target: McpResolvedLink,
+  projectRoot: string | undefined,
+  fn: () => Promise<T>
+): Promise<T> {
+  // If `callTool` already acquired the legacy global link lock for this call
+  // (e.g. a plain call that later matched a historical receipt `deviceId`), the
+  // global lock already excludes every device lock and every other process —
+  // never attempt a conflicting per-device lock on top of our own global lock.
+  if (globalLockHeldStore.getStore() === true) return fn();
+  const deviceId = target.multi ? target.deviceId : undefined;
+  const lock = tryAcquireLinkLock({ owner: `mcp:${toolName}`, deviceId, projectRoot });
+  if (!lock.acquired) {
+    const holder = lock.owner ? ` (${lock.owner}${lock.pid ? `, pid ${lock.pid}` : ''})` : '';
+    const msg =
+      lock.reason === 'held'
+        ? `another WCH-Link operation is already in progress${holder}; retry after it finishes (lock: ${lock.lockPath})`
+        : `cannot acquire WCH-Link lock (${lock.lockPath}): ${lock.error ?? lock.reason}`;
+    throw new ToolError(msg);
+  }
+  try {
+    return await fn();
+  } finally {
+    lock.handle.release();
+  }
 }
 
 /** the refusal that asks the user how to proceed with an UNVERIFIED plan:
@@ -900,20 +1370,38 @@ function describeFlashPlanInputs(i: FlashPlanInputs): Record<string, unknown> {
 function unverifiedFlashError(
   message: string,
   unverified: 'missing' | 'stale' | 'legacy' | 'mismatch',
-  plan?: Record<string, unknown>
+  plan?: Record<string, unknown>,
+  toolName = 'mrvc_flash',
+  opts?: {
+    forcePreservesBoundReceipt?: boolean;
+    forcePreserveMode?: 'legacy' | 'standalone' | 'non-bound-multi' | 'batch-bound';
+  }
 ): ToolError {
+  // R14-P3-4 / R15-P3-7..9: whenever force:true will preserve an existing
+  // bound receipt instead of overwriting it, state that accurately instead of
+  // promising silent subsequent calls.
+  const mode = opts?.forcePreserveMode ?? 'legacy';
+  const forceReceiptNote = opts?.forcePreservesBoundReceipt
+    ? mode === 'standalone'
+      ? '(a forced flash on a standalone toolchain preserves the existing deviceId-bound receipt and does not overwrite it, so repeated identical calls will still require confirmation — re-run Download in the MRVC extension in legacy mode or use a full MounRiver Studio IDE to avoid re-confirming).'
+      : mode === 'non-bound-multi'
+        ? '(a forced flash to a non-bound probe while multiple probes are attached preserves the existing deviceId-bound receipt and does not overwrite it, so repeated identical calls will still require confirmation — target the bound probe or re-run Download in the MRVC extension to update the receipt).'
+        : mode === 'batch-bound'
+          ? '(a forced batch flash preserves the existing bound receipt whenever the bound probe does not succeed among multiple attached probes, so repeated identical calls will still require confirmation while the bound probe is offline — reconnect the bound probe or re-run Download in the MRVC extension to update the receipt).'
+          : '(a forced legacy flash preserves the existing deviceId-bound receipt and does not overwrite it, so repeated identical multiDevice: false calls will still require confirmation — drop multiDevice: false with deviceId or re-run Download in legacy mode to avoid re-confirming).'
+    : '(a successful forced flash records the receipt for these parameters, so later silent flashes of the same plan need no confirmation).';
   const decision =
     ' The user has two ways forward — ask which one they want and do nothing else until they answer: ' +
-    '(1) run Download in the MRVC extension once with the current parameters (project right-click → Download) — a successful download writes the receipt; then call mrvc_flash again; ' +
-    '(2) allow this flash without a verified receipt — call mrvc_flash again with force: true, ONLY after the user explicitly chose to force ' +
-    '(a successful forced flash records the receipt for these parameters, so later silent flashes of the same plan need no confirmation).';
+    `(1) run Download in the MRVC extension once with the current parameters (project right-click → Download) — a successful download writes the receipt; then call ${toolName} again; ` +
+    `(2) allow this flash without a verified receipt — call ${toolName} again with force: true, ONLY after the user explicitly chose to force ` +
+    forceReceiptNote;
   const shown = plan ? ' Plan awaiting the user\u2019s decision: ' + Object.entries(plan).map(([k, v]) => k + '=' + String(v)).join(', ') + '.' : '';
   return new ToolError(message + decision + shown, {
     needsUserConfirmation: true,
     unverified,
     options: [
-      { id: 'manual-download', how: 'the user runs Download in the MRVC extension once (writes the receipt); mrvc_flash is then called again without force' },
-      { id: 'force', how: 'mrvc_flash is called again with force: true — only after the user explicitly chose to force' },
+      { id: 'manual-download', how: `the user runs Download in the MRVC extension once (writes the receipt); ${toolName} is then called again without force` },
+      { id: 'force', how: `${toolName} is called again with force: true — only after the user explicitly chose to force` },
     ],
     ...(plan ? { plan } : {}),
   });
@@ -1143,17 +1631,40 @@ function killProcessTree(proc: ReturnType<typeof spawn>): void {
   }
 }
 
+let serverShuttingDown = false;
+
+/** Latch server shutdown so in-flight handlers cannot spawn new children
+ *  (OpenOCD, make, PowerShell, or post-cancel power restore) after shutdown
+ *  begins (R8-P2-4). Pass `false` only in unit tests to reset state. */
+export function setServerShuttingDown(shuttingDown: boolean): void {
+  serverShuttingDown = shuttingDown;
+  setBridgeShuttingDown(shuttingDown);
+}
+
 /** terminate every running child and WAIT for the close events — the exit
  *  paths call this so a client disconnect never orphans a make/OpenOCD
- *  session or the compiler children under it (round6 P2) */
-export async function terminateChildren(): Promise<void> {
-  const running = [...activeChildren.entries()];
-  if (!running.length) return;
-  for (const [proc] of running) killProcessTree(proc);
-  await Promise.race([
-    Promise.allSettled(running.map(([, closed]) => closed)),
-    new Promise((r) => setTimeout(r, 2000)),
-  ]);
+ *  session or the compiler children under it (round6 P2, R8-P2-4). */
+export async function terminateChildren(opts?: { shutdown?: boolean }): Promise<void> {
+  if (opts?.shutdown) setServerShuttingDown(true);
+  const deadline = Date.now() + 2500;
+  for (;;) {
+    const running = [...activeChildren.entries()];
+    for (const [proc] of running) killProcessTree(proc);
+    const remainingMs = Math.max(50, deadline - Date.now());
+    await Promise.all([
+      terminateBridgeChildren(),
+      running.length > 0
+        ? Promise.race([
+            Promise.allSettled(running.map(([, closed]) => closed)),
+            new Promise((r) => setTimeout(r, remainingMs)),
+          ])
+        : Promise.resolve(),
+    ]);
+    if (activeChildren.size === 0 || Date.now() >= deadline) break;
+    // Yield once so any handler continuation that raced before shutdown flag
+    // can be reaped in the next iteration before exiting.
+    await new Promise((r) => setTimeout(r, 20));
+  }
   activeChildren.clear();
 }
 
@@ -1171,7 +1682,7 @@ function runProcess(
     // callTool); absent when runProcess runs outside one (tests, probes) —
     // behavior is identical then (round16 P3 #98)
     const signal = currentCall.getStore();
-    if (signal?.aborted) {
+    if (serverShuttingDown || signal?.aborted) {
       reject(new Error(CANCELLED_MESSAGE));
       return;
     }
@@ -1243,6 +1754,7 @@ function runProcess(
       settleAfterGrace();
     };
     signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         if (settled) return;
@@ -1283,13 +1795,43 @@ function serializeHardware<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/** Per-project in-process serialization queue (0.4.1 R2-P2-2): keeps
+ *  multi-device hardware calls (which bypass `serializeHardware` for cross-
+ *  probe concurrency) strictly mutually exclusive with builds, deletes,
+ *  renames, and other flashes targeting the SAME project root, while distinct
+ *  projects and probes continue running concurrently. Always acquired OUTSIDE
+ *  `serializeHardware` to maintain a strict deadlock-free lock hierarchy. */
+const projectChains = new Map<string, Promise<unknown>>();
+
+function serializeProject<T>(projectRoot: string | undefined, fn: () => Promise<T>): Promise<T> {
+  if (!projectRoot) return fn();
+  // R8-P2-5: canonicalize mapped drive / UNC / junction / subst aliases via
+  // `normalizeLockProjectRoot` so alias paths serialize on the exact same key.
+  const key = normalizeLockProjectRoot(projectRoot) ?? foldPathOnPlatform(path.resolve(projectRoot));
+  const prev = projectChains.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => undefined);
+  projectChains.set(key, tail);
+  void tail.finally(() => {
+    if (projectChains.get(key) === tail) projectChains.delete(key);
+  });
+  return run;
+}
+
 const LINK_LOCK_TOOLS = new Set([
   'mrvc_flash',
+  'mrvc_flash_all_wchlinks',
   'mrvc_power_off_reset',
   'mrvc_set_power_output',
   'mrvc_check_wchlink_firmware',
 ]);
 
+// Note (R3-nit-1): synchronous config-write handlers (mrvc_repair_project,
+// mrvc_set_config_option, mrvc_manage_configurations, mrvc_set_build_exclusion,
+// and add/change/remove linked-folder tools) contain no `await`, so in
+// single-threaded Node they execute atomically to completion without
+// interleaving with in-process async builds/flashes and are intentionally kept
+// outside `SERIALIZED_TOOLS`.
 const SERIALIZED_TOOLS = new Set([
   ...LINK_LOCK_TOOLS,
   'mrvc_build',
@@ -1808,24 +2350,86 @@ function configIndexOrThrow(root: string, raw: unknown): { index: number; names:
  * completed with a marker.
  */
 async function bestEffortPowerOn(opts: {
+  install?: MrsInstall;
   openocd: string;
   boardCfg: string;
   voltage: PowerVoltage;
   root: string;
   buildDir: string;
   logBase: string;
+  target?: McpResolvedLink;
 }): Promise<boolean> {
+  if (serverShuttingDown) return false;
+  if (opts.target?.useNativeDll && opts.target.linkIndex !== undefined && opts.install) {
+    const res = await runWlinkPower(opts.install, {
+      voltage: opts.voltage,
+      state: 'on',
+      linkIndex: opts.target.linkIndex,
+      expectedDeviceName: opts.target.device?.deviceName,
+      wchLinkDll: resolveWchLinkDll(opts.install) ?? undefined,
+    });
+    return res.ok;
+  }
+  const logTag = opts.target?.multi ? freshFlashScriptTag() : undefined;
   for (let attempt = 0; attempt < 3; attempt++) {
-    const logPath = freshLogPath(opts.root, opts.buildDir, opts.logBase, attempt);
-    const passArgs = preparePowerPass({ boardCfg: opts.boardCfg, voltage: opts.voltage, state: 'on', logPath });
-    const run = await runProcess(opts.openocd, passArgs, opts.root, [], 60000, 64 * 1024);
-    const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
+    const logPath = freshLogPath(opts.root, opts.buildDir, opts.logBase, attempt, logTag);
+    const passArgs = preparePowerPass({
+      boardCfg: opts.boardCfg,
+      voltage: opts.voltage,
+      state: 'on',
+      logPath,
+      adapterSerial: opts.target?.adapterSerial,
+    });
+    let run: Awaited<ReturnType<typeof runProcess>>;
+    let logText = '';
+    try {
+      // The restore must survive a CANCELLED call: `runProcess` refuses to
+      // spawn under an aborted signal, so under the call's own context the ON
+      // pass was skipped and the target stayed de-energized (the native-DLL
+      // branch above never had that problem — it passes no signal). Run it
+      // outside the cancellation context; it stays bounded by its own 60 s
+      // timeout and is still reaped by `terminateChildren` on server exit.
+      run = await currentCall.run(undefined, () => runProcess(opts.openocd, passArgs, opts.root, [], 60000, 64 * 1024));
+      logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
+    } finally {
+      if (logTag) cleanupFlashScript(logPath);
+    }
     const verdict = powerPassVerdict('on', run.exitCode ?? undefined, logText, attempt);
     if (verdict.action === 'done') return true;
     if (verdict.action === 'fail') return false;
     await new Promise((r) => setTimeout(r, 500));
   }
   return false;
+}
+
+/** The catch-side restore shared by both MCP power tools: after any throw past
+ *  the start of the OFF pass, power the target back ON once (`restoreOff` is
+ *  at-most-once itself), and make a CLIENT CANCELLATION say whether that
+ *  restore succeeded — the bare "cancelled" message used to leave the caller
+ *  unaware that the rail could still be off. Non-cancellation errors already
+ *  describe their own restore attempt and are rethrown untouched. */
+async function restoreAfterPowerThrow(
+  e: unknown,
+  offAttempted: boolean,
+  restoreOff: () => Promise<boolean>
+): Promise<unknown> {
+  if (!offAttempted) return e;
+  let restored = false;
+  try {
+    restored = await restoreOff();
+  } catch {
+    /* the ON pass itself threw — reported as "not restored" below */
+  }
+  if (e instanceof Error && e.message === CANCELLED_MESSAGE) {
+    return new ToolError(
+      CANCELLED_MESSAGE +
+        (restored
+          ? ' — the power-off pass had started; an ON restore was executed, verify the target is powered'
+          : ' — the power-off pass had started and the ON restore did not complete; the target may remain unpowered'),
+      { cancelled: true, powerRestoreAttempted: true, powerRestored: restored }
+    );
+  }
+  return e;
 }
 
 const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record<string, unknown>>> = {
@@ -2920,7 +3524,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     const fileInfo = assertContainedMetaFile(realVsDir, 'compile_commands.json', true);
     const tmp = path.join(realVsDir, `compile_commands.json.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
     try {
-      fs.writeFileSync(tmp, JSON.stringify(entries, null, 1), { encoding: 'utf-8', flag: 'wx' });
+      fs.writeFileSync(tmp, serializeCompileDb(entries), { encoding: 'utf-8', flag: 'wx' });
       assertContainedMetaFile(realVsDir, 'compile_commands.json', true);
       for (let attempt = 0; ; attempt++) {
         try {
@@ -2947,6 +3551,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
   },
 
   async mrvc_flash(args) {
+    assertNoMultiDeviceArgConflict(args);
     const root = toolRoot(args);
     const cp = requireCproject(root);
     // THE hardware gate: a verified manual download with the current parameters.
@@ -2956,19 +3561,49 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     // download, or allow this flash) — only the user's choice may send it.
     const forced = args['force'] === true;
     const gate = checkFlashAck(root);
+    // R7-P2-3: preserve routing metadata (`linkMode` / `deviceId`) from a valid
+    // same-machine on-disk receipt even when `.template` changed (`stale`), so
+    // `force: true` retries and unverified plan previews route to the same probe.
+    const routingReceiptCtx =
+      gate.ok && gate.ack.plan
+        ? { hasPlan: true, deviceId: gate.ack.plan.deviceId, linkMode: gate.ack.plan.linkMode }
+        : readRoutingFlashReceiptCtx(root);
     if (!gate.ok && !forced) {
       // the summary is best-effort: a project that cannot even name its
-      // firmware still gets the plain gate refusal
+      // firmware still gets the plain gate refusal. Include target deviceId
+      // hint when multi-link applies (0.4.1 P2-2 / R7-P2-3).
       let plan: Record<string, unknown> | undefined;
+      let previewMultiEnabled = true;
       try {
-        plan = describeFlashPlanInputs(flashPlanInputs(args, root, cp));
+        const previewInputs = flashPlanInputs(args, root, cp);
+        previewMultiEnabled = isMultiLinkEffective(true, previewInputs.install).enabled;
+        let hintDeviceId: string | undefined;
+        if (args['multiDevice'] !== false && previewMultiEnabled) {
+          const explicit = typeof args['deviceId'] === 'string' && args['deviceId'].trim() ? normalizeDeviceId(args['deviceId']) : '';
+          const legacyOnly =
+            !explicit && args['multiDevice'] !== true && routingReceiptCtx?.linkMode === 'legacy' && !routingReceiptCtx.deviceId;
+          if (!legacyOnly) {
+            const bound = readWchLinkBinding(root)?.deviceId;
+            hintDeviceId = explicit || bound || routingReceiptCtx?.deviceId || undefined;
+          }
+        }
+        plan = describeFlashPlanInputs(previewInputs, hintDeviceId);
       } catch {
         plan = undefined;
       }
-      throw unverifiedFlashError(gate.message, gate.reason, plan);
+      // R14-P3-4 / R15-P3-7: a multiDevice:false OR standalone-toolchain call
+      // on a project whose same-machine receipt is bound to a deviceId will
+      // preserve that receipt when forced — never promise silent later calls.
+      const legacyFlag = args['multiDevice'] === false;
+      const preservesOnEarlyForce = Boolean((legacyFlag || !previewMultiEnabled) && routingReceiptCtx?.hasPlan && routingReceiptCtx.deviceId);
+      throw unverifiedFlashError(gate.message, gate.reason, plan, 'mrvc_flash', {
+        forcePreservesBoundReceipt: preservesOnEarlyForce,
+        ...(preservesOnEarlyForce ? { forcePreserveMode: legacyFlag ? 'legacy' : 'standalone' } : {}),
+      });
     }
     const inputs = flashPlanInputs(args, root, cp);
-    const plan = prepareFlash({
+    const target = await resolveMcpWchLink(inputs.install, args, root, routingReceiptCtx);
+    const flashOpts = {
       buildDir: inputs.buildDir,
       address: inputs.address,
       verify: inputs.verify,
@@ -2977,13 +3612,21 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       firmware: inputs.fw.file,
       eraseAll: inputs.eraseAll,
       banks: inputs.banks,
-    });
-    // round4 P1: the receipt binds the plan that actually ran — the MCP plan
-    // must fingerprint-match it field by field (the verified download's
-    // parameters came from extension settings this server does not read, so
-    // any deviation is refused and the recorded plan is quoted for alignment)
+      adapterSerial: target.adapterSerial,
+    };
+    // Pure in-memory script build BEFORE gate & device lock (0.4.1 R2-P2-2):
+    // a refused or lock-busy call never overwrites `<buildDir>/mrvc_flash.cfg`.
+    const builtPlan = buildFlashPlan(flashOpts);
+    const legacyRequested = args['multiDevice'] === false;
+    // round4 P1 / R12-P3-6: the receipt binds the plan that actually ran — the
+    // MCP plan must fingerprint-match it field by field. Under explicit
+    // `multiDevice: false` (`legacyRequested`), build `fp` with legacy metadata
+    // (`deviceId: undefined, linkMode: 'legacy'`) so refusal text never prints
+    // a routed Windows index>=1 `device=...` that cannot be passed alongside
+    // `multiDevice: false`, while `samePhysicalDeviceId` below still checks
+    // `target.device`/`target.deviceId` for physical-probe equivalence.
     const fp = fingerprintFlashPlan({
-      scriptPath: plan.scriptPath,
+      scriptText: builtPlan.scriptText,
       firmware: inputs.fw.file,
       boardCfg: inputs.boardCfg,
       openocdExe: inputs.openocd,
@@ -2993,6 +3636,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       eraseAll: inputs.eraseAll,
       banks: inputs.banks,
       powerOn: null,
+      deviceId: legacyRequested ? undefined : target.deviceId,
+      linkMode: legacyRequested ? 'legacy' : target.multi ? 'multi' : 'legacy',
     });
     // how the plan stands against the receipt: `unverifiedPlan` false means
     // the receipt verifies this exact plan
@@ -3010,7 +3655,18 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
         'the flash receipt lacks a plan fingerprint (legacy receipt) — ask the user to re-run Download in the MRVC extension once with the current build so the receipt records the verified plan';
     } else {
       const rec = gate.ack.plan;
-      const diff = diffPlanFingerprint(fp, rec);
+      // R4-P3-2: when the verified receipt itself has no `deviceId` (unbound
+      // project or single-probe fallback), explicit `deviceId` /
+      // `multiDevice: true` calls must not be rejected solely on `deviceId`.
+      // R8-P3-4: when duplicate USB serial demotion toggles the SAME physical
+      // bound probe between `sn:<SERIAL>` and `loc:<LOCATION>`, treat them as
+      // physically equivalent via the project binding while keeping strict
+      // rejection for any different probe.
+      const rawDiff = diffPlanFingerprint(fp, rec);
+      const bindingForMatch = readWchLinkBinding(root);
+      const samePhysDevice =
+        !rec.deviceId || samePhysicalDeviceId(rec.deviceId, target.device, target.deviceId, bindingForMatch);
+      const diff = samePhysDevice ? rawDiff.filter((f) => f !== 'deviceId') : rawDiff;
       if (diff.length > 0) {
         unverifiedPlan = true;
         unverified = 'mismatch';
@@ -3029,55 +3685,738 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
             ' Only the flash script differs while every recorded field matches. The script hash is taken over the lower-cased script text, so letter case is never the cause; common causes are a firmware HEX base address / bank offset change (e.g. linker script ORIGIN change), a receipt written before this rule (its hash was taken over the original text — one more manual Download records it anew), or an extension and MCP server build that generate different scripts — re-run Download in the MRVC extension and re-export the MCP server so both come from the same version.'
           );
         }
-        refusal =
-          'the requested flash plan differs from the verified one (differing: ' +
-          diff.join(', ') +
-          ') — recorded plan: ' +
-          describePlanFingerprint(rec) +
-          ' [computed: ' +
-          describePlanFingerprint(fp) +
-          ']' +
-          '. Re-run Download in the MRVC extension with the current parameters, or pass exactly the recorded parameters (they were captured from the extension settings, which this server does not read).' +
-          hints.join('');
+        // R12-P3-14 / R13-P3-7 / R13-P3-8 / R15-P3-7: when the caller requested
+        // `multiDevice: false` OR fell back to legacy single-link mode under a
+        // standalone toolchain (`!target.multi`), and the verified receipt is
+        // bound to a specific `deviceId` that could not be matched as the same
+        // physical probe, emit dedicated unambiguous guidance without recommending
+        // an unpassable `deviceId`.
+        const effectiveLegacy = legacyRequested || !target.multi;
+        if (effectiveLegacy && rec.deviceId && !samePhysDevice) {
+          const otherDiffs = diff.filter((f) => f !== 'deviceId');
+          const otherNote = otherDiffs.length ? ` (also differing: ${otherDiffs.join(', ')})` : '';
+          const mismatchDetail = target.deviceId ? ' — the currently attached probe does not match the bound receipt' : '';
+          refusal = legacyRequested
+            ? `the verified flash receipt is bound to WCH-Link "${rec.deviceId}", which cannot be satisfied in legacy single-link mode (multiDevice: false)${mismatchDetail}${otherNote}; ` +
+              `deviceId cannot be passed together with multiDevice: false — drop multiDevice: false and pass deviceId: "${rec.deviceId}" (only if that verified probe is attached), re-run Download in the MRVC extension in legacy mode, or ask the user whether to proceed with force: true (which preserves the existing bound receipt).` +
+              hints.join('')
+            : `the verified flash receipt is bound to WCH-Link "${rec.deviceId}", which cannot be satisfied under a standalone toolchain install (multi-WCH-Link routing requires a full MounRiver Studio IDE)${otherNote}; ` +
+              `re-run Download in the MRVC extension in legacy mode, switch to a full MounRiver Studio IDE installation, or ask the user whether to proceed with force: true (which preserves the existing bound receipt).` +
+              hints.join('');
+        } else {
+          // R13-P3-7 / R15-P3-7: when legacy/standalone mode matched the same
+          // physical probe (or cannot pass deviceId) while another plan field
+          // differed, omit recorded `deviceId` from the summary and give accurate
+          // guidance.
+          const recForDesc = effectiveLegacy && rec.deviceId ? { ...rec, deviceId: undefined } : rec;
+          const legacyDeviceNote =
+            effectiveLegacy && rec.deviceId
+              ? legacyRequested
+                ? ' Note: deviceId cannot be passed together with multiDevice: false — align the differing fields while keeping multiDevice: false without deviceId, or drop multiDevice: false first.'
+                : ' Note: standalone toolchain installs do not accept deviceId (requires a full MounRiver Studio IDE) — align the differing fields in legacy mode, or re-run Download in the MRVC extension.'
+              : '';
+          refusal =
+            'the requested flash plan differs from the verified one (differing: ' +
+            diff.join(', ') +
+            ') — recorded plan: ' +
+            describePlanFingerprint(recForDesc) +
+            ' [computed: ' +
+            describePlanFingerprint(fp) +
+            ']' +
+            '. Re-run Download in the MRVC extension with the current parameters, or pass exactly the recorded parameters (they were captured from the extension settings, which this server does not read).' +
+            legacyDeviceNote +
+            hints.join('');
+        }
       }
     }
-    if (unverifiedPlan && !forced) throw unverifiedFlashError(refusal, unverified, describeFlashPlanInputs(inputs));
-    const run = await runProcess(inputs.openocd, plan.args, root, [], 300000, 192 * 1024);
-    const succeeded = run.exitCode === 0 && !run.timedOut;
+    // R11-P3-5 / R12-P3-6 / R15-P3-7 / R15-P3-8: compute the exact same
+    // receipt-preservation decision that the forced branch will execute so the
+    // refusal text never contradicts force:true (covers legacy, standalone, and
+    // non-legacy non-bound multi-probe targets).
+    if (unverifiedPlan && !forced) {
+      const existingBoundReceipt = Boolean(routingReceiptCtx?.hasPlan && routingReceiptCtx.deviceId);
+      const projectBinding = readWchLinkBinding(root);
+      const previewDecision = resolveReceiptPolicy({
+        targetDevice: legacyRequested ? undefined : target.device,
+        targetDeviceId: legacyRequested ? undefined : target.deviceId,
+        boundBinding: projectBinding,
+        boundDeviceId: !projectBinding && existingBoundReceipt ? routingReceiptCtx?.deviceId ?? undefined : undefined,
+        multiEnabled: !legacyRequested && target.multi,
+        allowUnboundFallback: !legacyRequested && target.multi && target.deviceCount <= 1,
+        allowLegacyOverwrite: (legacyRequested || !target.multi) && !existingBoundReceipt,
+      });
+      const forcePreserves = !previewDecision.write && Boolean(projectBinding || existingBoundReceipt);
+      const forcePreserveMode: 'legacy' | 'standalone' | 'non-bound-multi' = legacyRequested
+        ? 'legacy'
+        : !target.multi
+          ? 'standalone'
+          : 'non-bound-multi';
+      throw unverifiedFlashError(
+        refusal,
+        unverified,
+        describeFlashPlanInputs(inputs, legacyRequested || !target.multi ? undefined : target.deviceId),
+        'mrvc_flash',
+        { forcePreservesBoundReceipt: forcePreserves, ...(forcePreserves ? { forcePreserveMode } : {}) }
+      );
+    }
+    const execOutcome = await withMcpDeviceLock('mrvc_flash', target, root, async () => {
+      const signal = currentCall.getStore();
+      if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      if (target.useNativeDll && target.linkIndex !== undefined) {
+        const db = scanChipDb(chipDbRoot(inputs.install.resourcesDir));
+        const control = db.available ? chipForTemplate(db, inputs.tpl.values) : undefined;
+        const chipId = control && control.id > 0 ? control.id : 0;
+        if (chipId <= 0) {
+          throw new ToolError(
+            `cannot flash via native WCH-Link DLL (index ${target.linkIndex}): target chip in .template is not recognized in the MRS chip database`
+          );
+        }
+        const clk = Number((inputs.tpl.values['CLKSpeed'] ?? '1').trim());
+        const clkSpeed = clk === 2 || clk === 3 ? clk : 1;
+        const dbgMode = (inputs.tpl.values['DebugInterfaceMode'] ?? '0').trim() === '1' ? 1 : 0;
+        const parsedAddr = /^0x/i.test(inputs.address) ? parseInt(inputs.address.slice(2), 16) : parseInt(inputs.address, 10);
+        const addrNum = Number.isFinite(parsedAddr) ? parsedAddr : 0;
+        // P1-1: honor .template Erase All (`inputs.eraseAll`), never hardcode `erase: true`.
+        // P1-3: forward `flashType` and `signal` for External Flash guard & notifications/cancelled.
+        const nativeRes = await runWlinkFlash(inputs.install, {
+          chipId,
+          clkSpeed,
+          dbgMode,
+          address: addrNum,
+          firmwarePath: inputs.fw.file,
+          erase: inputs.eraseAll,
+          program: true,
+          verify: inputs.verify,
+          reset: inputs.reset,
+          sdiPrint: false,
+          flashType: inputs.tpl.values['Flash Type'],
+          linkIndex: target.linkIndex,
+          expectedDeviceName: target.device?.deviceName,
+          wchLinkDll: resolveWchLinkDll(inputs.install) ?? undefined,
+          signal,
+        });
+        if (nativeRes.cancelled || signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+        return {
+          succeeded: nativeRes.ok,
+          exitCode: nativeRes.ok ? 0 : (nativeRes.code ?? 1),
+          timedOut: nativeRes.timedOut === true,
+          tail: nativeRes.ok ? 'McuCompilerDll flash succeeded' : (nativeRes.error ?? `native flash failed (code ${nativeRes.code ?? '?'})`),
+          truncated: false,
+          transport: 'native-dll' as const,
+        };
+      }
+      const scriptTag = target.multi ? freshFlashScriptTag() : undefined;
+      const taggedScriptPath = scriptTag ? path.join(inputs.buildDir, `mrvc_flash.${scriptTag}.cfg`) : undefined;
+      try {
+        const diskPlan = prepareFlash({ ...flashOpts, scriptTag });
+        const run = await runProcess(inputs.openocd, diskPlan.args, root, [], 300000, 192 * 1024);
+        return {
+          succeeded: run.exitCode === 0 && !run.timedOut,
+          exitCode: run.exitCode,
+          timedOut: run.timedOut,
+          tail: run.tail,
+          truncated: run.truncated,
+          transport: 'openocd' as const,
+        };
+      } finally {
+        if (taggedScriptPath) cleanupFlashScript(taggedScriptPath);
+      }
+    });
+    const succeeded = execOutcome.succeeded;
     const result: Record<string, unknown> = {
       ok: succeeded,
-      exitCode: run.exitCode,
-      timedOut: run.timedOut,
+      exitCode: execOutcome.exitCode,
+      timedOut: execOutcome.timedOut,
       firmware: inputs.fw.file,
       address: inputs.address,
       boardCfg: inputs.boardCfg,
       verifiedBy: !unverifiedPlan && gate.ok ? gate.ack.time : '',
-      outputTail: run.tail,
-      outputTruncated: run.truncated,
+      outputTail: execOutcome.tail,
+      outputTruncated: execOutcome.truncated,
     };
+    if (target.multi) {
+      result['deviceId'] = target.deviceId;
+      result['linkIndex'] = target.linkIndex;
+      result['transport'] = execOutcome.transport;
+    }
     if (inputs.fw.note) result['note'] = inputs.fw.note;
     if (forced && unverifiedPlan) {
       // the user's go-ahead stands in for the manual download: a SUCCESSFUL
-      // forced run verifies exactly the plan that ran, so later silent
-      // flashes of the same plan need no new confirmation. A failed run
-      // verifies nothing and records nothing.
+      // forced run verifies the plan using the unified `resolveReceiptPolicy`
+      // (R4-P3-1: unbound or bound-mismatch sole probe writes a deviceId-less
+      // receipt rather than baking a foreign probe's deviceId into a bound
+      // project; matching bound probe writes its canonical deviceId).
       result['forced'] = true;
-      const written = succeeded && writeFlashAck(root, fp) !== null;
+      const existingBoundReceipt = Boolean(routingReceiptCtx?.hasPlan && routingReceiptCtx.deviceId);
+      const projectBinding = readWchLinkBinding(root);
+      const receiptLinkMode: 'legacy' | 'multi' = legacyRequested ? 'legacy' : target.multi ? 'multi' : 'legacy';
+      const receiptDecision = resolveReceiptPolicy({
+        // R10-P3-2: when caller explicitly passed `multiDevice: false`, keep
+        // legacy receipt/force semantics (preserving any existing deviceId-bound
+        // receipt and tagging new receipts `linkMode: 'legacy'`) even when
+        // Windows routed a sole RV probe at index >= 1 over native DLL.
+        targetDevice: legacyRequested ? undefined : target.device,
+        targetDeviceId: legacyRequested ? undefined : target.deviceId,
+        boundBinding: projectBinding,
+        // a project with no binding file can still carry a deviceId-bound receipt
+        // (e.g. an earlier multi download); treat that receipt as the bound device
+        // so a legacy / non-bound forced flash preserves it instead of downgrading it
+        boundDeviceId: !projectBinding && existingBoundReceipt ? routingReceiptCtx?.deviceId ?? undefined : undefined,
+        multiEnabled: !legacyRequested && target.multi,
+        // R5-P3-1 + R6-P3-1 + R7-P3-2 + R10-P3-2:
+        // - multi-device: only fall back to a deviceId-less receipt when <=1 probe is attached.
+        // - legacy (`multiDevice: false` or !target.multi): allow writing a legacy receipt when
+        //   NO existing `deviceId`-bound receipt is present (preventing a repeated force loop on
+        //   bound projects with missing/legacy receipts), while preserving any existing
+        //   `deviceId`-bound receipt against downgrade.
+        allowUnboundFallback: !legacyRequested && target.multi && target.deviceCount <= 1,
+        allowLegacyOverwrite: (legacyRequested || !target.multi) && !existingBoundReceipt,
+      });
+      const receiptFp =
+        receiptDecision.deviceId === fp.deviceId && receiptLinkMode === fp.linkMode
+          ? fp
+          : fingerprintFlashPlan({
+              scriptText: builtPlan.scriptText,
+              firmware: inputs.fw.file,
+              boardCfg: inputs.boardCfg,
+              openocdExe: inputs.openocd,
+              address: inputs.address,
+              verify: inputs.verify,
+              reset: inputs.reset,
+              eraseAll: inputs.eraseAll,
+              banks: inputs.banks,
+              powerOn: null,
+              deviceId: receiptDecision.deviceId,
+              linkMode: receiptLinkMode,
+            });
+      const written = succeeded && receiptDecision.write && writeFlashAck(root, receiptFp) !== null;
       result['receiptWritten'] = written;
-      if (succeeded && !written) {
+      if (succeeded && !receiptDecision.write) {
+        const preservedMsg =
+          legacyRequested || !target.multi
+            ? 'existing deviceId-bound receipt was preserved — legacy forced flash did not downgrade it'
+            : projectBinding
+              ? 'existing project binding receipt was preserved — forced flash to a non-bound probe while multiple probes are attached did not overwrite it'
+              : 'existing deviceId-bound receipt was preserved — forced flash to a non-bound probe while multiple probes are attached did not overwrite it';
+        result['note'] = result['note'] ? `${String(result['note'])} ${preservedMsg}` : preservedMsg;
+      } else if (succeeded && receiptDecision.write && !written) {
         result['note'] =
           (result['note'] ? String(result['note']) + ' ' : '') +
           'the verification receipt could not be written (.vscode/mrvc not writable or its .gitignore could not be confirmed) — the next silent flash will ask again';
       }
     }
     if (!result['ok']) {
-      result['hint'] =
-        'openocd ended without success — see outputTail; common causes: no WCH-Link attached / another tool holds it, wrong board cfg, target not powered';
+      const baseHint =
+        execOutcome.transport === 'native-dll'
+          ? 'native WCH-Link DLL flash ended without success — see outputTail; common causes: target not powered, wrong chip in .template, or probe unplugged'
+          : 'openocd ended without success — see outputTail; common causes: no WCH-Link attached / another tool holds it, wrong board cfg, target not powered';
+      const dapDiag = !target.multi ? await bestEffortDapOnlyHint(inputs.install, currentCall.getStore()) : null;
+      if (dapDiag) {
+        result['dapDevices'] = dapDiag.dapDevices;
+        result['hint'] = `${dapDiag.hint} (${baseHint})`;
+      } else {
+        result['hint'] = baseHint;
+      }
     }
     return result;
   },
 
+  async mrvc_flash_all_wchlinks(args) {
+    const root = toolRoot(args);
+    const cp = requireCproject(root);
+    // Multi-WCH-Link batch flashing requires a full MounRiver Studio IDE
+    // installation (standalone toolchain packages stay on legacy single-link).
+    const install = resolveInstall(typeof args['mrsInstallPath'] === 'string' ? String(args['mrsInstallPath']) : undefined);
+    if (!install) throw new ToolError('no valid MRS install found (see mrvc_get_install_info)');
+    if (!isMultiLinkEffective(true, install).enabled) {
+      throw new ToolError(
+        'batch flashing to all WCH-Links requires a full MounRiver Studio IDE installation (standalone toolchain packages only support default single-link mode)',
+        { reason: 'requires-ide', installKind: install.kind }
+      );
+    }
+    // Same HARD GATE as mrvc_flash, except `deviceId` is exempted from the
+    // fingerprint diff because batch flashing intentionally targets every
+    // currently attached probe.
+    const forced = args['force'] === true;
+    const gate = checkFlashAck(root);
+    const batchBinding = readWchLinkBinding(root);
+    const batchRoutingReceiptCtx = readRoutingFlashReceiptCtx(root);
+    const batchReceiptBoundDeviceId =
+      !batchBinding && batchRoutingReceiptCtx?.hasPlan && batchRoutingReceiptCtx.deviceId
+        ? batchRoutingReceiptCtx.deviceId
+        : undefined;
+    const batchHasBoundTarget = Boolean(batchBinding || batchReceiptBoundDeviceId);
+    if (!gate.ok && !forced) {
+      let plan: Record<string, unknown> | undefined;
+      try {
+        const previewInputs = flashPlanInputs(args, root, cp);
+        plan = describeFlashPlanInputs(previewInputs);
+      } catch {
+        plan = undefined;
+      }
+      throw unverifiedFlashError(gate.message, gate.reason, plan, 'mrvc_flash_all_wchlinks', {
+        forcePreservesBoundReceipt: batchHasBoundTarget,
+        ...(batchHasBoundTarget ? { forcePreserveMode: 'batch-bound' as const } : {}),
+      });
+    }
+    const inputs = flashPlanInputs(args, root, cp);
+    const baseFlashOpts = {
+      buildDir: inputs.buildDir,
+      address: inputs.address,
+      verify: inputs.verify,
+      reset: inputs.reset,
+      boardCfg: inputs.boardCfg,
+      firmware: inputs.fw.file,
+      eraseAll: inputs.eraseAll,
+      banks: inputs.banks,
+    };
+    // Pure in-memory plan build before gate & per-device lock (0.4.1 R2-P2-2):
+    // zero disk writes to `<buildDir>/mrvc_flash.cfg` if refused or no probes found.
+    const basePlan = buildFlashPlan(baseFlashOpts);
+    const baseFp = fingerprintFlashPlan({
+      scriptText: basePlan.scriptText,
+      firmware: inputs.fw.file,
+      boardCfg: inputs.boardCfg,
+      openocdExe: inputs.openocd,
+      address: inputs.address,
+      verify: inputs.verify,
+      reset: inputs.reset,
+      eraseAll: inputs.eraseAll,
+      banks: inputs.banks,
+      powerOn: null,
+      linkMode: 'multi',
+    });
+    let unverifiedPlan = false;
+    let unverified: 'missing' | 'stale' | 'legacy' | 'mismatch' = 'missing';
+    let refusal = '';
+    if (!gate.ok) {
+      unverifiedPlan = true;
+      unverified = gate.reason;
+      refusal = gate.message;
+    } else if (!gate.ack.plan) {
+      unverifiedPlan = true;
+      unverified = 'legacy';
+      refusal =
+        'the flash receipt lacks a plan fingerprint (legacy receipt) — ask the user to re-run Download in the MRVC extension once with the current build so the receipt records the verified plan';
+    } else {
+      const rec = gate.ack.plan;
+      const diff = diffPlanFingerprint(baseFp, rec).filter((f) => f !== 'deviceId');
+      if (diff.length > 0) {
+        unverifiedPlan = true;
+        unverified = 'mismatch';
+        const hints: string[] = [];
+        if (rec.powerOn) {
+          hints.push(
+            ' The verified download used the power-off-reset rail flow (powerOn=' +
+              rec.powerOn +
+              '), which this tool does not replicate — ask the user to download via the extension, or run mrvc_power_off_reset separately.'
+          );
+        }
+        if (diff.length === 1 && diff[0] === 'script') {
+          hints.push(
+            ' Only the flash script differs while every recorded field matches. Re-run Download in the MRVC extension and re-export the MCP server so both come from the same version.'
+          );
+        }
+        // R14-nit-7: batch flashing exempts `deviceId` (and the tool schema does
+        // not accept it), so omit `device=` from the recorded-plan description.
+        const recForDesc = rec.deviceId ? { ...rec, deviceId: undefined } : rec;
+        refusal =
+          'the requested flash plan differs from the verified one (differing: ' +
+          diff.join(', ') +
+          ') — recorded plan: ' +
+          describePlanFingerprint(recForDesc) +
+          ' [computed: ' +
+          describePlanFingerprint(baseFp) +
+          ']' +
+          '. Re-run Download in the MRVC extension with the current parameters, or pass exactly the recorded parameters.' +
+          hints.join('');
+      }
+    }
+    if (unverifiedPlan && !forced) {
+      throw unverifiedFlashError(refusal, unverified, describeFlashPlanInputs(inputs), 'mrvc_flash_all_wchlinks', {
+        forcePreservesBoundReceipt: batchHasBoundTarget,
+        ...(batchHasBoundTarget ? { forcePreserveMode: 'batch-bound' as const } : {}),
+      });
+    }
+    const signal = currentCall.getStore();
+    if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+    const enumRes = await enumerateWchLinks(inputs.install, process.platform, signal);
+    if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+    if (enumRes.error && enumRes.devices.length === 0) {
+      throw new ToolError(`failed to enumerate WCH-Link probes: ${enumRes.error}`, {
+        reason: 'enum-failed',
+      });
+    }
+    const devices = enumRes.devices;
+    const dapDevices = enumRes.dapDevices ?? [];
+    if (devices.length === 0) {
+      const dapHint = formatDapSwitchGuidance(dapDevices, 'inline');
+      throw new ToolError(
+        `no RV-mode WCH-Link probe is connected${dapHint} — connect at least one WCH-Link and retry (or call mrvc_list_wchlinks)`,
+        {
+          reason: 'no-link',
+          devices: [],
+          ...(dapDevices.length
+            ? {
+                dapDevices: dapDevices.map((d) => ({
+                  deviceId: d.deviceId,
+                  index: d.index,
+                  label: d.label,
+                  mode: 'dap' as const,
+                })),
+              }
+            : {}),
+        }
+      );
+    }
+    const isWin = process.platform === 'win32';
+    // Lazy-scanned chip database shared between native DLL parameter lookup
+    // and OpenOCD target-chip family guard (0.4.1 R2-P3-1).
+    let batchChipDb: ChipDb | undefined;
+    const getBatchChipDb = (): ChipDb => {
+      if (!batchChipDb) batchChipDb = scanChipDb(chipDbRoot(inputs.install.resourcesDir));
+      return batchChipDb;
+    };
+    // Resolve native DLL parameters once if any connected Windows probe uses index >= 1.
+    let nativeChipId = 0;
+    let nativeClkSpeed = 1;
+    let nativeDbgMode = 0;
+    let nativeAddrNum = 0;
+    if (isWin && devices.some((d) => d.index >= 1)) {
+      const db = getBatchChipDb();
+      const control = db.available ? chipForTemplate(db, inputs.tpl.values) : undefined;
+      nativeChipId = control && control.id > 0 ? control.id : 0;
+      const clk = Number((inputs.tpl.values['CLKSpeed'] ?? '1').trim());
+      nativeClkSpeed = clk === 2 || clk === 3 ? clk : 1;
+      nativeDbgMode = (inputs.tpl.values['DebugInterfaceMode'] ?? '0').trim() === '1' ? 1 : 0;
+      const parsedAddr = /^0x/i.test(inputs.address) ? parseInt(inputs.address.slice(2), 16) : parseInt(inputs.address, 10);
+      nativeAddrNum = Number.isFinite(parsedAddr) ? parsedAddr : 0;
+    }
+    const results: Array<Record<string, unknown>> = [];
+    const succeededIds = new Set<string>();
+    let succeeded = 0;
+    let failed = 0;
+    let cancelledCount = 0;
+    let skipped = 0;
+    let cancelled = false;
+    for (const dev of devices) {
+      const baseEntry = {
+        deviceId: dev.deviceId,
+        linkIndex: dev.index,
+        label: dev.label,
+        serialPort: dev.serialPort ?? null,
+      };
+      if (cancelled || signal?.aborted) {
+        cancelled = true;
+        skipped++;
+        results.push({ ...baseEntry, status: 'skipped', ok: false, error: CANCELLED_MESSAGE });
+        continue;
+      }
+      const lock = tryAcquireLinkLock({ owner: 'mcp:mrvc_flash_all_wchlinks', deviceId: dev.deviceId, projectRoot: root });
+      if (!lock.acquired) {
+        const holder = lock.owner ? ` (${lock.owner}${lock.pid ? `, pid ${lock.pid}` : ''})` : '';
+        const errMsg =
+          lock.reason === 'held'
+            ? `another WCH-Link operation is already in progress on this probe${holder} (lock: ${lock.lockPath})`
+            : `cannot acquire WCH-Link lock (${lock.lockPath}): ${lock.error ?? lock.reason}`;
+        failed++;
+        results.push({ ...baseEntry, status: 'failed', ok: false, error: errMsg });
+        continue;
+      }
+      try {
+        // R2-P2-3: unified POSIX OpenOCD serial gate (unique `sn:` required when >=2
+        // probes are attached, validated against ADAPTER_SERIAL_RE; sole probe
+        // without a serial runs cleanly without `adapter serial`).
+        const posixSer = resolvePosixAdapterSerial(dev, devices.length);
+        if (!posixSer.ok) {
+          failed++;
+          results.push({
+            ...baseEntry,
+            status: 'failed',
+            ok: false,
+            transport: 'openocd',
+            error: posixSer.message,
+          });
+          continue;
+        }
+        if (isWin && dev.index >= 1) {
+          if (nativeChipId <= 0) {
+            failed++;
+            results.push({
+              ...baseEntry,
+              status: 'failed',
+              ok: false,
+              transport: 'native-dll',
+              error: `cannot flash via native WCH-Link DLL (index ${dev.index}): target chip in .template is not recognized in the MRS chip database`,
+            });
+            continue;
+          }
+          const nativeRes = await runWlinkFlash(inputs.install, {
+            chipId: nativeChipId,
+            clkSpeed: nativeClkSpeed,
+            dbgMode: nativeDbgMode,
+            address: nativeAddrNum,
+            firmwarePath: inputs.fw.file,
+            erase: inputs.eraseAll,
+            program: true,
+            verify: inputs.verify,
+            reset: inputs.reset,
+            sdiPrint: false,
+            flashType: inputs.tpl.values['Flash Type'],
+            linkIndex: dev.index,
+            expectedDeviceName: dev.deviceName,
+            wchLinkDll: resolveWchLinkDll(inputs.install) ?? undefined,
+            signal,
+          });
+          if (nativeRes.cancelled || signal?.aborted) {
+            cancelled = true;
+            cancelledCount++;
+            results.push({
+              ...baseEntry,
+              status: 'cancelled',
+              ok: false,
+              transport: 'native-dll',
+              error: CANCELLED_MESSAGE,
+            });
+            continue;
+          }
+          if (nativeRes.ok) {
+            succeeded++;
+            succeededIds.add(dev.deviceId);
+          } else {
+            failed++;
+          }
+          results.push({
+            ...baseEntry,
+            status: nativeRes.ok ? 'ok' : 'failed',
+            ok: nativeRes.ok,
+            exitCode: nativeRes.ok ? 0 : (nativeRes.code ?? 1),
+            timedOut: nativeRes.timedOut === true,
+            transport: 'native-dll',
+            outputTail: nativeRes.ok
+              ? 'McuCompilerDll flash succeeded'
+              : (nativeRes.error ?? `native flash failed (code ${nativeRes.code ?? '?'})`),
+          });
+        } else {
+          // R2-P3-1: because batch flashing exempts `deviceId` and visits every
+          // attached probe, run the same target-chip family guard before OpenOCD
+          // that the VS Code batch command runs (Windows index 0 and POSIX sole
+          // probe; skipped on POSIX >=2 where libmcuupdate cannot target by index).
+          const skipPosixMultiDll = !isWin && devices.length >= 2;
+          if (!skipPosixMultiDll && fs.existsSync(wchlinkFirmwareCfgPath(inputs.install))) {
+            const db = getBatchChipDb();
+            if (db.available) {
+              const mismatch = await guardLinkedChip(db, inputs.tpl.values, async () => {
+                try {
+                  const r = await runWlinkOp(inputs.install, 'queryMcuId', {
+                    chipId: 0,
+                    clkSpeed: 1,
+                    dbgMode: 0,
+                    linkIndex: dev.index,
+                    signal,
+                  });
+                  return { result: r.result, initState: r.initState };
+                } catch {
+                  return {};
+                }
+              });
+              if (signal?.aborted) {
+                cancelled = true;
+                skipped++;
+                results.push({
+                  ...baseEntry,
+                  status: 'skipped',
+                  ok: false,
+                  transport: 'openocd',
+                  error: CANCELLED_MESSAGE,
+                });
+                continue;
+              }
+              if (mismatch) {
+                failed++;
+                results.push({
+                  ...baseEntry,
+                  status: 'failed',
+                  ok: false,
+                  transport: 'openocd',
+                  error: `target chip mismatch: connected chip is ${mismatch.connected}, expected ${mismatch.expected}`,
+                });
+                continue;
+              }
+            }
+          }
+          const devTag = freshFlashScriptTag();
+          const devScriptPath = path.join(inputs.buildDir, `mrvc_flash.${devTag}.cfg`);
+          try {
+            // Write an invocation-isolated OpenOCD script INSIDE the per-device
+            // lock (R3-P3-1 / R4-P3-4) so concurrent cross-process flashes of
+            // the same project to distinct probes never overwrite each other's
+            // script, and even a write failure cleans up the tagged path.
+            const devPlan = prepareFlash({
+              ...baseFlashOpts,
+              adapterSerial: posixSer.adapterSerial,
+              scriptTag: devTag,
+            });
+            const run = await runProcess(inputs.openocd, devPlan.args, root, [], 300000, 192 * 1024);
+            const devOk = run.exitCode === 0 && !run.timedOut;
+            if (devOk) {
+              succeeded++;
+              succeededIds.add(dev.deviceId);
+            } else {
+              failed++;
+            }
+            results.push({
+              ...baseEntry,
+              status: devOk ? 'ok' : 'failed',
+              ok: devOk,
+              exitCode: run.exitCode,
+              timedOut: run.timedOut,
+              transport: 'openocd',
+              outputTail: run.tail,
+              outputTruncated: run.truncated,
+            });
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            if (msg === CANCELLED_MESSAGE || signal?.aborted) {
+              cancelled = true;
+              cancelledCount++;
+              results.push({
+                ...baseEntry,
+                status: 'cancelled',
+                ok: false,
+                transport: 'openocd',
+                error: CANCELLED_MESSAGE,
+              });
+            } else {
+              failed++;
+              results.push({
+                ...baseEntry,
+                status: 'failed',
+                ok: false,
+                transport: 'openocd',
+                error: msg,
+              });
+            }
+          } finally {
+            if (devScriptPath) cleanupFlashScript(devScriptPath);
+          }
+        }
+      } finally {
+        lock.handle.release();
+      }
+    }
+    const allOk = failed === 0 && skipped === 0 && cancelledCount === 0 && succeeded === devices.length;
+    const dapSummary = dapDevices.map((d) => ({
+      deviceId: d.deviceId,
+      index: d.index,
+      label: d.label,
+      mode: 'dap' as const,
+    }));
+    const out: Record<string, unknown> = {
+      ok: allOk,
+      total: devices.length,
+      succeeded,
+      failed,
+      cancelledCount,
+      skipped,
+      dapSkipped: dapDevices.length,
+      cancelled,
+      firmware: inputs.fw.file,
+      address: inputs.address,
+      boardCfg: inputs.boardCfg,
+      verifiedBy: !unverifiedPlan && gate.ok ? gate.ack.time : '',
+      results,
+      ...(dapSummary.length ? { dapDevices: dapSummary } : {}),
+    };
+    if (inputs.fw.note) out['note'] = inputs.fw.note;
+    if (dapDevices.length > 0) {
+      const dapNote = formatDapSwitchGuidance(dapDevices, 'batch-skipped');
+      out['note'] = out['note'] ? `${String(out['note'])} ${dapNote}` : dapNote;
+    }
+    if (forced && unverifiedPlan) {
+      out['forced'] = true;
+      const existingBinding = batchBinding;
+      const receiptBoundDeviceId = batchReceiptBoundDeviceId;
+      const hasBoundTarget = Boolean(existingBinding || receiptBoundDeviceId);
+      let shouldWriteReceipt = false;
+      let ackDeviceId: string | undefined;
+      if (succeeded > 0) {
+        if (!hasBoundTarget) {
+          // R2-P2-1: truly unbound project (no wchlink-target.json and no
+          // deviceId-bound receipt) writes a deviceId-less receipt iff EVERY
+          // probe succeeded (never when cancelled).
+          if (!cancelled && succeeded === devices.length) {
+            shouldWriteReceipt = true;
+            ackDeviceId = undefined;
+          }
+        } else if (devices.length === 1 && succeeded === 1) {
+          // R4-P2-1 / R15-P3-10: single-probe operation on a bound project (or
+          // receipt-only deviceId binding) uses unified `resolveReceiptPolicy`.
+          const decision = resolveReceiptPolicy({
+            targetDevice: devices[0],
+            boundBinding: existingBinding,
+            boundDeviceId: receiptBoundDeviceId,
+            allowUnboundFallback: true,
+          });
+          shouldWriteReceipt = decision.write;
+          ackDeviceId = decision.deviceId;
+        } else {
+          // R8-P3-5 / R15-P3-10: bound project (binding file OR receipt-only
+          // deviceId) with >=2 probes writes the bound probe's receipt as soon
+          // as the BOUND probe itself succeeded — never downgrading an existing
+          // deviceId-bound receipt when only other probes succeeded.
+          const boundDev = devices.find(
+            (d) =>
+              succeededIds.has(d.deviceId) &&
+              (existingBinding
+                ? matchesWchLinkBinding(d, existingBinding)
+                : Boolean(receiptBoundDeviceId && matchesDeviceId(d, receiptBoundDeviceId)))
+          );
+          if (boundDev) {
+            shouldWriteReceipt = true;
+            ackDeviceId = boundDev.deviceId;
+          }
+        }
+      }
+      const receiptFp = ackDeviceId
+        ? fingerprintFlashPlan({
+            scriptText: basePlan.scriptText,
+            firmware: inputs.fw.file,
+            boardCfg: inputs.boardCfg,
+            openocdExe: inputs.openocd,
+            address: inputs.address,
+            verify: inputs.verify,
+            reset: inputs.reset,
+            eraseAll: inputs.eraseAll,
+            banks: inputs.banks,
+            powerOn: null,
+            deviceId: ackDeviceId,
+            linkMode: 'multi',
+          })
+        : baseFp;
+      const written = shouldWriteReceipt && writeFlashAck(root, receiptFp) !== null;
+      out['receiptWritten'] = written;
+      if (succeeded > 0 && hasBoundTarget && !shouldWriteReceipt) {
+        const preservedMsg = existingBinding
+          ? 'existing project binding receipt was preserved — forced batch flash without the bound probe succeeding did not overwrite it'
+          : 'existing deviceId-bound receipt was preserved — forced batch flash without the bound probe succeeding did not overwrite it';
+        out['note'] = out['note'] ? `${String(out['note'])} ${preservedMsg}` : preservedMsg;
+      } else if (shouldWriteReceipt && !written) {
+        out['note'] =
+          (out['note'] ? String(out['note']) + ' ' : '') +
+          'the verification receipt could not be written (.vscode/mrvc not writable or its .gitignore could not be confirmed) — the next silent flash will ask again';
+      }
+    }
+    if (!allOk) {
+      out['hint'] = cancelled
+        ? 'batch flash was cancelled before all WCH-Link probes finished — inspect results[] to see which probes completed'
+        : 'one or more WCH-Link probes failed during batch flash — inspect results[] for per-probe errors and outputTail';
+    }
+    return out;
+  },
+
   async mrvc_power_off_reset(args) {
+    assertNoMultiDeviceArgConflict(args);
     const root = toolRoot(args);
     const cp = requireCproject(root);
     // THE power gate (round5 P1) comes FIRST: a marker-verified MANUAL
@@ -3108,50 +4447,148 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     else if (voltageRaw === '3v3' || voltageRaw === '5v') voltage = voltageRaw;
     else throw new ToolError(`voltage must be exactly "3v3" or "5v" (got ${JSON.stringify(voltageRaw)})`);
     const delayMs = clampPowerOffDelay(typeof args['delayMs'] === 'number' ? args['delayMs'] : 100);
-    const reqFp = fingerprintPowerPlan({ voltage, delayMs, boardCfg, openocdExe: openocd });
-    if (!samePowerFingerprint(reqFp, pAck.plan)) {
+    const target = await resolveMcpWchLink(install, args, root, {
+      hasPlan: true,
+      deviceId: pAck.plan.deviceId,
+      linkMode: pAck.plan.linkMode,
+    });
+    // R4-P3-2 + R8-P3-4: when the verified power receipt itself has no `deviceId`,
+    // omit deviceId; when duplicate-serial demotion toggles the SAME physical
+    // bound probe between `sn:` and `loc:`, align to the receipt's deviceId.
+    const powerBinding = readWchLinkBinding(root);
+    // R11-P3-3: if caller explicitly passed `multiDevice: false` on a project
+    // whose power receipt is bound to a specific `deviceId` and legacy mode did
+    // not resolve that same physical probe, surface a dedicated actionable
+    // error instead of a generic "power plan differs" mismatch.
+    if (
+      args['multiDevice'] === false &&
+      pAck.plan.deviceId &&
+      !samePhysicalDeviceId(pAck.plan.deviceId, target.device, target.deviceId, powerBinding)
+    ) {
+      const mismatchDetail = target.deviceId ? ' — the currently attached probe does not match the bound receipt' : '';
       throw new ToolError(
-        'the requested power plan differs from the verified one — recorded plan: ' +
-          describePowerFingerprint(pAck.plan) +
-          '. Ask the user to run Power-Off Reset in the MRVC extension with the desired parameters first.'
+        `the verified power receipt is bound to WCH-Link "${pAck.plan.deviceId}", which cannot be satisfied in legacy single-link mode (multiDevice: false)${mismatchDetail}; deviceId cannot be passed together with multiDevice: false — drop multiDevice: false and pass deviceId: "${pAck.plan.deviceId}" (only if that verified probe is attached), or re-run Power-Off Reset in the MRVC extension in legacy mode`,
+        { reason: 'device-bound-receipt', receiptDeviceId: pAck.plan.deviceId }
       );
     }
-    // only WCH-LinkE / DAPLink / LinkW can switch the rail — query the link
-    // model (best-effort: an unresolved model leaves the passes as ground truth)
-    let fw: Awaited<ReturnType<typeof checkWCHLinkFirmware>> | undefined;
-    try {
-      fw = await checkWCHLinkFirmware(install);
-    } catch {
-      fw = undefined;
+    const matchedPowerDevId = !pAck.plan.deviceId
+      ? undefined
+      : samePhysicalDeviceId(pAck.plan.deviceId, target.device, target.deviceId, powerBinding)
+        ? pAck.plan.deviceId
+        : target.deviceId;
+    const reqFp = fingerprintPowerPlan({
+      voltage,
+      delayMs,
+      boardCfg,
+      openocdExe: openocd,
+      deviceId: matchedPowerDevId,
+    });
+    if (!samePowerFingerprint(reqFp, pAck.plan)) {
+      const legacyPowerRec = args['multiDevice'] === false && pAck.plan.deviceId ? { ...pAck.plan, deviceId: undefined } : pAck.plan;
+      const legacyPowerNote =
+        args['multiDevice'] === false && pAck.plan.deviceId
+          ? ' Note: deviceId cannot be passed together with multiDevice: false — align the differing fields while keeping multiDevice: false without deviceId, or drop multiDevice: false first.'
+          : '';
+      throw new ToolError(
+        'the requested power plan differs from the verified one — recorded plan: ' +
+          describePowerFingerprint(legacyPowerRec) +
+          '. Ask the user to run Power-Off Reset in the MRVC extension with the desired parameters first.' +
+          legacyPowerNote
+      );
     }
-    if (fw && fw.linkId !== undefined && linkSupportsPowerOutput(fw.linkId) === false) {
-      throw new ToolError(`${fw.linkName ?? 'WCH-Link'} cannot switch the target power rail — only WCH-LinkE / DAPLink / LinkW can`);
-    }
-    const buildDir = path.join(root, cp.configName);
-    let offAttempted = false;
-    let offRestored = false;
-    /** best-effort ON restore, at most once per call (round16 P3 #40) */
-    const restoreOff = async (): Promise<boolean> => {
-      if (offRestored) return false;
-      offRestored = true;
-      return bestEffortPowerOn({ openocd, boardCfg, voltage, root, buildDir, logBase: 'mrvc_power_on' });
-    };
-    try {
-      for (const state of ['off', 'on'] as const) {
-        if (state === 'off') offAttempted = true;
-        let done = false;
-        for (let attempt = 0; attempt < 3 && !done; attempt++) {
-          const logPath = freshLogPath(root, buildDir, state === 'off' ? 'mrvc_power_off' : 'mrvc_power_on', attempt);
-          const passArgs = preparePowerPass({ boardCfg, voltage, state, logPath });
-          const run = await runProcess(openocd, passArgs, root, [], 60000, 64 * 1024);
-          const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
-          const verdict = powerPassVerdict(state, run.exitCode ?? undefined, logText, attempt);
-          if (verdict.action === 'done') {
-            done = true;
-          } else if (verdict.action === 'fail') {
+    await withMcpDeviceLock('mrvc_power_off_reset', target, root, async () => {
+      const signal = currentCall.getStore();
+      if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      // only WCH-LinkE / DAPLink / LinkW can switch the rail — query the link
+      // model (best-effort: skipped on POSIX with >=2 probes where libmcuupdate
+      // cannot target by index, leaving OpenOCD passes as ground truth)
+      const skipPosixMultiDll = process.platform !== 'win32' && target.multi && target.deviceCount >= 2;
+      let fw: Awaited<ReturnType<typeof checkWCHLinkFirmware>> | undefined;
+      if (!skipPosixMultiDll) {
+        try {
+          fw = await checkWCHLinkFirmware(install, undefined, process.platform, target.linkIndex, signal);
+        } catch {
+          fw = undefined;
+        }
+      }
+      if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      if (fw && fw.linkId !== undefined && linkSupportsPowerOutput(fw.linkId) === false) {
+        throw new ToolError(`${fw.linkName ?? 'WCH-Link'} cannot switch the target power rail — only WCH-LinkE / DAPLink / LinkW can`);
+      }
+      const buildDir = path.join(root, cp.configName);
+      let offAttempted = false;
+      let offRestored = false;
+      /** best-effort ON restore, at most once per call (round16 P3 #40) */
+      const restoreOff = async (): Promise<boolean> => {
+        if (offRestored) return false;
+        offRestored = true;
+        return bestEffortPowerOn({ install, openocd, boardCfg, voltage, root, buildDir, logBase: 'mrvc_power_on', target });
+      };
+      try {
+        for (const state of ['off', 'on'] as const) {
+          if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+          if (state === 'off') offAttempted = true;
+          if (target.useNativeDll && target.linkIndex !== undefined) {
+            const pRes = await runWlinkPower(install, {
+              voltage,
+              state,
+              linkIndex: target.linkIndex,
+              expectedDeviceName: target.device?.deviceName,
+              wchLinkDll: resolveWchLinkDll(install) ?? undefined,
+              signal,
+            });
+            if (pRes.cancelled || signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+            if (!pRes.ok) {
+              const restored = state === 'off' ? await restoreOff() : false;
+              throw new ToolError(
+                `native power ${state} pass failed (${pRes.error ?? String(pRes.code ?? '?')})` +
+                  (state === 'off'
+                    ? restored
+                      ? ' — an ON restore was executed; verify the target is powered'
+                      : ' — the ON restore also failed; the target may remain unpowered'
+                    : '')
+              );
+            }
+            if (state === 'off') await new Promise((r) => setTimeout(r, delayMs));
+            continue;
+          }
+          let done = false;
+          const powerLogTag = target.multi ? freshFlashScriptTag() : undefined;
+          for (let attempt = 0; attempt < 3 && !done; attempt++) {
+            const logPath = freshLogPath(root, buildDir, state === 'off' ? 'mrvc_power_off' : 'mrvc_power_on', attempt, powerLogTag);
+            const passArgs = preparePowerPass({ boardCfg, voltage, state, logPath, adapterSerial: target.adapterSerial });
+            let run: Awaited<ReturnType<typeof runProcess>>;
+            let logText = '';
+            try {
+              run = await runProcess(openocd, passArgs, root, [], 60000, 64 * 1024);
+              logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
+            } finally {
+              if (powerLogTag) cleanupFlashScript(logPath);
+            }
+            const verdict = powerPassVerdict(state, run.exitCode ?? undefined, logText, attempt);
+            if (verdict.action === 'done') {
+              done = true;
+            } else if (verdict.action === 'fail') {
+              const restored = state === 'off' ? await restoreOff() : false;
+              const dapDiag = !target.multi ? await bestEffortDapOnlyHint(install, signal) : null;
+              throw new ToolError(
+                `power ${state} pass failed (exit ${run.exitCode}) — tail: ${run.tail.slice(-400)}` +
+                  (state === 'off'
+                    ? restored
+                      ? ' — an ON restore was executed; verify the target is powered'
+                      : ' — the ON restore also failed; the target may remain unpowered'
+                    : '') +
+                  (dapDiag ? ` — ${dapDiag.hint}` : ''),
+                dapDiag ? { dapDevices: dapDiag.dapDevices } : undefined
+              );
+            }
+            // retry → 500 ms backoff, next attempt (powerPassVerdict caps retries at 2)
+            if (!done) await new Promise((r) => setTimeout(r, 500));
+          }
+          if (!done) {
             const restored = state === 'off' ? await restoreOff() : false;
             throw new ToolError(
-              `power ${state} pass failed (exit ${run.exitCode}) — tail: ${run.tail.slice(-400)}` +
+              `power ${state} pass failed after retries` +
                 (state === 'off'
                   ? restored
                     ? ' — an ON restore was executed; verify the target is powered'
@@ -3159,45 +4596,32 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
                   : '')
             );
           }
-          // retry → 500 ms backoff, next attempt (powerPassVerdict caps retries at 2)
-          if (!done) await new Promise((r) => setTimeout(r, 500));
+          if (state === 'off') await new Promise((r) => setTimeout(r, delayMs));
         }
-        if (!done) {
-          const restored = state === 'off' ? await restoreOff() : false;
-          throw new ToolError(
-            `power ${state} pass failed after retries` +
-              (state === 'off'
-                ? restored
-                  ? ' — an ON restore was executed; verify the target is powered'
-                  : ' — the ON restore also failed; the target may remain unpowered'
-                : '')
-          );
-        }
-        if (state === 'off') await new Promise((r) => setTimeout(r, delayMs));
+      } catch (e) {
+        // a cancellation (or any other throw) between the OFF pass and the ON
+        // pass must not leave the target unpowered (round16 P3 #40 × #98)
+        throw await restoreAfterPowerThrow(e, offAttempted, restoreOff);
       }
-    } catch (e) {
-      // a cancellation (or any other throw) between the OFF pass and the ON
-      // pass must not leave the target unpowered (round16 P3 #40 × #98)
-      if (offAttempted && !offRestored) {
-        try {
-          await restoreOff();
-        } catch {
-          /* the ON pass itself failed — the thrown error already says the
-             target may remain unpowered */
-        }
-      }
-      throw e;
-    }
-    return {
+    });
+    const res: Record<string, unknown> = {
       ok: true,
       voltage,
       delayMs,
       verifiedBy: pAck.time,
-      note: 'rail sequence off→delay→on completed (marker-verified)',
+      note: target.useNativeDll
+        ? 'rail sequence off→delay→on completed (native McuCompilerDll)'
+        : 'rail sequence off→delay→on completed (marker-verified)',
     };
+    if (target.multi) {
+      res['deviceId'] = target.deviceId;
+      res['linkIndex'] = target.linkIndex;
+    }
+    return res;
   },
 
   async mrvc_set_power_output(args) {
+    assertNoMultiDeviceArgConflict(args);
     const root = toolRoot(args);
     const cp = requireCproject(root);
     // the human go-ahead: ONE verified manual Power-Off Reset anchors every
@@ -3223,12 +4647,37 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
         `the verified Power-Off Reset receipt was recorded at ${pAck.plan.voltage} — switching to ${rail} needs the user to run Power-Off Reset in the MRVC extension at ${rail} once first (each rail is anchored to its own manual verification)`
       );
     }
+    const target = await resolveMcpWchLink(install, args, root, {
+      hasPlan: true,
+      deviceId: pAck.plan.deviceId,
+      linkMode: pAck.plan.linkMode,
+    });
+    const railBinding = readWchLinkBinding(root);
+    // R11-P3-3 / R14-nit-6: run the deviceId-bound legacy guard BEFORE the
+    // openocd binary deviation check so calling `multiDevice: false` on a
+    // differently bound receipt consistently surfaces `device-bound-receipt`.
+    if (
+      args['multiDevice'] === false &&
+      pAck.plan.deviceId &&
+      !samePhysicalDeviceId(pAck.plan.deviceId, target.device, target.deviceId, railBinding)
+    ) {
+      const mismatchDetail = target.deviceId ? ' — the currently attached probe does not match the bound receipt' : '';
+      throw new ToolError(
+        `the verified power receipt is bound to WCH-Link "${pAck.plan.deviceId}", which cannot be satisfied in legacy single-link mode (multiDevice: false)${mismatchDetail}; deviceId cannot be passed together with multiDevice: false — drop multiDevice: false and pass deviceId: "${pAck.plan.deviceId}" (only if that verified probe is attached), or re-run Power-Off Reset in the MRVC extension in legacy mode`,
+        { reason: 'device-bound-receipt', receiptDeviceId: pAck.plan.deviceId }
+      );
+    }
+    const legacyRailRec = args['multiDevice'] === false && pAck.plan.deviceId ? { ...pAck.plan, deviceId: undefined } : pAck.plan;
+    const legacyRailNote =
+      args['multiDevice'] === false && pAck.plan.deviceId
+        ? ' Note: deviceId cannot be passed together with multiDevice: false — align the differing fields while keeping multiDevice: false without deviceId, or drop multiDevice: false first.'
+        : '';
     const openocdArg =
       typeof args['openocdPath'] === 'string' && args['openocdPath'].trim() ? path.resolve(args['openocdPath'].trim()) : install.openocdExe;
     // a deviating binary is a PLAN deviation, not a missing file — bind it
     // before the existence check so the refusal names the real reason
     if (foldPathOnPlatform(path.resolve(openocdArg)) !== foldPathOnPlatform(path.resolve(pAck.plan.openocdExe))) {
-      throw new ToolError('the openocd binary differs from the verified one — recorded: ' + describePowerFingerprint(pAck.plan));
+      throw new ToolError('the openocd binary differs from the verified one — recorded: ' + describePowerFingerprint(legacyRailRec) + legacyRailNote);
     }
     const openocd = openocdArg;
     if (!fs.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
@@ -3240,46 +4689,113 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     // caught here exactly like mrvc_power_off_reset catches it). Re-computing
     // with the RECEIPT's own delayMs keeps delayMs flexible (v0.3.8 re-review
     // #1: the path-only compare skipped boardCfgSha)
-    const reqFp = fingerprintPowerPlan({ voltage: rail, delayMs: pAck.plan.delayMs, boardCfg, openocdExe: openocd });
+    const matchedRailDevId = !pAck.plan.deviceId
+      ? undefined
+      : samePhysicalDeviceId(pAck.plan.deviceId, target.device, target.deviceId, railBinding)
+        ? pAck.plan.deviceId
+        : target.deviceId;
+    const reqFp = fingerprintPowerPlan({
+      voltage: rail,
+      delayMs: pAck.plan.delayMs,
+      boardCfg,
+      openocdExe: openocd,
+      deviceId: matchedRailDevId,
+    });
     if (!samePowerFingerprint(reqFp, pAck.plan)) {
-      throw new ToolError('the power plan differs from the verified one — recorded: ' + describePowerFingerprint(pAck.plan));
+      throw new ToolError('the power plan differs from the verified one — recorded: ' + describePowerFingerprint(legacyRailRec) + legacyRailNote);
     }
     const delayMs = clampPowerOffDelay(typeof args['delayMs'] === 'number' ? args['delayMs'] : 100);
-    // only WCH-LinkE / DAPLink / LinkW can switch the rail — query the link
-    // model (best-effort: an unresolved model leaves the passes as ground truth)
-    let fw: Awaited<ReturnType<typeof checkWCHLinkFirmware>> | undefined;
-    try {
-      fw = await checkWCHLinkFirmware(install);
-    } catch {
-      fw = undefined;
-    }
-    if (fw && fw.linkId !== undefined && linkSupportsPowerOutput(fw.linkId) === false) {
-      throw new ToolError(`${fw.linkName ?? 'WCH-Link'} cannot switch the target power rail — only WCH-LinkE / DAPLink / LinkW can`);
-    }
-    const buildDir = path.join(root, cp.configName);
-    let offAttempted = false;
-    let offRestored = false;
-    const restoreOff = async (): Promise<boolean> => {
-      if (offRestored) return false;
-      offRestored = true;
-      return bestEffortPowerOn({ openocd, boardCfg, voltage: rail, root, buildDir, logBase: 'mrvc_rail_on' });
-    };
-    try {
-      for (const state of ['off', 'on'] as const) {
-        if (state === 'off') offAttempted = true;
-        let done = false;
-        for (let attempt = 0; attempt < 3 && !done; attempt++) {
-          const logPath = freshLogPath(root, buildDir, state === 'off' ? 'mrvc_rail_off' : 'mrvc_rail_on', attempt);
-          const passArgs = preparePowerPass({ boardCfg, voltage: rail, state, logPath });
-          const run = await runProcess(openocd, passArgs, root, [], 60000, 64 * 1024);
-          const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
-          const verdict = powerPassVerdict(state, run.exitCode ?? undefined, logText, attempt);
-          if (verdict.action === 'done') {
-            done = true;
-          } else if (verdict.action === 'fail') {
+    await withMcpDeviceLock('mrvc_set_power_output', target, root, async () => {
+      const signal = currentCall.getStore();
+      if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      // only WCH-LinkE / DAPLink / LinkW can switch the rail — query the link
+      // model (best-effort: an unresolved model leaves the passes as ground truth)
+      const skipPosixMultiDll = process.platform !== 'win32' && target.multi && target.deviceCount >= 2;
+      let fw: Awaited<ReturnType<typeof checkWCHLinkFirmware>> | undefined;
+      if (!skipPosixMultiDll) {
+        try {
+          fw = await checkWCHLinkFirmware(install, undefined, process.platform, target.linkIndex, signal);
+        } catch {
+          fw = undefined;
+        }
+      }
+      if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      if (fw && fw.linkId !== undefined && linkSupportsPowerOutput(fw.linkId) === false) {
+        throw new ToolError(`${fw.linkName ?? 'WCH-Link'} cannot switch the target power rail — only WCH-LinkE / DAPLink / LinkW can`);
+      }
+      const buildDir = path.join(root, cp.configName);
+      let offAttempted = false;
+      let offRestored = false;
+      const restoreOff = async (): Promise<boolean> => {
+        if (offRestored) return false;
+        offRestored = true;
+        return bestEffortPowerOn({ install, openocd, boardCfg, voltage: rail, root, buildDir, logBase: 'mrvc_rail_on', target });
+      };
+      try {
+        for (const state of ['off', 'on'] as const) {
+          if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+          if (state === 'off') offAttempted = true;
+          if (target.useNativeDll && target.linkIndex !== undefined) {
+            const pRes = await runWlinkPower(install, {
+              voltage: rail,
+              state,
+              linkIndex: target.linkIndex,
+              expectedDeviceName: target.device?.deviceName,
+              wchLinkDll: resolveWchLinkDll(install) ?? undefined,
+              signal,
+            });
+            if (pRes.cancelled || signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+            if (!pRes.ok) {
+              const restored = state === 'off' ? await restoreOff() : false;
+              throw new ToolError(
+                `native power ${state} pass failed (${pRes.error ?? String(pRes.code ?? '?')})` +
+                  (state === 'off'
+                    ? restored
+                      ? ' — an ON restore was executed; verify the target is powered'
+                      : ' — the ON restore also failed; the target may remain unpowered'
+                    : '')
+              );
+            }
+            if (state === 'off') await new Promise((r) => setTimeout(r, delayMs));
+            continue;
+          }
+          let done = false;
+          const railLogTag = target.multi ? freshFlashScriptTag() : undefined;
+          for (let attempt = 0; attempt < 3 && !done; attempt++) {
+            const logPath = freshLogPath(root, buildDir, state === 'off' ? 'mrvc_rail_off' : 'mrvc_rail_on', attempt, railLogTag);
+            const passArgs = preparePowerPass({ boardCfg, voltage: rail, state, logPath, adapterSerial: target.adapterSerial });
+            let run: Awaited<ReturnType<typeof runProcess>>;
+            let logText = '';
+            try {
+              run = await runProcess(openocd, passArgs, root, [], 60000, 64 * 1024);
+              logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf-8') : '';
+            } finally {
+              if (railLogTag) cleanupFlashScript(logPath);
+            }
+            const verdict = powerPassVerdict(state, run.exitCode ?? undefined, logText, attempt);
+            if (verdict.action === 'done') {
+              done = true;
+            } else if (verdict.action === 'fail') {
+              const restored = state === 'off' ? await restoreOff() : false;
+              const dapDiag = !target.multi ? await bestEffortDapOnlyHint(install, signal) : null;
+              throw new ToolError(
+                `power ${state} pass failed (exit ${run.exitCode}) — tail: ${run.tail.slice(-400)}` +
+                  (state === 'off'
+                    ? restored
+                      ? ' — an ON restore was executed; verify the target is powered'
+                      : ' — the ON restore also failed; the target may remain unpowered'
+                    : '') +
+                  (dapDiag ? ` — ${dapDiag.hint}` : ''),
+                dapDiag ? { dapDevices: dapDiag.dapDevices } : undefined
+              );
+            }
+            // retry → 500 ms backoff, next attempt (powerPassVerdict caps retries at 2)
+            if (!done) await new Promise((r) => setTimeout(r, 500));
+          }
+          if (!done) {
             const restored = state === 'off' ? await restoreOff() : false;
             throw new ToolError(
-              `power ${state} pass failed (exit ${run.exitCode}) — tail: ${run.tail.slice(-400)}` +
+              `power ${state} pass failed after retries` +
                 (state === 'off'
                   ? restored
                     ? ' — an ON restore was executed; verify the target is powered'
@@ -3287,45 +4803,46 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
                   : '')
             );
           }
-          // retry → 500 ms backoff, next attempt (powerPassVerdict caps retries at 2)
-          if (!done) await new Promise((r) => setTimeout(r, 500));
+          if (state === 'off') await new Promise((r) => setTimeout(r, delayMs));
         }
-        if (!done) {
-          const restored = state === 'off' ? await restoreOff() : false;
-          throw new ToolError(
-            `power ${state} pass failed after retries` +
-              (state === 'off'
-                ? restored
-                  ? ' — an ON restore was executed; verify the target is powered'
-                  : ' — the ON restore also failed; the target may remain unpowered'
-                : '')
-          );
-        }
-        if (state === 'off') await new Promise((r) => setTimeout(r, delayMs));
+      } catch (e) {
+        throw await restoreAfterPowerThrow(e, offAttempted, restoreOff);
       }
-    } catch (e) {
-      if (offAttempted && !offRestored) {
-        try {
-          await restoreOff();
-        } catch {
-          /* reported by the thrown error */
-        }
-      }
-      throw e;
-    }
-    return {
+    });
+    const res: Record<string, unknown> = {
       ok: true,
       rail,
       delayMs,
       verifiedBy: pAck.time,
-      note: 'rail applied off→delay→on at the requested voltage (marker-verified); no MCP-side latch — mrvc_flash follows its own verified plan',
+      note: target.useNativeDll
+        ? 'rail applied off→delay→on at the requested voltage (native McuCompilerDll); no MCP-side latch — mrvc_flash follows its own verified plan'
+        : 'rail applied off→delay→on at the requested voltage (marker-verified); no MCP-side latch — mrvc_flash follows its own verified plan',
     };
+    if (target.multi) {
+      res['deviceId'] = target.deviceId;
+      res['linkIndex'] = target.linkIndex;
+    }
+    return res;
   },
 
   async mrvc_check_wchlink_firmware(args) {
+    assertNoMultiDeviceArgConflict(args);
     const install = resolveInstall(typeof args['mrsInstallPath'] === 'string' ? String(args['mrsInstallPath']) : undefined);
     if (!install) throw new ToolError('no valid MRS install found (see mrvc_get_install_info)');
-    const fw = await checkWCHLinkFirmware(install);
+    const optRoot = typeof args['root'] === 'string' && args['root'].trim() ? path.resolve(args['root'].trim()) : undefined;
+    const target = await resolveMcpWchLink(install, args, optRoot, undefined, false);
+    if (target.multi && process.platform !== 'win32' && target.deviceCount >= 2) {
+      throw new ToolError(
+        `on ${process.platform}, WCH libmcuupdate does not support selecting among multiple attached WCH-Links — leave only one WCH-Link connected for firmware checks`,
+        { reason: 'posix-multi-dll-unsupported', deviceCount: target.deviceCount }
+      );
+    }
+    const fw = await withMcpDeviceLock('mrvc_check_wchlink_firmware', target, optRoot, () => {
+      const signal = currentCall.getStore();
+      if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      return checkWCHLinkFirmware(install, undefined, process.platform, target.linkIndex, signal);
+    });
+    if (currentCall.getStore()?.aborted) throw new ToolError(CANCELLED_MESSAGE);
     const response: Record<string, unknown> = {
       ok: fw.state !== 'error',
       state: fw.state,
@@ -3334,14 +4851,76 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       currentVersion: fw.currentVersion !== undefined ? formatLinkVersion(fw.currentVersion) : null,
       expectedVersion: fw.expectedVersion !== undefined ? formatLinkVersion(fw.expectedVersion) : null,
     };
+    if (target.multi) {
+      response['deviceId'] = target.deviceId;
+      response['linkIndex'] = target.linkIndex;
+    }
     if (fw.error) response['error'] = fw.error;
     if (fw.state === 'upgrade-needed') {
       response['guidance'] =
         `the link firmware ${formatLinkVersion(fw.currentVersion)} is older than the install expects (${formatLinkVersion(fw.expectedVersion)}) — update it with WCH-LinkUtility before downloading; MRVC never flashes the link firmware itself`;
     } else if (fw.state === 'no-link') {
-      response['note'] = 'no WCH-Link attached — attach one and retry';
+      const dapDiag = !target.multi ? await bestEffortDapOnlyHint(install, currentCall.getStore()) : null;
+      if (dapDiag) {
+        response['dapDevices'] = dapDiag.dapDevices;
+        response['note'] = dapDiag.hint;
+      } else {
+        response['note'] = 'no WCH-Link attached — attach one and retry';
+      }
     }
     return response;
+  },
+
+  async mrvc_list_wchlinks(args) {
+    const install = resolveInstall(typeof args['mrsInstallPath'] === 'string' ? String(args['mrsInstallPath']) : undefined);
+    if (!install) throw new ToolError('no valid MRS install found (see mrvc_get_install_info)');
+    if (!isMultiLinkEffective(true, install).enabled) {
+      return {
+        ok: false,
+        multiLinkSupported: false,
+        installKind: install.kind,
+        reason: 'requires-ide',
+        message:
+          'Multi-WCH-Link support requires a full MounRiver Studio IDE installation (standalone toolchain packages only support default single-link mode).',
+        count: 0,
+        devices: [],
+        projectBinding: null,
+      };
+    }
+    const signal = currentCall.getStore();
+    if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+    const enumRes = await enumerateWchLinks(install, process.platform, signal);
+    if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+    const optRoot = typeof args['root'] === 'string' && args['root'].trim() ? path.resolve(args['root'].trim()) : undefined;
+    const projectBinding = optRoot ? readWchLinkBinding(optRoot) : null;
+    if (enumRes.error && enumRes.devices.length === 0) {
+      return {
+        ok: false,
+        multiLinkSupported: true,
+        installKind: install.kind,
+        platform: process.platform,
+        error: enumRes.error,
+        count: 0,
+        devices: [],
+        projectBinding,
+      };
+    }
+    const dapDevices = enumRes.dapDevices ?? [];
+    const listOut: Record<string, unknown> = {
+      ok: true,
+      multiLinkSupported: true,
+      installKind: install.kind,
+      platform: process.platform,
+      count: enumRes.devices.length,
+      devices: enumRes.devices,
+      dapCount: dapDevices.length,
+      dapDevices,
+      projectBinding,
+    };
+    if (dapDevices.length > 0) {
+      listOut['hint'] = formatDapSwitchGuidance(dapDevices, 'list', enumRes.devices.length > 0);
+    }
+    return listOut;
   },
 
   async mrvc_list_project_templates(args) {
@@ -3504,51 +5083,78 @@ export async function callTool(
   try {
     const cancelledEarly = cancelledIfAsked();
     if (cancelledEarly) return cancelledEarly;
+    const safeArgs = args ?? {};
+    const optRoot = typeof safeArgs['root'] === 'string' && safeArgs['root'].trim() ? path.resolve(safeArgs['root'].trim()) : undefined;
     if (LINK_LOCK_TOOLS.has(name)) {
-      return await serializeHardware(() => {
-        const cancelled = cancelledIfAsked();
-        if (cancelled) return Promise.resolve(cancelled);
-        const lock = tryAcquireLinkLock({ owner: `mcp:${name}` });
-        if (!lock.acquired) {
-          const holder = lock.owner ? ` (${lock.owner}${lock.pid ? `, pid ${lock.pid}` : ''})` : '';
-          const error =
-            lock.reason === 'held'
-              ? `another WCH-Link operation is already in progress${holder}; retry after it finishes (lock: ${lock.lockPath})`
-              : `cannot acquire WCH-Link lock (${lock.lockPath}): ${lock.error ?? lock.reason}`;
-          return Promise.resolve(toolErrorResult({ ok: false, error }));
-        }
-        return invoke().finally(() => lock.handle.release());
-      });
+      // R9-P3-13: validate multi-device argument types & conflicts BEFORE
+      // routing/queueing/locking so deterministic parameter errors are never
+      // masked by a transient cross-process lock busy or project queue wait.
+      if (name !== 'mrvc_flash_all_wchlinks') {
+        assertNoMultiDeviceArgConflict(safeArgs);
+      }
+      // Multi-WCH-Link calls (and batch flash across all probes) bypass the
+      // single in-process `serializeHardware` chain so one MCP server process
+      // can drive two distinct probes/projects concurrently (0.4.1 P2-4);
+      // `serializeProject(optRoot)` keeps operations on the SAME project
+      // mutually exclusive with builds/deletes/flashes (0.4.1 R2-P2-2), while
+      // per-device mutual exclusion is enforced by `withMcpDeviceLock` /
+      // `tryAcquireLinkLock`.
+      if (name === 'mrvc_flash_all_wchlinks' || wantsMultiLinkInArgs(name, safeArgs)) {
+        return await serializeProject(optRoot, () => {
+          const cancelled = cancelledIfAsked();
+          if (cancelled) return Promise.resolve(cancelled);
+          return globalLockHeldStore.run(false, invoke);
+        });
+      }
+      return await serializeProject(optRoot, () =>
+        serializeHardware(() => {
+          const cancelled = cancelledIfAsked();
+          if (cancelled) return Promise.resolve(cancelled);
+          const lock = tryAcquireLinkLock({ owner: `mcp:${name}`, projectRoot: optRoot });
+          if (!lock.acquired) {
+            const holder = lock.owner ? ` (${lock.owner}${lock.pid ? `, pid ${lock.pid}` : ''})` : '';
+            const error =
+              lock.reason === 'held'
+                ? `another WCH-Link operation is already in progress${holder}; retry after it finishes (lock: ${lock.lockPath})`
+                : `cannot acquire WCH-Link lock (${lock.lockPath}): ${lock.error ?? lock.reason}`;
+            return Promise.resolve(toolErrorResult({ ok: false, error }));
+          }
+          return globalLockHeldStore.run(true, invoke).finally(() => lock.handle.release());
+        })
+      );
     }
     if (SERIALIZED_TOOLS.has(name)) {
-      return await serializeHardware(() => {
-        const cancelled = cancelledIfAsked();
-        if (cancelled) return Promise.resolve(cancelled);
-        if (LINK_LOCK_PROBE_TOOLS.has(name)) {
-          // Read-only probe (round16 P3 #43): deleting/rebuilding the image
-          // while ANOTHER process is flashing it can pull the firmware file
-          // out from under OpenOCD. Never probes the hardware tools (they
-          // acquire the lock themselves) and never refuses on the
-          // WCH-LinkUtility owner (round16 P3 #17).
-          const probe = probeLinkLock();
-          if (probe.held && probe.owner !== LINK_UTILITY_OWNER) {
-            const holder = `${probe.owner ?? 'unknown owner'}${probe.pid ? `, pid ${probe.pid}` : ''}`;
-            const error = `another WCH-Link operation is already in progress (${holder}); retry after it finishes (lock: ${probe.lockPath})`;
-            return Promise.resolve(
-              toolErrorResult({
-                ok: false,
-                error,
-                linkOpBusyBy: {
-                  owner: probe.owner ?? null,
-                  pid: probe.pid ?? null,
-                  lockPath: probe.lockPath,
-                  reason: probe.reason ?? 'held',
-                },
-              })
-            );
+      return await serializeProject(optRoot, () => {
+        const cancelledOuter = cancelledIfAsked();
+        if (cancelledOuter) return Promise.resolve(cancelledOuter);
+        return serializeHardware(() => {
+          const cancelled = cancelledIfAsked();
+          if (cancelled) return Promise.resolve(cancelled);
+          if (LINK_LOCK_PROBE_TOOLS.has(name)) {
+            // Read-only probe (round16 P3 #43; scoped to projectRoot in 0.4.1
+            // P2-4): deleting/rebuilding the image while ANOTHER process is
+            // flashing THAT project (or holding an unscoped/legacy lock) is
+            // refused, while unrelated projects can still build concurrently.
+            const probe = probeLinkLock({ projectRoot: optRoot });
+            if (probe.held && probe.owner !== LINK_UTILITY_OWNER) {
+              const holder = `${probe.owner ?? 'unknown owner'}${probe.pid ? `, pid ${probe.pid}` : ''}`;
+              const error = `another WCH-Link operation is already in progress (${holder}); retry after it finishes (lock: ${probe.lockPath})`;
+              return Promise.resolve(
+                toolErrorResult({
+                  ok: false,
+                  error,
+                  linkOpBusyBy: {
+                    owner: probe.owner ?? null,
+                    pid: probe.pid ?? null,
+                    lockPath: probe.lockPath,
+                    reason: probe.reason ?? 'held',
+                  },
+                })
+              );
+            }
           }
-        }
-        return invoke();
+          return invoke();
+        });
       });
     }
     return await invoke();

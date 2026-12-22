@@ -1,15 +1,15 @@
 # mrvc-skills — MRS2/MRS3 与 MRVC 工程操作 Skill
 
-> 原名 `mounriver-studio2-skill`，现已整合最新 MRS2 / MRS3 与 MRVC V0.4.0（含 `mrvc-mcp` 二十九个 MCP 工具）全套规范并随 MRVC 扩展一并分发。
+> 原名 `mounriver-studio2-skill`，现已整合最新 MRS2 / MRS3 与 MRVC V0.4.1（含 `mrvc-mcp` 三十一个 MCP 工具）全套规范并随 MRVC 扩展一并分发。
 
 一个 [Agent Skills](https://agentskills.io) 开放标准格式的**知识库型**技能包，让 AI 编码客户端在接入 MRVC MCP 服务器（`mrvc-mcp`）或脱离 IDE 的纯命令行环境下，均可发现、解析、修改、编译与烧录 WCH（南京沁恒）MRS2/MRS3 单片机工程。适用于 Claude Code、ZCode、Codex、Cursor、OpenCode 等支持 `SKILL.md` 的客户端。
 
-- **接入 `mrvc-mcp` 时**：配合 `references/mrvc-mcp.md` 优先使用 29 个内置 MCP 工具（备份回滚、构建/单文件编译、输出历史清理、芯片库与硬件门禁）。
+- **接入 `mrvc-mcp` 时**：配合 `references/mrvc-mcp.md` 优先使用 31 个内置 MCP 工具（备份回滚、构建/单文件编译、输出历史清理、芯片库与硬件门禁）。
 - **无 MCP 环境下**：以 `references/*.md` + `scripts/mrs2.py` 直接操作工程文件与原生工具链（Windows / Linux / macOS 通用；详见 `references/install-layout.md`）。
 
 ## 能做什么
 
-- **MRVC MCP 指南（`references/mrvc-mcp.md`）**：`mrvc-mcp` 导出结构、29 工具全表、写保护壳、输出清理所有权与硬件凭据门禁契约
+- **MRVC MCP 指南（`references/mrvc-mcp.md`）**：`mrvc-mcp` 导出结构、31 工具全表、写保护壳、输出清理所有权与硬件凭据门禁契约
 - **知识库**：Eclipse CDT 工程文件（`.project` / `.cproject` / `.wvproj` / `.wvsln` / `.template` / `.launch`）格式详解、superClass 对照表、布尔缺省语义、编译排除、宏与链接路径规则、QingKe RISC-V 汇编语法边界、MRS2/MRS3 代次判定与三平台架构门禁
 - **编译指南**：CDT makefile 规则（含 `pre-build` 独立前置目标、`mrvc-print-size`、`#` 转义、`output-history.json` SHA-256 校验与共享配置目录 `keepImages` 合并）、C++ 多字符后缀大小写变体、无 shell `spawn` 单文件目标与直接组装配方
 - **烧录/调试指南**：OpenOCD（WCH-Link 双重地址、全片擦除、断电复位取消恢复、wlink 跨操作互斥）、三平台 `CommunicationLib`、`SDI PRINT` 单会话使能及断连重连
@@ -60,7 +60,7 @@ python <skill目录>/scripts/mrs2.py --mrs2 <安装根> chips --series CH32V307 
 ```
 ├── SKILL.md                  # 技能入口：MCP 优先路由、触发条件、决策表、铁律
 ├── references/               # 按需加载的深入文档
-│   ├── mrvc-mcp.md           #   MRVC MCP Server（mrvc-mcp 29 工具）用法与安全契约
+│   ├── mrvc-mcp.md           #   MRVC MCP Server（mrvc-mcp 31 工具）用法与安全契约
 │   ├── project-formats.md    #   工程文件格式、superClass 对照表与模型默认值
 │   ├── install-layout.md     #   MRS2/MRS3 安装目录结构、代次判定与工具链定位
 │   ├── build.md              #   无 IDE 编译指南（makefile 规则 / 输出历史 / 直接配方）

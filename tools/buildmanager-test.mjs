@@ -9,6 +9,7 @@
  */
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 
@@ -96,6 +97,10 @@ const settings = {
   'build.parallelJobs': 1,
   'build.analysis': false,
 };
+const endOnlyListeners = new Set();
+function emitEndOnly(execution) {
+  for (const cb of [...endOnlyListeners]) cb({ execution });
+}
 const vscodeStub = {
   EventEmitter,
   ProcessExecution,
@@ -135,6 +140,10 @@ const vscodeStub = {
       listeners.add(cb);
       return { dispose: () => listeners.delete(cb) };
     },
+    onDidEndTask(cb) {
+      endOnlyListeners.add(cb);
+      return { dispose: () => endOnlyListeners.delete(cb) };
+    },
     executeTask: (task) => {
       const exec = {
         task,
@@ -156,6 +165,7 @@ const vscodeStub = {
       // clean that stays in flight (round16 P2 #5)
       if (task.definition.type === 'mrvc-clean' || task.definition.type === 'mrvc-clean-all') {
         if (cleanMode === 'fail') queueMicrotask(() => emitEnd(exec, 1));
+        else if (cleanMode === 'end-only') queueMicrotask(() => emitEndOnly(exec));
         else if (cleanMode === 'hang') exec.pending = true;
         else queueMicrotask(() => emitEnd(exec, 0));
       } else {
@@ -241,8 +251,27 @@ function cleanCount() {
   resetRunState();
   cleanMode = 'fail';
   await manager.run('rebuild', project);
-  check('clean exit 1: the clean task ran and failed', cleanCount() === 1 && messages.some((m) => m.includes('clean failed')));
+  check(
+    'clean exit 1: the clean task ran, failed, and aborted before build',
+    cleanCount() === 1 &&
+      executed.filter((t) => t.definition.type === 'mrvc-build').length === 0 &&
+      messages.some((m) => m.includes('clean failed') && m.includes('exit 1')),
+    JSON.stringify({ executed: executed.map((t) => t.definition.type), messages })
+  );
   check('clean exit 1: the guard is released', manager.buildInFlightForTests(root) === false);
+
+  // R15-P3-12: end-only clean (onDidEndTask without exit code -> undefined) MUST abort single-project rebuild
+  resetRunState();
+  cleanMode = 'end-only';
+  await manager.run('rebuild', project);
+  check(
+    'R15-P3-12: single-project rebuild aborts before build when clean ends without exit code (undefined -> exit unknown)',
+    cleanCount() === 1 &&
+      executed.filter((t) => t.definition.type === 'mrvc-build').length === 0 &&
+      messages.some((m) => m.includes('clean failed') && m.includes('exit unknown')) &&
+      manager.buildInFlightForTests(root) === false,
+    JSON.stringify({ executed: executed.map((t) => t.definition.type), messages })
+  );
 
   resetRunState();
   await manager.run('rebuild', project);
@@ -525,6 +554,308 @@ function cleanCount() {
   const objHist = loadDirHistory(root, fs.realpathSync.native(objDir));
   check('Build And Download records output under the pinned build dir', objHist.files.has('main.o'));
   fs.rmSync(root, { recursive: true, force: true });
+}
+
+// 8. R12-P3-9 / R12-P3-7 / R12-nit-1 / R13-P3-9 / R13-P3-10 / R13-P3-11 / R13-nit-7:
+//    public BuildManager entries (run build/clean/rebuild, buildAndDownload, buildAll, cleanAll,
+//    compileFile) report start failures via dedicated localized templates, preserve Error/string/
+//    plain-object reasons, survive null-prototype/throwing-toString rejections, enforce abort
+//    semantics, and release guards.
+{
+  const i18n = require_(path.join(DEVELOP_DIR, 'out', 'core', 'i18n.js'));
+  const makefile = require_(path.join(DEVELOP_DIR, 'out', 'core', 'makefile.js'));
+  const origExec = vscodeStub.tasks.executeTask;
+  const origGen = makefile.generateMakefiles;
+  const origChannel = vscodeStub.window.createOutputChannel;
+  const origDownload = flash.downloadProject;
+  const chanLines = [];
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-bm-r12-'));
+  const objDir = path.join(root, 'obj');
+  const srcDir = path.join(root, 'User');
+  fs.mkdirSync(objDir, { recursive: true });
+  fs.mkdirSync(srcDir, { recursive: true });
+  fs.writeFileSync(path.join(objDir, 'makefile'), 'clean:\n\t@true\n');
+  const mainC = path.join(srcDir, 'main.c');
+  fs.writeFileSync(mainC, 'int main(void) { return 0; }\n');
+  const proj = {
+    projectName: 'r12-start-fail',
+    root,
+    buildDir: objDir,
+    hexPath: path.join(objDir, 'r12-start-fail.hex'),
+    cproject: {
+      projectRoot: root,
+      configName: 'obj',
+      targetName: 'r12-start-fail',
+      outputPrefix: '',
+      configurationNames: ['obj'],
+      hasCpp: false,
+      linkedFolders: [],
+      sourceEntries: [],
+    },
+    template: { values: {} },
+    toolchain: () => ({ id: 'gcc12', dir: '/fake/tc', prefix: 'riscv-none-embed-' }),
+    logicPathOf: (p) => path.relative(root, p).replace(/\\/g, '/'),
+    reload() {},
+  };
+  makefile.generateMakefiles = () => ({ outputs: [] });
+  vscodeStub.window.createOutputChannel = () => ({ appendLine(l) { chanLines.push(l); }, show() {}, dispose() {} });
+  const prevAll = store.all;
+  const prevBatchChannel = manager.buildAllChannel;
+  manager.buildAllChannel = undefined;
+  store.all = [proj];
+  try {
+    // (a) run('build') under zh-cn with non-Error string rejection -> exact param order + localized '编译'
+    messages.length = 0;
+    i18n.setLanguage('zh-cn');
+    vscodeStub.tasks.executeTask = () => Promise.reject('STRING_BUILD_START');
+    await manager.run('build', proj);
+    check(
+      'R12-P3-9 / R13-P3-11: run("build") zh-cn renders exact localized action ("编译") and param order with string reason',
+      messages.length === 1 &&
+        messages[0].includes('启动工程“r12-start-fail”的 编译 任务失败：STRING_BUILD_START') &&
+        !manager.isBuilding(root)
+    );
+
+    // (b) run('clean') under zh-cn with plain object {message, code} -> R13-P3-9 + R13-P3-10 ('清理', no [object Object])
+    messages.length = 0;
+    i18n.setLanguage('zh-cn');
+    vscodeStub.tasks.executeTask = () => Promise.reject({ message: 'OBJ_CLEAN_REASON', code: 42 });
+    await manager.run('clean', proj);
+    check(
+      'R13-P3-9 / R13-P3-10: run("clean") zh-cn localizes action ("清理") and extracts plain-object message (no [object Object])',
+      messages.length === 1 &&
+        messages[0].includes('启动工程“r12-start-fail”的 清理 任务失败：OBJ_CLEAN_REASON') &&
+        !messages[0].includes('[object Object]') &&
+        !manager.isBuilding(root)
+    );
+
+    // (c) run('rebuild') clean reject -> rebuildCleanStartFailed, aborts without starting build task
+    messages.length = 0;
+    i18n.setLanguage('en');
+    let buildStartedOnCleanFail = 0;
+    vscodeStub.tasks.executeTask = (task) => {
+      if (task.definition.type === 'mrvc-clean') return Promise.reject(new Error('REBUILD_CLEAN_BOOM'));
+      if (task.definition.type === 'mrvc-build') buildStartedOnCleanFail++;
+      return origExec(task);
+    };
+    await manager.run('rebuild', proj);
+    check(
+      'R12-P3-9 / R13-P3-11: run("rebuild") clean reject reports rebuildCleanStartFailed, aborts build task, and releases guard',
+      buildStartedOnCleanFail === 0 &&
+        messages.length === 1 &&
+        /clean task failed to start/i.test(messages[0]) &&
+        /rebuild aborted/i.test(messages[0]) &&
+        messages[0].includes('REBUILD_CLEAN_BOOM') &&
+        !/\(exit /i.test(messages[0]) &&
+        !manager.isBuilding(root)
+    );
+
+    // (d) run('rebuild') build-phase reject under zh-cn with Object.create(null) -> R13-P3-10 ('重建') + R13-nit-7 (no TypeError)
+    messages.length = 0;
+    i18n.setLanguage('zh-cn');
+    vscodeStub.tasks.executeTask = (task) =>
+      task.definition.type === 'mrvc-build' ? Promise.reject(Object.create(null)) : origExec(task);
+    await manager.run('rebuild', proj);
+    check(
+      'R13-P3-10 / R13-nit-7: run("rebuild") build reject localizes "重建" and handles Object.create(null) without throwing',
+      messages.length === 1 &&
+        messages[0].includes('启动工程“r12-start-fail”的 重建 任务失败：任务启动失败') &&
+        !manager.isBuilding(root)
+    );
+
+    // (d2) throwing toString(), empty {}, revoked Proxy, throwing-getPrototypeOf Proxy, .reason/.error, JSON fallback, empty/whitespace, circular -> R13-P3-9 / R14-P3-3 / R14-nit-4
+    messages.length = 0;
+    const revBm = Proxy.revocable({}, {});
+    revBm.revoke();
+    const trapProto = new Proxy({}, { getPrototypeOf() { throw new Error('proto trap'); } });
+    const circ = {};
+    circ.self = circ;
+    const getterFallback = { get message() { throw new Error('getter boom'); }, reason: 'FALLBACK_REASON' };
+    vscodeStub.tasks.executeTask = () => Promise.reject({ toString() { throw new Error('toString boom'); } });
+    await manager.run('build', proj);
+    vscodeStub.tasks.executeTask = () => Promise.reject({});
+    await manager.run('build', proj);
+    vscodeStub.tasks.executeTask = () => Promise.reject(revBm.proxy);
+    await manager.run('build', proj);
+    vscodeStub.tasks.executeTask = () => Promise.reject(trapProto);
+    await manager.run('build', proj);
+    vscodeStub.tasks.executeTask = () => Promise.reject('');
+    await manager.run('build', proj);
+    vscodeStub.tasks.executeTask = () => Promise.reject('   ');
+    await manager.run('build', proj);
+    vscodeStub.tasks.executeTask = () => Promise.reject(circ);
+    await manager.run('build', proj);
+    const defaultFallbacksOk =
+      messages.length === 7 &&
+      messages.every((m) => m.includes('任务启动失败') && !m.includes('[object Object]'));
+
+    messages.length = 0;
+    vscodeStub.tasks.executeTask = () => Promise.reject({ reason: 'REASON_FIELD_VAL' });
+    await manager.run('build', proj);
+    vscodeStub.tasks.executeTask = () => Promise.reject({ error: 'ERROR_FIELD_VAL' });
+    await manager.run('build', proj);
+    vscodeStub.tasks.executeTask = () => Promise.reject({ code: 42, detail: 'X' });
+    await manager.run('build', proj);
+    vscodeStub.tasks.executeTask = () => Promise.reject(getterFallback);
+    await manager.run('build', proj);
+    const structuredExtractOk =
+      messages.length === 4 &&
+      messages[0].includes('REASON_FIELD_VAL') &&
+      messages[1].includes('ERROR_FIELD_VAL') &&
+      messages[2].includes('{"code":42,"detail":"X"}') &&
+      messages[3].includes('FALLBACK_REASON');
+
+    check(
+      'R13-P3-9 / R14-P3-3 / R14-nit-4: Proxy/empty/circular fall back cleanly; .reason/.error/JSON/getter-fallback extract real reasons',
+      defaultFallbacksOk && structuredExtractOk && !manager.isBuilding(root)
+    );
+
+    // (e) buildAndDownload build reject -> buildStartFailedNoDownload, 1 message only, downloadProject NOT called
+    messages.length = 0;
+    i18n.setLanguage('en');
+    let dlCalls = 0;
+    flash.downloadProject = async () => {
+      dlCalls++;
+      return true;
+    };
+    vscodeStub.tasks.executeTask = () => Promise.reject(new Error('DL_BUILD_START_BOOM'));
+    await manager.buildAndDownload(proj);
+    check(
+      'R12-P3-9 / R13-P3-11: buildAndDownload reject reports dedicated buildStartFailedNoDownload (1 error, download skipped, 0 downloads)',
+      dlCalls === 0 &&
+        messages.length === 1 &&
+        /failed to start/i.test(messages[0]) &&
+        /download skipped/i.test(messages[0]) &&
+        messages[0].includes('DL_BUILD_START_BOOM') &&
+        !/exit code/i.test(messages[0]) &&
+        !manager.isBuilding(root)
+    );
+
+    // (f) cleanAll & buildAll under zh-cn with null + plain-object rejection -> localized default + guard released
+    chanLines.length = 0;
+    i18n.setLanguage('zh-cn');
+    vscodeStub.tasks.executeTask = () => Promise.reject(null);
+    await manager.cleanAll();
+    const guardAfterCleanAll = manager.isBuilding(root) || anyBuildActive(root);
+    await manager.buildAll();
+    const guardAfterBuildAll = manager.isBuilding(root) || anyBuildActive(root);
+    vscodeStub.tasks.executeTask = () => Promise.reject({ message: 'BATCH_OBJ_REASON' });
+    await manager.buildAll();
+    check(
+      'R12-P3-7 / R13-P3-9 / R13-P3-11: cleanAll & buildAll use localized default on null, extract object message, and release guards',
+      chanLines.filter((l) => /\[FAIL\]/.test(l) && l.includes('任务启动失败') && !l.includes('task failed to start')).length >= 2 &&
+        chanLines.some((l) => /\[FAIL\]/.test(l) && l.includes('BATCH_OBJ_REASON') && !l.includes('[object Object]')) &&
+        !guardAfterCleanAll &&
+        !guardAfterBuildAll &&
+        !manager.isBuilding(root) &&
+        !anyBuildActive(root)
+    );
+
+    // (f2) R14-P3-7: public rebuildAll (rebuildOne clean fail aborts without running build), buildSolution & cleanSolution (correct workers + empty members)
+    i18n.setLanguage('en');
+    chanLines.length = 0;
+    let rebAllCleanCalls = 0;
+    let rebAllBuildCalls = 0;
+    vscodeStub.tasks.executeTask = (task) => {
+      if (task.definition.type === 'mrvc-clean-all' || task.definition.type === 'mrvc-clean') {
+        rebAllCleanCalls++;
+        return Promise.reject(new Error('REBALL_CLEAN_BOOM'));
+      }
+      if (task.definition.type === 'mrvc-build-all' || task.definition.type === 'mrvc-build') {
+        rebAllBuildCalls++;
+      }
+      return origExec(task);
+    };
+    await manager.rebuildAll();
+    const rebuildAllOk =
+      rebAllCleanCalls === 1 &&
+      rebAllBuildCalls === 0 &&
+      chanLines.some((l) => /\[FAIL\]/.test(l) && /REBALL_CLEAN_BOOM/.test(l)) &&
+      !manager.isBuilding(root) &&
+      !anyBuildActive(root);
+
+    // buildSolution: runs ONLY build worker; empty members shows error & runs 0 tasks
+    const solTypesBuild = [];
+    messages.length = 0;
+    vscodeStub.tasks.executeTask = (task) => {
+      solTypesBuild.push(task.definition.type);
+      return origExec(task);
+    };
+    await manager.buildSolution({ name: 'EmptySol', members: [] });
+    const emptyBuildSolOk = solTypesBuild.length === 0 && messages.some((m) => /EmptySol/.test(m));
+    messages.length = 0;
+    await manager.buildSolution({ name: 'MySol', members: [proj] });
+    const buildSolOk =
+      solTypesBuild.length === 1 &&
+      /build/.test(solTypesBuild[0]) &&
+      !manager.isBuilding(root) &&
+      !anyBuildActive(root);
+
+    // cleanSolution: runs ONLY clean worker; empty members shows error & runs 0 tasks
+    const solTypesClean = [];
+    messages.length = 0;
+    vscodeStub.tasks.executeTask = (task) => {
+      solTypesClean.push(task.definition.type);
+      return origExec(task);
+    };
+    await manager.cleanSolution({ name: 'EmptyCleanSol', members: [] });
+    const emptyCleanSolOk = solTypesClean.length === 0 && messages.some((m) => /EmptyCleanSol/.test(m));
+    messages.length = 0;
+    await manager.cleanSolution({ name: 'MySol', members: [proj] });
+    const cleanSolOk =
+      solTypesClean.length === 1 &&
+      /clean/.test(solTypesClean[0]) &&
+      !manager.isBuilding(root) &&
+      !anyBuildActive(root);
+
+    check(
+      'R14-P3-7: rebuildAll aborts build on clean start fail; buildSolution & cleanSolution dispatch dedicated workers, handle empty members, and release guards',
+      rebuildAllOk && emptyBuildSolOk && buildSolOk && emptyCleanSolOk && cleanSolOk
+    );
+
+    // (g) compileFile public entry -> R13-P3-10: Error (en), string (zh), null (zh) use compileFileStartFailed + release guard
+    i18n.setLanguage('en');
+    messages.length = 0;
+    vscodeStub.tasks.executeTask = () => Promise.reject(new Error('CF_START_ERR'));
+    await manager.compileFile({ project: proj, fsPath: mainC });
+    const cfEnOk =
+      messages.length === 1 &&
+      messages[0].includes('compile task for "main.c" failed to start (CF_START_ERR)') &&
+      !/exit /i.test(messages[0]) &&
+      !manager.isBuilding(root);
+
+    i18n.setLanguage('zh-cn');
+    messages.length = 0;
+    vscodeStub.tasks.executeTask = () => Promise.reject('CF_STR_ERR');
+    await manager.compileFile({ project: proj, fsPath: mainC });
+    const cfZhStrOk =
+      messages.length === 1 &&
+      messages[0].includes('文件“main.c”的编译任务启动失败（CF_STR_ERR）') &&
+      !/退出码/.test(messages[0]) &&
+      !manager.isBuilding(root);
+
+    messages.length = 0;
+    vscodeStub.tasks.executeTask = () => Promise.reject(null);
+    await manager.compileFile({ project: proj, fsPath: mainC });
+    const cfZhNullOk =
+      messages.length === 1 &&
+      messages[0].includes('文件“main.c”的编译任务启动失败（任务启动失败）') &&
+      !manager.isBuilding(root);
+
+    check(
+      'R13-P3-10: compileFile start rejections (Error/string/null, en/zh-cn) surface compileFileStartFailed and release guard',
+      cfEnOk && cfZhStrOk && cfZhNullOk
+    );
+  } finally {
+    i18n.setLanguage('en');
+    store.all = prevAll;
+    manager.buildAllChannel = prevBatchChannel;
+    flash.downloadProject = origDownload;
+    makefile.generateMakefiles = origGen;
+    vscodeStub.tasks.executeTask = origExec;
+    vscodeStub.window.createOutputChannel = origChannel;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 }
 
 // leave the stub factory in place (this test loads its own module cache);

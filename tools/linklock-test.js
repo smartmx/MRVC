@@ -581,6 +581,17 @@ const DEAD = (nonce, owner) => ({ pid: 9999999, nonce, owner, createdAt: Date.no
         parkedLeft: 1,
       },
       {
+        // R10-P3-1: a detached childBound GUI lock (renews:false, childBound:true)
+        // caught in the gap must ALSO keep its parked copy on disk when putBack fails
+        id: 'live-childbound+gap',
+        ownHolder: true,
+        atTake: (L) => writePayload(L, { ...VICTIM, renews: false, childBound: true }, Date.now()),
+        atGap: (L) => writePayload(L, GAP, Date.now()),
+        expect: () => GAP,
+        keepsTimestamp: false,
+        parkedLeft: 1,
+      },
+      {
         // same, but the third process released again before the put-back: the
         // name is free, the lock returns through the hard link
         id: 'live+gap-cleared',

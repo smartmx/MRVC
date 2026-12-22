@@ -1160,6 +1160,232 @@ const strings: Record<string, { en: string; 'zh-cn': string }> = {
     en: 'MRVC: failed to load solution "{0}" ({1}). Falling back to folder mode.',
     'zh-cn': 'MRVC：加载解决方案“{0}”失败（{1}），已回退为普通文件夹模式。',
   },
+  // multi-WCH-Link (0.4.1)
+  infoWchLinkCat: { en: 'WCH-Link', 'zh-cn': 'WCH-Link' },
+  infoWchLinkAuto: { en: 'Auto (unbound)', 'zh-cn': '自动（未绑定）' },
+  infoWchLinkRequiresMrs: { en: 'Requires MounRiver IDE', 'zh-cn': '需安装 MounRiver IDE' },
+  infoWchLinkSelect: { en: 'Select WCH-Link Debugger', 'zh-cn': '选择 WCH-Link 调试器' },
+  infoWchLinkTooltip: {
+    en: 'Target WCH-Link bound to the active project (click to switch or clear). Stored locally in .vscode/mrvc/wchlink-target.json.',
+    'zh-cn': '当前活动工程绑定的目标 WCH-Link（点击切换或清除）。本地保存在 .vscode/mrvc/wchlink-target.json（不入库）。',
+  },
+  infoWchLinkTooltipRequiresMrs: {
+    en: 'mrvc.wchlink.multiDevice is enabled, but multi-WCH-Link mode requires a full MounRiver Studio IDE installation (not standalone toolchain). Currently using default single-link behavior.',
+    'zh-cn': '已开启 mrvc.wchlink.multiDevice，但多 WCH-Link 模式必须安装完整 MounRiver Studio IDE（纯工具链包不生效）。当前仍按默认单设备方式运行。',
+  },
+  infoWchLinkMultiOffTag: { en: '(multi-device off)', 'zh-cn': '（未开启多设备）' },
+  infoWchLinkTooltipMultiOff: {
+    en: 'This project has a saved WCH-Link binding, but mrvc.wchlink.multiDevice is currently off. Enable mrvc.wchlink.multiDevice to route downloads by binding when 2+ WCH-Links are connected.',
+    'zh-cn': '本工程已保存 WCH-Link 绑定，但 mrvc.wchlink.multiDevice 当前未开启；接入多台 WCH-Link 时需开启该设置才会按绑定路由。',
+  },
+  wchLinkMultiRequiresMrs: {
+    en: 'MRVC: Multi-WCH-Link support requires a full MounRiver Studio IDE installation (MRS2/MRS3). Standalone toolchain packages are not supported for multi-link mode.',
+    'zh-cn': 'MRVC：启用多 WCH-Link 支持必须安装完整的 MounRiver Studio IDE（MRS2/MRS3），纯工具链包不生效。',
+  },
+  wchLinkScanning: { en: 'MRVC: scanning connected WCH-Link debuggers…', 'zh-cn': 'MRVC：正在枚举已连接的 WCH-Link 调试器…' },
+  wchLinkEnumFailed: { en: 'MRVC: failed to enumerate WCH-Link devices — {0}', 'zh-cn': 'MRVC：枚举 WCH-Link 设备失败——{0}' },
+  wchLinkNoneFound: { en: 'MRVC: no WCH-Link debugger found. Check the USB connection and retry.', 'zh-cn': 'MRVC：未检测到已连接的 WCH-Link 调试器，请检查 USB 连接后重试。' },
+  wchLinkDapOnlyFound: {
+    en: 'MRVC: no RV-mode WCH-Link found, but {0} probes are connected in DAP mode ({1}). Disconnect the others so only the target DAP probe remains to switch to RV mode (1a86:8010), or switch in MounRiver Studio.',
+    'zh-cn': 'MRVC：未检测到 RV 模式的 WCH-Link，但检测到 {0} 台处于 DAP 模式的探针（{1}）。为避免切错设备，请仅保留目标 DAP 探针后再切换为 RV 模式（1a86:8010），或在 MounRiver Studio 中切换。',
+  },
+  wchLinkDapOnlyWithBinding: {
+    en: 'MRVC: no RV-mode WCH-Link connected (project is bound to {0}), but {1} probes are connected in DAP mode ({2}). Disconnect the others so only the target DAP probe remains to switch to RV mode, or switch in MounRiver Studio.',
+    'zh-cn': 'MRVC：当前未检测到 RV 模式的 WCH-Link（本工程已绑定到 {0}），但检测到 {1} 台处于 DAP 模式的探针（{2}）。为避免切错设备，请仅保留目标 DAP 探针后再切换为 RV 模式，或在 MounRiver Studio 中切换。',
+  },
+  wchLinkDapSinglePrompt: {
+    en: 'MRVC: the only connected WCH-Link ({0}) is in DAP mode (1a86:8012) and cannot flash RISC-V firmware. Switch it to RV mode (1a86:8010)?',
+    'zh-cn': 'MRVC：当前仅检测到 1 台 WCH-Link（{0}）且处于 DAP 模式（1a86:8012），无法下载 RISC-V 固件。是否切换为 RV 模式（1a86:8010）？',
+  },
+  wchLinkDapSinglePromptWithBinding: {
+    en: 'MRVC: the only connected WCH-Link ({0}) is in DAP mode (1a86:8012) (project is bound to {1}). Switch it to RV mode (1a86:8010)?',
+    'zh-cn': 'MRVC：当前仅检测到 1 台 WCH-Link（{0}）且处于 DAP 模式（1a86:8012）（本工程已绑定到 {1}）。是否切换为 RV 模式（1a86:8010）？',
+  },
+  wchLinkDapSingleNoCommLib: {
+    en: 'MRVC: the only connected WCH-Link ({0}) is in DAP mode (1a86:8012) and cannot flash RISC-V firmware. WCH CommunicationLib is missing from the current MRS installation, so automatic switching is unavailable — switch it to RV mode (1a86:8010) in MounRiver Studio or verify the MRS installation.',
+    'zh-cn': 'MRVC：当前仅检测到 1 台 WCH-Link（{0}）且处于 DAP 模式（1a86:8012），无法下载 RISC-V 固件。当前 MRS 安装缺少 CommunicationLib，无法自动切换——请在 MounRiver Studio 中切回 RV 模式（1a86:8010）或检查安装完整性。',
+  },
+  wchLinkDapSingleNoCommLibWithBinding: {
+    en: 'MRVC: the only connected WCH-Link ({0}) is in DAP mode (1a86:8012) (project is bound to {1}). WCH CommunicationLib is missing from the current MRS installation, so automatic switching is unavailable — switch it to RV mode (1a86:8010) in MounRiver Studio.',
+    'zh-cn': 'MRVC：当前仅检测到 1 台 WCH-Link（{0}）且处于 DAP 模式（1a86:8012）（本工程已绑定到 {1}）。当前 MRS 安装缺少 CommunicationLib，无法自动切换——请在 MounRiver Studio 中切回 RV 模式（1a86:8010）。',
+  },
+  wchLinkDapItemNotUsable: {
+    en: 'MRVC: WCH-Link "{0}" is in DAP mode (1a86:8012) and cannot flash RISC-V firmware. Switch it to RV mode (1a86:8010)?',
+    'zh-cn': 'MRVC：WCH-Link “{0}” 当前处于 DAP 模式（1a86:8012），无法下载 RISC-V 固件。是否切换为 RV 模式（1a86:8010）？',
+  },
+  wchLinkDapItemNoCommLib: {
+    en: 'MRVC: WCH-Link "{0}" is in DAP mode (1a86:8012) and cannot flash RISC-V firmware. WCH CommunicationLib is missing from the current MRS installation, so automatic switching is unavailable — switch it to RV mode (1a86:8010) in MounRiver Studio.',
+    'zh-cn': 'MRVC：WCH-Link “{0}” 当前处于 DAP 模式（1a86:8012），无法下载 RISC-V 固件。当前 MRS 安装缺少 CommunicationLib，无法自动切换——请在 MounRiver Studio 中切回 RV 模式（1a86:8010）。',
+  },
+  wchLinkDapItemMultiRefused: {
+    en: 'MRVC: WCH-Link "{0}" is in DAP mode (1a86:8012) and cannot flash RISC-V firmware. {1} DAP-mode probes are connected ({2}); disconnect the others so only the target DAP probe remains before switching to RV mode (or switch in MounRiver Studio).',
+    'zh-cn': 'MRVC：WCH-Link “{0}” 当前处于 DAP 模式（1a86:8012），无法下载 RISC-V 固件。当前同时连接了 {1} 台 DAP 模式探针（{2}），为避免切错设备，请仅保留目标 DAP 探针后再切换为 RV 模式（或在 MounRiver Studio 中切换）。',
+  },
+  wchLinkDapSwitchToRv: {
+    en: 'Switch to RV Mode',
+    'zh-cn': '切换为 RV 模式',
+  },
+  wchLinkDapSwitching: {
+    en: 'MRVC: switching WCH-Link from DAP mode to RV mode…',
+    'zh-cn': 'MRVC：正在将 WCH-Link 从 DAP 模式切换为 RV 模式…',
+  },
+  wchLinkDapSwitchDone: {
+    en: 'MRVC: switched {0} to RV mode (1a86:8010).',
+    'zh-cn': 'MRVC：已将 {0} 切换为 RV 模式（1a86:8010）。',
+  },
+  wchLinkDapSwitchDoneReenumPending: {
+    en: 'MRVC: switch-to-RV command succeeded for {0}, but the RV probe has not re-enumerated yet — wait a moment or replug USB and retry.',
+    'zh-cn': 'MRVC：已向 {0} 发送切回 RV 模式指令，但系统尚未完成重枚举——请稍候或重新插拔 USB 后重试。',
+  },
+  wchLinkDapSwitchFailed: {
+    en: 'MRVC: failed to switch WCH-Link to RV mode — {0}',
+    'zh-cn': 'MRVC：将 WCH-Link 切换为 RV 模式失败——{0}',
+  },
+  wchLinkDapSwitchCh549Unsupported: {
+    en: 'MRVC: legacy CH549 WCH-Link does not support command-based mode switching — reflash RV firmware in MounRiver Studio.',
+    'zh-cn': 'MRVC：旧版 CH549 WCH-Link 不支持指令切换模式，请在 MounRiver Studio 中刷写 RV 固件。',
+  },
+  wchLinkDapSkippedNote: {
+    en: 'Skipped {0} WCH-Link probe(s) in DAP mode ({1}) — switch to RV mode to include them.',
+    'zh-cn': '已跳过 {0} 台处于 DAP 模式的 WCH-Link（{1}）——切换为 RV 模式后即可参与下载。',
+  },
+  wchLinkDapItemDesc: {
+    en: 'DAP mode — switch to RV mode first',
+    'zh-cn': 'DAP 模式——请先切换为 RV 模式',
+  },
+  wchLinkNoneFoundWithBinding: {
+    en: 'MRVC: no WCH-Link connected (project is currently bound to {0}).',
+    'zh-cn': 'MRVC：当前未检测到已连接的 WCH-Link（本工程已绑定到 {0}）。',
+  },
+  wchLinkBoundMissing: {
+    en: 'MRVC: project "{0}" is bound to WCH-Link "{1}", which is not connected. Refusing to fall back to another debugger.',
+    'zh-cn': 'MRVC：工程“{0}”绑定的 WCH-Link“{1}”当前未连接，已拒绝静默回退到其他调试器。',
+  },
+  wchLinkAmbiguous: {
+    en: 'MRVC: {0} WCH-Link debuggers are connected and no target device is bound. Select a WCH-Link first.',
+    'zh-cn': 'MRVC：检测到 {0} 台 WCH-Link 且尚未绑定目标设备，请先选择要使用的 WCH-Link。',
+  },
+  wchLinkPosixNoSerial: {
+    en: 'MRVC: "{0}" has no unique USB serial number — OpenOCD on Linux/macOS requires a unique USB serial to distinguish multiple WCH-Links.',
+    'zh-cn': 'MRVC：“{0}”没有唯一 USB 序列号——Linux/macOS 上 OpenOCD 需要唯一 USB 序列号才能区分多台 WCH-Link。',
+  },
+  wchLinkPickTitle: { en: 'Select WCH-Link for "{0}"', 'zh-cn': '为工程“{0}”选择 WCH-Link' },
+  wchLinkPickPlaceholder: {
+    en: 'Pick a connected WCH-Link (saved locally for this project when it has a stable USB ID)',
+    'zh-cn': '选择一台已连接的 WCH-Link（具有稳定 USB 标识时将自动保存到工程配置）',
+  },
+  wchLinkPickPlaceholderRebind: {
+    en: 'Previously bound WCH-Link ({0}) is not connected — pick a connected WCH-Link (updates project binding when it has a stable USB ID)',
+    'zh-cn': '原配置的 WCH-Link（{0}）当前未连接——请选择一台已连接的 WCH-Link（具有稳定 USB 标识时将自动更新工程绑定配置）',
+  },
+  wchLinkCurrent: { en: '(bound)', 'zh-cn': '（当前绑定）' },
+  wchLinkClearBinding: { en: 'Clear Project Binding (Auto)', 'zh-cn': '清除工程绑定（恢复自动）' },
+  wchLinkClearBindingDesc: { en: 'Remove .vscode/mrvc/wchlink-target.json', 'zh-cn': '删除 .vscode/mrvc/wchlink-target.json' },
+  wchLinkBindingCleared: { en: 'MRVC: cleared WCH-Link binding for "{0}".', 'zh-cn': 'MRVC：已清除工程“{0}”的 WCH-Link 绑定。' },
+  wchLinkBindingSaveFailed: { en: 'MRVC: failed to save WCH-Link binding for "{0}".', 'zh-cn': 'MRVC：保存工程“{0}”的 WCH-Link 绑定失败。' },
+  wchLinkBoundDone: { en: 'MRVC: bound "{0}" to {1}.', 'zh-cn': 'MRVC：已将工程“{0}”绑定到 {1}。' },
+  wchLinkBoundDoneMultiOff: {
+    en: 'MRVC: bound "{0}" to {1} (enable mrvc.wchlink.multiDevice to route downloads by binding when 2+ probes are attached).',
+    'zh-cn': 'MRVC：已将工程“{0}”绑定到 {1}（接入多台调试器时，需开启设置 mrvc.wchlink.multiDevice 才会按绑定路由）。',
+  },
+  wchLinkBindNoStableId: {
+    en: 'MRVC: {1} has no stable identity (no USB serial number and no resolvable USB port), so "{0}" uses it for this session only — the selection is not saved; pick the device again next time.',
+    'zh-cn': 'MRVC：{1} 没有稳定标识（无 USB 序列号，也无法解析 USB 端口位置），工程“{0}”仅在本次会话使用它，选择不会保存；下次需要重新选择。',
+  },
+  wchLinkNativeFlashNoChipId: {
+    en: 'MRVC: flashing "{0}" on WCH-Link #{1} requires a resolvable chip ID from the project .template and MounRiver SDK (Windows OpenOCD only supports index 0). Configure Target MCU in Project Properties or move the target link to index 0.',
+    'zh-cn': 'MRVC：向第 #{1} 号 WCH-Link 烧录工程“{0}”需要从 .template 与 MounRiver SDK 解析出芯片 ID（Windows OpenOCD 仅支持 0 号索引）。请在工程属性中配置目标芯片，或仅连接目标调试器。',
+  },
+  wchLinkNativeFlashDone: { en: 'MRVC: downloaded "{0}" via {1}.', 'zh-cn': 'MRVC：已通过 {1} 完成工程“{0}”下载。' },
+  wchLinkNativeFlashFailed: { en: 'MRVC: download "{0}" via {1} failed — {2}', 'zh-cn': 'MRVC：通过 {1} 下载工程“{0}”失败——{2}' },
+  wchLinkNativePowerFailed: { en: 'MRVC: power {0} via {1} failed — {2}', 'zh-cn': 'MRVC：通过 {1} 执行电源{0}失败——{2}' },
+  progressDownloadAllLinks: {
+    en: 'Downloading "{0}" to all WCH-Links…',
+    'zh-cn': '正在将“{0}”依次下载到所有 WCH-Link…',
+  },
+  downloadAllStartHeader: {
+    en: '=== Download "{0}" to {1} WCH-Link device(s) ===',
+    'zh-cn': '=== 开始将“{0}”依次下载到 {1} 台 WCH-Link 设备 ===',
+  },
+  downloadAllDoneOk: {
+    en: 'MRVC: downloaded "{0}" to all {1} WCH-Link device(s).',
+    'zh-cn': 'MRVC：已将“{0}”成功下载到全部 {1} 台 WCH-Link 设备。',
+  },
+  downloadAllDonePartial: {
+    en: 'MRVC: download "{0}" to all WCH-Links finished — {1}/{2} succeeded, {3} failed (see "MRVC Download All" output).',
+    'zh-cn': 'MRVC：“{0}”批量下载完成——成功 {1}/{2}，失败 {3} 台（详情见“MRVC Download All”输出面板）。',
+  },
+  downloadAllCancelled: {
+    en: 'MRVC: download "{0}" to all WCH-Links cancelled ({1} succeeded, {2} failed, {3} interrupted, {4} skipped).',
+    'zh-cn': 'MRVC：“{0}”批量下载已取消（成功 {1}，失败 {2}，中断 {3}，未开始 {4}）。',
+  },
+  downloadAllDapSkippedSuffix: {
+    en: ' ({0} DAP-mode WCH-Link(s) skipped)',
+    'zh-cn': '（已跳过 {0} 台 DAP 模式 WCH-Link）',
+  },
+  downloadAllRestoreFailedSuffix: {
+    en: ' — power restore failed on one or more probes (target may remain unpowered; see "MRVC Download All" output)',
+    'zh-cn': '——部分设备断电恢复失败（目标板可能仍处于断电状态，详见“MRVC Download All”输出面板）',
+  },
+  powerOffPassFailed: {
+    en: 'power-off pass failed',
+    'zh-cn': '断电阶段失败',
+  },
+  taskStartFailed: {
+    en: 'MRVC: failed to start {0} task for "{1}": {2}',
+    'zh-cn': 'MRVC：启动工程“{1}”的 {0} 任务失败：{2}',
+  },
+  taskStartFailedDefault: {
+    en: 'task failed to start',
+    'zh-cn': '任务启动失败',
+  },
+  buildKindBuild: { en: 'build', 'zh-cn': '编译' },
+  buildKindRebuild: { en: 'rebuild', 'zh-cn': '重建' },
+  buildKindClean: { en: 'clean', 'zh-cn': '清理' },
+  rebuildAllCleanStartFailed: {
+    en: 'MRVC: failed to start clean task for configuration "{0}" ({1}) — proceeding to build.',
+    'zh-cn': 'MRVC：配置“{0}”的清理任务启动失败（{1}）——继续执行编译阶段。',
+  },
+  rebuildAllBuildStartFailed: {
+    en: 'MRVC: failed to start build task for configuration "{0}" ({1}) — remaining configurations skipped.',
+    'zh-cn': 'MRVC：配置“{0}”的编译任务启动失败（{1}）——已跳过其余配置。',
+  },
+  cleanAllConfigsStartFailed: {
+    en: 'MRVC: failed to start clean task for configuration(s) {0} of "{1}": {2}',
+    'zh-cn': 'MRVC：工程“{1}”的配置 {0} 清理任务启动失败：{2}',
+  },
+  rebuildCleanStartFailed: {
+    en: 'MRVC: rebuild aborted — clean task failed to start ({0}).',
+    'zh-cn': 'MRVC：重建中止——清理任务启动失败（{0}）。',
+  },
+  buildStartFailedNoDownload: {
+    en: 'MRVC: build task for "{0}" failed to start ({1}) — download skipped.',
+    'zh-cn': 'MRVC：工程“{0}”的编译任务启动失败（{1}）——已跳过下载。',
+  },
+  compileFileStartFailed: {
+    en: 'MRVC: compile task for "{0}" failed to start ({1}).',
+    'zh-cn': 'MRVC：文件“{0}”的编译任务启动失败（{1}）。',
+  },
+  downloadAllChipMismatch: {
+    en: 'chip family mismatch (connected: {0}, project: {1})',
+    'zh-cn': '目标芯片型号不匹配（已连接：{0}，工程配置：{1}）',
+  },
+  downloadAllFwWarn: {
+    en: 'firmware {0} older than expected {1} (continuing)',
+    'zh-cn': '调试器固件 {0} 低于期望版本 {1}（继续尝试下载）',
+  },
+  sdiPrintfPosixMultiUnsupported: {
+    en: 'MRVC: download of "{0}" succeeded, but enabling SDI Printf is not supported on Linux/macOS while {1} WCH-Links are connected (libmcuupdate has no probe selector) — leave only the target WCH-Link connected to enable SDI Printf.',
+    'zh-cn': 'MRVC：工程“{0}”已下载成功，但 Linux/macOS 同时连接 {1} 台 WCH-Link 时无法安全使能 SDI Printf（libmcuupdate 不支持指定探针）——如需使能请仅保留目标 WCH-Link 后重试。',
+  },
+  sdiBoundProbeNoPort: {
+    en: 'MRVC: bound WCH-Link "{0}" has no available paired MI_01 serial port — check USB CDC drivers or configure "mrvc.sdiPrint.port" explicitly.',
+    'zh-cn': 'MRVC：已绑定的 WCH-Link “{0}” 未检测到可用的配对 MI_01 串口——请检查串口驱动，或在设置中显式配置 "mrvc.sdiPrint.port"。',
+  },
+  sdiBoundProbeEnumError: {
+    en: 'MRVC: failed to enumerate WCH-Links for the configured probe ({0}) — refusing to guess another serial port. Fix the connection or configure "mrvc.sdiPrint.port" explicitly.',
+    'zh-cn': 'MRVC：无法枚举已配置的 WCH-Link（{0}），已拒绝盲猜其他串口——请检查连接或在设置中显式配置 "mrvc.sdiPrint.port"。',
+  },
 };
 
 /** translate a key with optional {0}/{1} substitution */

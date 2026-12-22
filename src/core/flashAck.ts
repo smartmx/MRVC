@@ -43,9 +43,14 @@ import * as path from 'path';
 import * as os from 'os';
 import { createHash } from 'crypto';
 import { foldPathOnPlatform } from './cproject';
-import { decodeArtifact } from './platformEncoding';
+import { decodeArtifact, encodeArtifact } from './platformEncoding';
 import { assertContainedMetaFile, ensureMrvcGitignoreEntries, resolveContainedMetaDir } from './outputHistory';
 import type { PowerVoltage } from './flash';
+import { normalizeDeviceId } from './wlinkDevices';
+
+function normDeviceId(id: string | null | undefined): string {
+  return id ? normalizeDeviceId(id) : '';
+}
 
 export interface FlashPlanFingerprint {
   address: string;
@@ -70,6 +75,14 @@ export interface FlashPlanFingerprint {
    *  never produces this, so a recorded powerOn refuses the flash with a
    *  dedicated hint instead of a bare mismatch */
   powerOn: PowerVoltage | null;
+  /** stable WCH-Link deviceId (0.4.1 multi-device mode); omitted/null when
+   *  multi-device mode is disabled so legacy receipts remain valid */
+  deviceId?: string | null;
+  /** explicit routing mode recorded when the receipt was written (0.4.1 R6-P2-1):
+   *  `'legacy'` when written with multi-device disabled / standalone toolchain,
+   *  `'multi'` when written via multi-device resolution. Informational routing
+   *  metadata — NOT part of plan-mismatch diffing. */
+  linkMode?: 'legacy' | 'multi';
 }
 
 export interface FlashAck {
@@ -139,6 +152,14 @@ function scriptSha(file: string): string {
     return '';
   }
   return createHash('sha256').update(decodeArtifact(bytes).toLowerCase(), 'utf8').digest('hex');
+}
+
+/** Pure in-memory equivalent of `scriptSha(file)` (0.4.1 R2-P2-2): passes the
+ *  text through `encodeArtifact` + `decodeArtifact` so the hash is byte-for-byte
+ *  identical to what `prepareFlash` writes on disk in ANSI/GBK code pages,
+ *  without touching the filesystem before the gate and lock are acquired. */
+function scriptShaText(text: string): string {
+  return createHash('sha256').update(decodeArtifact(encodeArtifact(text)).toLowerCase(), 'utf8').digest('hex');
 }
 
 /** forward slashes + Windows case folding — the two spellings a receipt and
@@ -212,7 +233,8 @@ function writeAckAtomically(realMrvcDir: string, fileName: string, content: stri
  * written flash script (prepareFlash's plan.scriptPath).
  */
 export function fingerprintFlashPlan(o: {
-  scriptPath: string;
+  scriptPath?: string;
+  scriptText?: string;
   firmware: string;
   boardCfg: string;
   openocdExe: string;
@@ -222,20 +244,26 @@ export function fingerprintFlashPlan(o: {
   eraseAll: boolean;
   banks: number;
   powerOn: PowerVoltage | null;
+  deviceId?: string | null;
+  linkMode?: 'legacy' | 'multi';
 }): FlashPlanFingerprint {
+  const normDev = normDeviceId(o.deviceId);
+  const sha = o.scriptText !== undefined ? scriptShaText(o.scriptText) : o.scriptPath ? scriptSha(o.scriptPath) : '';
   return {
     address: o.address.toLowerCase(),
     verify: o.verify,
     reset: o.reset,
     eraseAll: o.eraseAll,
     banks: o.banks,
-    scriptSha: scriptSha(o.scriptPath),
+    scriptSha: sha,
     firmwarePath: normPath(o.firmware),
     firmwareSha: sha256File(o.firmware),
     boardCfgPath: normPath(o.boardCfg),
     boardCfgSha: sha256File(o.boardCfg),
     openocdExe: normPath(o.openocdExe),
     powerOn: o.powerOn ?? null,
+    ...(normDev ? { deviceId: normDev } : {}),
+    ...(o.linkMode === 'legacy' || o.linkMode === 'multi' ? { linkMode: o.linkMode } : {}),
   };
 }
 
@@ -256,6 +284,7 @@ export function diffPlanFingerprint(a: FlashPlanFingerprint, b: FlashPlanFingerp
   if (a.boardCfgSha !== b.boardCfgSha) diff.push('boardCfgSha');
   if (normPath(a.openocdExe) !== normPath(b.openocdExe)) diff.push('openocdExe');
   if (a.powerOn !== b.powerOn) diff.push('powerOn');
+  if (normDeviceId(a.deviceId) !== normDeviceId(b.deviceId)) diff.push('deviceId');
   return diff;
 }
 
@@ -272,7 +301,8 @@ export function describePlanFingerprint(f: FlashPlanFingerprint): string {
   return (
     `address=${f.address} verify=${f.verify} reset=${f.reset} eraseAll=${f.eraseAll} banks=${f.banks} ` +
     `firmware="${f.firmwarePath}" boardCfg="${f.boardCfgPath}" openocd="${f.openocdExe}" script=${f.scriptSha.slice(0, 12)}` +
-    (f.powerOn ? ` powerOn=${f.powerOn}` : '')
+    (f.powerOn ? ` powerOn=${f.powerOn}` : '') +
+    (f.deviceId ? ` device=${f.deviceId}` : '')
   );
 }
 
@@ -311,7 +341,9 @@ function validFlashPlan(p: unknown): p is FlashPlanFingerprint {
     typeof f.firmwarePath === 'string' &&
     typeof f.boardCfgPath === 'string' &&
     typeof f.openocdExe === 'string' &&
-    (f.powerOn === null || f.powerOn === '3v3' || f.powerOn === '5v')
+    (f.powerOn === null || f.powerOn === '3v3' || f.powerOn === '5v') &&
+    (f.deviceId === undefined || f.deviceId === null || (typeof f.deviceId === 'string' && !/^idx:/i.test(f.deviceId.trim()))) &&
+    (f.linkMode === undefined || f.linkMode === 'legacy' || f.linkMode === 'multi')
   );
 }
 
@@ -428,6 +460,8 @@ export interface PowerPlanFingerprint {
   boardCfgPath: string;
   boardCfgSha: string | null;
   openocdExe: string;
+  deviceId?: string | null;
+  linkMode?: 'legacy' | 'multi';
 }
 
 export interface PowerAck {
@@ -450,13 +484,18 @@ export function fingerprintPowerPlan(o: {
   delayMs: number;
   boardCfg: string;
   openocdExe: string;
+  deviceId?: string | null;
+  linkMode?: 'legacy' | 'multi';
 }): PowerPlanFingerprint {
+  const normDev = normDeviceId(o.deviceId);
   return {
     voltage: o.voltage,
     delayMs: o.delayMs,
     boardCfgPath: normPath(o.boardCfg),
     boardCfgSha: sha256File(o.boardCfg),
     openocdExe: normPath(o.openocdExe),
+    ...(normDev ? { deviceId: normDev } : {}),
+    ...(o.linkMode === 'legacy' || o.linkMode === 'multi' ? { linkMode: o.linkMode } : {}),
   };
 }
 
@@ -466,13 +505,17 @@ export function samePowerFingerprint(a: PowerPlanFingerprint, b: PowerPlanFinger
     a.delayMs === b.delayMs &&
     normPath(a.boardCfgPath) === normPath(b.boardCfgPath) &&
     a.boardCfgSha === b.boardCfgSha &&
-    normPath(a.openocdExe) === normPath(b.openocdExe)
+    normPath(a.openocdExe) === normPath(b.openocdExe) &&
+    normDeviceId(a.deviceId) === normDeviceId(b.deviceId)
   );
 }
 
 /** one readable line describing a verified power sequence */
 export function describePowerFingerprint(f: PowerPlanFingerprint): string {
-  return `voltage=${f.voltage} delayMs=${f.delayMs} boardCfg="${f.boardCfgPath}" openocd="${f.openocdExe}"`;
+  return (
+    `voltage=${f.voltage} delayMs=${f.delayMs} boardCfg="${f.boardCfgPath}" openocd="${f.openocdExe}"` +
+    (f.deviceId ? ` device=${f.deviceId}` : '')
+  );
 }
 
 /** record a marker-verified manual Power-Off Reset (the extension's reset
@@ -497,7 +540,9 @@ function validPowerPlan(p: unknown): p is PowerPlanFingerprint {
     (f.voltage === '3v3' || f.voltage === '5v') &&
     typeof f.delayMs === 'number' &&
     typeof f.boardCfgPath === 'string' &&
-    typeof f.openocdExe === 'string'
+    typeof f.openocdExe === 'string' &&
+    (f.deviceId === undefined || f.deviceId === null || (typeof f.deviceId === 'string' && !/^idx:/i.test(f.deviceId.trim()))) &&
+    (f.linkMode === undefined || f.linkMode === 'legacy' || f.linkMode === 'multi')
   );
 }
 

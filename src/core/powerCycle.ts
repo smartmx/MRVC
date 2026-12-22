@@ -16,7 +16,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { PowerVoltage, openocdLogArgs, transientOpenOcdFailure } from './flash';
+import { ADAPTER_SERIAL_RE, PowerVoltage, openocdLogArgs, transientOpenOcdFailure } from './flash';
 import { ensureMrvcGitignoreEntries, resolveContainedMetaDir } from './outputHistory';
 
 export interface PowerPassOptions {
@@ -28,6 +28,8 @@ export interface PowerPassOptions {
   halt?: boolean;
   /** the -l log target of this pass (the verdict classifier reads it) */
   logPath: string;
+  /** POSIX OpenOCD multi-WCH-Link selection (`-c "adapter serial <serial>"`, 0.4.1) */
+  adapterSerial?: string;
 }
 
 /**
@@ -39,14 +41,18 @@ export interface PowerPassOptions {
  * itself has already happened.
  */
 export function preparePowerPass(opts: PowerPassOptions): string[] {
+  if (opts.adapterSerial !== undefined && !ADAPTER_SERIAL_RE.test(opts.adapterSerial)) {
+    throw new Error(`Invalid adapter serial "${opts.adapterSerial}"`);
+  }
   const rail = opts.voltage === '5v' ? 'pow5v' : 'pow3v3';
-  const args = [
-    '-f', opts.boardCfg,
+  const args = ['-f', opts.boardCfg];
+  if (opts.adapterSerial) args.push('-c', `adapter serial ${opts.adapterSerial}`);
+  args.push(
     '-c', 'gdb_port disabled',
     '-c', 'telnet_port disabled',
     '-c', 'tcl_port disabled',
     '-c', `${rail} ${opts.state}`,
-  ];
+  );
   // BOTH passes write explicit success evidence: the rail command ran and did
   // not abort the script (an unknown `-c` command aborts it before the echo).
   // powerPassVerdict keys "done" on THIS marker, never on exit 0 alone — a
@@ -111,7 +117,13 @@ function tempPowerLogPath(base: string, attempt: number): string {
  * (round16 follow-up). When the chain is hostile (or cannot be created) the
  * log falls back to a private temp directory, so the pass itself still runs.
  */
-export function freshLogPath(root: string, buildDir: string, base: string, attempt: number): string {
+export function freshLogPath(
+  root: string,
+  buildDir: string,
+  base: string,
+  attempt: number,
+  logTag?: string
+): string {
   const rootAbs = path.resolve(root);
   // the build dir is no longer where the log lands, but a caller that hands
   // us one outside the project is still a bug worth surfacing
@@ -133,6 +145,19 @@ export function freshLogPath(root: string, buildDir: string, base: string, attem
   // the chain is link-free now, so the LOGICAL path addresses the same tree
   // (keeping the caller's project spelling — an SMB realpath is a UNC path)
   const dir = path.join(rootAbs, ...POWER_LOG_DIR);
+  // R4-P3-5: when `logTag` is provided (multi-device mode), return a per-
+  // invocation unique filename without touching the shared primary file so two
+  // processes operating on distinct probes of the same project never unlink or
+  // read each other's power-pass logs.
+  if (logTag && /^[A-Za-z0-9_-]{1,48}$/.test(logTag)) {
+    const tagged = path.join(dir, `${base}.${logTag}-${attempt}.log`);
+    try {
+      fs.rmSync(tagged, { force: true });
+    } catch {
+      return tempPowerLogPath(base, attempt);
+    }
+    return tagged;
+  }
   const primary = path.join(dir, `${base}.log`);
   try {
     // the FILE itself must be a regular file as well: a symlink named

@@ -274,7 +274,7 @@ const LOG = 'E:/prj/obj/mrvc_power_off.log';
     const flashSrc = fs.readFileSync(path.join(DEVELOP_DIR, 'src', 'vscode', 'flash.ts'), 'utf8');
     const pcSrc = fs.readFileSync(path.join(DEVELOP_DIR, 'src', 'vscode', 'powerCycle.ts'), 'utf8');
     check('rail: flash.ts samples the session rail exactly once', (flashSrc.match(/powerOutputRail\(/g) || []).length === 1);
-    check('rail: flash.ts passes its sample into the OFF pass', flashSrc.includes('powerOffBeforeDownload(view, install, cfg, powerOn, token)'));
+    check('rail: flash.ts passes its sample into the OFF pass', /powerOffBeforeDownload\(view,\s*install,\s*cfg,\s*powerOn,\s*token\b/.test(flashSrc));
     const fnStart = pcSrc.indexOf('export async function powerOffBeforeDownload');
     const fnEnd = pcSrc.indexOf('\nexport ', fnStart + 10);
     check('rail: powerOffBeforeDownload never re-reads the session rail', !(pcSrc.slice(fnStart, fnEnd).includes('powerOutputRail(')));
@@ -359,7 +359,7 @@ const LOG = 'E:/prj/obj/mrvc_power_off.log';
       if (prevLockPath === undefined) delete process.env.MRVC_LINK_LOCK_PATH;
       else process.env.MRVC_LINK_LOCK_PATH = prevLockPath;
     }
-    check('rail: the Power-Off Reset entry runs under the operation latch', pcSrc.includes('runLinkOperation(() => powerOffResetInner(store, item))'));
+    check('rail: the Power-Off Reset entry runs under the operation latch', /runLinkOperation\(\(\) => powerOffResetInner\(store,\s*project\b/.test(pcSrc));
     taskRunnerStub.waitTaskProcess = originalWait;
 
     resetPowerOutputRail();

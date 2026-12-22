@@ -2,7 +2,7 @@
  * MRVC MCP server end-to-end tests (0.3.7 → 0.3.8): spawn mcp/mcp-server.js,
  * speak the stdio JSON-RPC transport (newline-delimited), and assert the
  * protocol surface (initialize / tools/list / ping / parse errors / unknown
- * methods) plus the TWENTY-NINE tools against a HERMETIC fixture — a fake
+ * methods) plus the THIRTY-ONE tools against a HERMETIC fixture — a fake
  * MRS install tree (the mrsinstall-test recipe), a minimal legal project, and
  * the env-steering contract (MRVC_MRS_INSTALL_PATH inherited by the child).
  * The real install is only exercised tolerantly (get_install_info without
@@ -243,7 +243,7 @@ async function withServer(label, fn) {
       const list = await server.rpc('tools/list');
       const names = list.result.tools.map((t) => t.name);
       check(
-        'main: tools/list carries the twenty-nine tools',
+        'main: tools/list carries the thirty-one tools',
         JSON.stringify(names) ===
           JSON.stringify([
             'mrvc_discover_projects',
@@ -270,9 +270,11 @@ async function withServer(label, fn) {
             'mrvc_export_cmake',
             'mrvc_generate_intellisense_db',
             'mrvc_flash',
+            'mrvc_flash_all_wchlinks',
             'mrvc_power_off_reset',
             'mrvc_set_power_output',
             'mrvc_check_wchlink_firmware',
+            'mrvc_list_wchlinks',
             'mrvc_list_project_templates',
             'mrvc_create_project',
           ]),
@@ -299,6 +301,17 @@ async function withServer(label, fn) {
         'force: mrvc_flash exposes the boolean force argument',
         !!schemaByName.mrvc_flash.properties.force && schemaByName.mrvc_flash.properties.force.type === 'boolean',
         JSON.stringify(schemaByName.mrvc_flash.properties.force)
+      );
+      check(
+        'multilink: hardware tools expose deviceId and multiDevice; mrvc_list_wchlinks and mrvc_flash_all_wchlinks exist',
+        !!schemaByName.mrvc_list_wchlinks &&
+          !!schemaByName.mrvc_flash_all_wchlinks &&
+          !!schemaByName.mrvc_flash_all_wchlinks.properties.force &&
+          !!schemaByName.mrvc_flash_all_wchlinks.properties.openocdPath &&
+          ['mrvc_flash', 'mrvc_power_off_reset', 'mrvc_set_power_output', 'mrvc_check_wchlink_firmware'].every(
+            (n) => !!schemaByName[n].properties.deviceId && !!schemaByName[n].properties.multiDevice
+          ),
+        ''
       );
       check(
         'main: write tools expose field/action enums (0.3.7 batch 5 + 0.3.8 batch 6)',
@@ -2185,7 +2198,197 @@ async function withServer(label, fn) {
     const delBad = await server.rpc('tools/call', { name: 'mrvc_delete_output', arguments: { root: projDel, scope: 'nope' } });
     check('del: an unknown scope is refused', delBad.result.isError === true && /scope must be/.test(resultJson(delBad).error || ''), JSON.stringify(resultJson(delBad)));
 
-    // -- mrvc_set_power_output (gate) / mrvc_check_wchlink_firmware (tolerant) --
+    // -- 0.4.1 multi-WCH-Link: mrvc_list_wchlinks & IDE-only activation gate --
+    {
+      // FAKE is a full MRS IDE layout (install.kind === 'ide'), so mrvc_list_wchlinks
+      // reports multiLinkSupported: true (devices may be 0 or N depending on host hardware)
+      const listIde = resultJson(await server.rpc('tools/call', { name: 'mrvc_list_wchlinks', arguments: { mrsInstallPath: FAKE, root: PROJ } }));
+      check(
+        'multilink: mrvc_list_wchlinks reports multiLinkSupported=true on IDE install',
+        listIde && listIde.multiLinkSupported === true && listIde.installKind === 'ide' && Array.isArray(listIde.devices),
+        JSON.stringify(listIde)
+      );
+      // Standalone toolchain layout (Toolchain/ + OpenOCD/, no IDE resources wrapper -> install.kind === 'toolchain')
+      // must report multiLinkSupported: false and reason: 'requires-ide'
+      const tcRoot = path.join(ROOT, 'fake-standalone-tc');
+      const tcBin = path.join(tcRoot, 'Toolchain', 'RISC-V Embedded GCC12', 'bin');
+      fs.mkdirSync(tcBin, { recursive: true });
+      fs.writeFileSync(path.join(tcBin, process.platform === 'win32' ? 'riscv-wch-elf-gcc.exe' : 'riscv-wch-elf-gcc'), elfBytes('x64'));
+      fs.writeFileSync(
+        path.join(tcRoot, 'Toolchain', 'sub_manifest.json'),
+        JSON.stringify({
+          details: [
+            {
+              name: 'GCC12',
+              type: 'RISC-V',
+              path: './RISC-V Embedded GCC12',
+              compiler_c_executable: { folder: './bin', name: 'riscv-wch-elf-gcc' },
+            },
+          ],
+        })
+      );
+      fs.mkdirSync(path.join(tcRoot, 'OpenOCD', 'OpenOCD', 'bin'), { recursive: true });
+      fs.writeFileSync(path.join(tcRoot, 'OpenOCD', 'OpenOCD', 'bin', 'openocd.exe'), '');
+      const listTc = resultJson(await server.rpc('tools/call', { name: 'mrvc_list_wchlinks', arguments: { mrsInstallPath: tcRoot } }));
+      check(
+        'multilink: mrvc_list_wchlinks refuses standalone toolchain with reason=requires-ide',
+        listTc && listTc.ok === false && listTc.multiLinkSupported === false && listTc.reason === 'requires-ide',
+        JSON.stringify(listTc)
+      );
+      const fwMultiTc = await server.rpc('tools/call', {
+        name: 'mrvc_check_wchlink_firmware',
+        arguments: { mrsInstallPath: tcRoot, multiDevice: true },
+      });
+      const fwMultiTcBody = resultJson(fwMultiTc);
+      check(
+        'multilink: hardware tool with multiDevice:true refuses standalone toolchain',
+        fwMultiTc.result.isError === true && fwMultiTcBody.reason === 'requires-ide',
+        JSON.stringify(fwMultiTcBody)
+      );
+      // P2-2: stale wchlink-target.json on standalone toolchain must gracefully
+      // fall back to single-link mode (NOT refuse with requires-ide) when the
+      // caller did not explicitly pass deviceId / multiDevice:true
+      const { writeWchLinkBinding, clearWchLinkBinding } = require('../out/core/wlinkDevices.js');
+      const projStaleTc = makeProject('stale-tc-bind');
+      writeWchLinkBinding(projStaleTc, { deviceId: 'sn:STALE0001', label: '#0 WCH-Link [SN:STALE0001]' });
+      const fwStaleTc = await server.rpc('tools/call', {
+        name: 'mrvc_check_wchlink_firmware',
+        arguments: { root: projStaleTc, mrsInstallPath: tcRoot },
+      });
+      const fwStaleTcBody = resultJson(fwStaleTc);
+      check(
+        'multilink P2-2: stale wchlink-target.json on standalone toolchain falls back smoothly (no requires-ide)',
+        fwStaleTcBody && fwStaleTcBody.reason !== 'requires-ide',
+        JSON.stringify(fwStaleTcBody)
+      );
+      // P2-2: first unverified mrvc_flash refusal summary includes target deviceId when binding/deviceId is present
+      const cfgPreview = path.join(ROOT, 'preview-board.cfg');
+      fs.writeFileSync(cfgPreview, 'adapter driver wlinke\n', 'utf8');
+      const objDirPreview = path.join(projStaleTc, 'obj');
+      fs.mkdirSync(objDirPreview, { recursive: true });
+      fs.writeFileSync(path.join(objDirPreview, 'stale-tc-bind.hex'), ':020000000102FB\n:00000001FF\n', 'utf8');
+      const flashPreview = resultJson(
+        await server.rpc('tools/call', {
+          name: 'mrvc_flash',
+          arguments: { root: projStaleTc, mrsInstallPath: FAKE, openocdCfg: cfgPreview },
+        })
+      );
+      check(
+        'multilink P2-2: first unverified mrvc_flash confirmation plan includes bound deviceId',
+        flashPreview && flashPreview.needsUserConfirmation === true && flashPreview.plan && flashPreview.plan.deviceId === 'sn:STALE0001',
+        JSON.stringify(flashPreview)
+      );
+
+      // 0.4.1 batch flash: mrvc_flash_all_wchlinks
+      // 1) standalone toolchain is refused with reason=requires-ide (before asking user to confirm/force)
+      const batchTc = await server.rpc('tools/call', {
+        name: 'mrvc_flash_all_wchlinks',
+        arguments: { root: projStaleTc, mrsInstallPath: tcRoot, openocdCfg: cfgPreview },
+      });
+      const batchTcBody = resultJson(batchTc);
+      check(
+        'multilink batch: mrvc_flash_all_wchlinks refuses standalone toolchain with reason=requires-ide',
+        batchTc.result.isError === true && batchTcBody && batchTcBody.reason === 'requires-ide',
+        JSON.stringify(batchTcBody)
+      );
+      // 2) unverified project is refused with needsUserConfirmation naming mrvc_flash_all_wchlinks
+      const batchUnver = await server.rpc('tools/call', {
+        name: 'mrvc_flash_all_wchlinks',
+        arguments: { root: projStaleTc, mrsInstallPath: FAKE, openocdCfg: cfgPreview },
+      });
+      const batchUnverBody = resultJson(batchUnver);
+      check(
+        'multilink batch: unverified project refuses with needsUserConfirmation naming mrvc_flash_all_wchlinks',
+        batchUnver.result.isError === true &&
+          batchUnverBody &&
+          batchUnverBody.needsUserConfirmation === true &&
+          batchUnverBody.unverified === 'missing' &&
+          /mrvc_flash_all_wchlinks/.test(batchUnverBody.error || ''),
+        JSON.stringify(batchUnverBody)
+      );
+      // 3) verified receipt with a bound deviceId: mismatched address still refused, matching plan passes gate (deviceId exempted)
+      const { prepareFlash } = require('../out/core/flash.js');
+      const { fingerprintFlashPlan, writeFlashAck } = require('../out/core/flashAck.js');
+      const fakeOpenocdExe = path.join(FAKE, 'resources', 'app', 'resources', process.platform, 'components', 'WCH', 'OpenOCD', 'OpenOCD', 'bin', process.platform === 'win32' ? 'openocd.exe' : 'openocd');
+      const batchHex = path.join(objDirPreview, 'stale-tc-bind.hex');
+      const batchPlan = prepareFlash({
+        buildDir: objDirPreview,
+        address: '0x08000000',
+        verify: true,
+        reset: true,
+        boardCfg: cfgPreview,
+        firmware: batchHex,
+        eraseAll: false,
+        banks: 1,
+      });
+      const batchAck = writeFlashAck(
+        projStaleTc,
+        fingerprintFlashPlan({
+          scriptPath: batchPlan.scriptPath,
+          firmware: batchHex,
+          boardCfg: cfgPreview,
+          openocdExe: fakeOpenocdExe,
+          address: '0x08000000',
+          verify: true,
+          reset: true,
+          eraseAll: false,
+          banks: 1,
+          powerOn: null,
+          deviceId: 'sn:BOUND_OTHER_01',
+        })
+      );
+      check('multilink batch: test receipt with deviceId written', !!batchAck);
+      // R2-P2-2: sentinel in mrvc_flash.cfg must NOT be overwritten when a flash call is refused by the gate
+      const sentinelCfgPath = path.join(objDirPreview, 'mrvc_flash.cfg');
+      const sentinelCfgText = '# R2-P2-2 SENTINEL DO NOT OVERWRITE\n';
+      fs.writeFileSync(sentinelCfgPath, sentinelCfgText, 'utf8');
+      const batchMismatch = await server.rpc('tools/call', {
+        name: 'mrvc_flash_all_wchlinks',
+        arguments: { root: projStaleTc, mrsInstallPath: FAKE, openocdCfg: cfgPreview, address: '0x00000000' },
+      });
+      const batchMismatchBody = resultJson(batchMismatch);
+      check(
+        'multilink batch: mismatched address is still refused by receipt gate',
+        batchMismatch.result.isError === true &&
+          batchMismatchBody &&
+          batchMismatchBody.needsUserConfirmation === true &&
+          batchMismatchBody.unverified === 'mismatch',
+        JSON.stringify(batchMismatchBody)
+      );
+      check(
+        'multilink R2-P2-2: refused mrvc_flash_all_wchlinks does not overwrite mrvc_flash.cfg',
+        fs.readFileSync(sentinelCfgPath, 'utf8') === sentinelCfgText,
+        fs.readFileSync(sentinelCfgPath, 'utf8')
+      );
+      // Matching plan with a receipt bound to another deviceId passes the receipt gate
+      // (deviceId is exempted for batch flashing) and reaches device enumeration on FAKE
+      const batchPassGate = await server.rpc('tools/call', {
+        name: 'mrvc_flash_all_wchlinks',
+        arguments: { root: projStaleTc, mrsInstallPath: FAKE, openocdCfg: cfgPreview, address: '0x08000000' },
+      });
+      const batchPassBody = resultJson(batchPassGate);
+      check(
+        'multilink batch: receipt with deviceId passes fingerprint gate (deviceId exempted) and reaches enumeration',
+        batchPassBody &&
+          batchPassBody.needsUserConfirmation !== true &&
+          (batchPassBody.reason === 'no-link' || batchPassBody.reason === 'enum-failed' || typeof batchPassBody.total === 'number'),
+        JSON.stringify(batchPassBody)
+      );
+      check(
+        'multilink R2-P2-2: mrvc_flash_all_wchlinks failing at enumeration still leaves mrvc_flash.cfg untouched',
+        fs.readFileSync(sentinelCfgPath, 'utf8') === sentinelCfgText,
+        fs.readFileSync(sentinelCfgPath, 'utf8')
+      );
+      const bindingAfterBatch = require('../out/core/wlinkDevices.js').readWchLinkBinding(projStaleTc);
+      check(
+        'multilink batch: wchlink-target.json is never modified by mrvc_flash_all_wchlinks',
+        !!bindingAfterBatch && bindingAfterBatch.deviceId === 'sn:STALE0001',
+        JSON.stringify(bindingAfterBatch)
+      );
+      clearWchLinkBinding(projStaleTc);
+    }
+
+    // -- docs/tool-count drift guard --
     const pwNo = await server.rpc('tools/call', { name: 'mrvc_set_power_output', arguments: { root: projDel, rail: '5v' } });
     check(
       'power: no verified Power-Off Reset receipt is refused',
@@ -2881,14 +3084,14 @@ async function withServer(label, fn) {
     const toolsSrc = fs.readFileSync(path.join(rootDir, 'src', 'mcp', 'tools.ts'), 'utf8');
     const m = toolsSrc.match(/export const TOOL_NAMES = \[([\s\S]*?)\] as const;/);
     const names = m ? [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]) : [];
-    check('docs: TOOL_NAMES declares twenty-nine tools', names.length === 29, String(names.length));
+    check('docs: TOOL_NAMES declares thirty-one tools', names.length === 31, String(names.length));
     // the mrvc-ai ZCode plugin wrapper's package.json is its bundle's version
     // source — the round3 strict name check knocked it down to 0.0.0; the
     // parent allowlist in server.ts must keep carrying both family names
     const serverSrc = fs.readFileSync(path.join(rootDir, 'src', 'mcp', 'server.ts'), 'utf8');
     check('docs: server version allowlist covers mrvc and the mrvc-ai wrapper', serverSrc.includes("'mrvc-ai'") && serverSrc.includes("MRVC_FAMILY_PACKAGE_NAMES"), '');
     const readme = fs.readFileSync(path.join(rootDir, 'README.md'), 'utf8');
-    check('docs: README names the twenty-nine tools', readme.includes('二十九个工具'));
+    check('docs: README names the thirty-one tools', readme.includes('三十一个工具'));
     check('docs: README no longer claims eight tools', !readme.includes('八工具包装'));
     check('docs: README lists the batch-5 write tools', readme.includes('mrvc_set_config_option') && readme.includes('mrvc_manage_configurations') && readme.includes('mrvc_add_linked_folder'), '');
     check(
@@ -2900,10 +3103,10 @@ async function withServer(label, fn) {
     // "TEN tools" at thirteen) — pin it to the same count
     const header = fs.readFileSync(__filename, 'utf8').slice(0, 800);
     check(
-      'docs: this test file header names the twenty-nine tools',
-      /TWENTY-NINE tools/.test(header) && !/TWENTY-SEVEN tools/.test(header) && !/EIGHTEEN tools/.test(header) && !/THIRTEEN tools/.test(header) && !/TEN tools/.test(header)
+      'docs: this test file header names the thirty-one tools',
+      /THIRTY-ONE tools/.test(header) && !/THIRTY tools/.test(header) && !/TWENTY-NINE tools/.test(header) && !/TWENTY-SEVEN tools/.test(header) && !/EIGHTEEN tools/.test(header) && !/THIRTEEN tools/.test(header) && !/TEN tools/.test(header)
     );
-    check('docs: README lists the new-project tools', readme.includes('mrvc_list_project_templates') && readme.includes('mrvc_create_project'), '');
+    check('docs: README lists the new-project & multi-wchlink tools', readme.includes('mrvc_list_project_templates') && readme.includes('mrvc_create_project') && readme.includes('mrvc_list_wchlinks') && readme.includes('mrvc_flash_all_wchlinks'), '');
   }
 
   console.log(failures ? '\n' + failures + ' FAILURES' : '\nall mcp server tests passed');

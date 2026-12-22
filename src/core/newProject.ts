@@ -269,18 +269,31 @@ export function createProjectFromTemplate(template: TemplateChip, opts: CreatePr
       return `'${s.replace(/'/g, "''")}'`;
     };
     try {
-      // -ErrorAction Stop + exit 1: Windows PowerShell 5.1 reports archive
-      // errors (broken zip, locked file) as NON-terminating and still exits 0
-      // — without this the extraction failure would be silently swallowed
-      // and creation would "succeed" with an empty project folder
+      // Pin to Windows PowerShell 5.1 with a sanitized PSModulePath (Codex P1-2)
+      // and extract via .NET's ZipFile.ExtractToDirectory rather than
+      // Expand-Archive -DestinationPath: PowerShell's Expand-Archive treats `[`
+      // in an existing destination or parent path as a wildcard pattern and fails
+      // on valid Windows names like `[App]` or `x[y` (R15-P3-11). ZipFile uses
+      // pure literal OS paths and tolerates the pre-created empty projectRoot.
+      const sysRoot = process.env['SystemRoot'] || process.env['SYSTEMROOT'] || 'C:\\Windows';
+      const psExeCandidate = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const psExe = fs.existsSync(psExeCandidate) ? psExeCandidate : 'powershell.exe';
+      const ps51Modules = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
+      const cleanEnv: NodeJS.ProcessEnv = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (k.toLowerCase() === 'psmodulepath') continue;
+        cleanEnv[k] = v;
+      }
+      cleanEnv['PSModulePath'] = ps51Modules;
       execFileSync(
-        'powershell.exe',
+        psExe,
         [
           '-NoProfile',
+          '-NonInteractive',
           '-Command',
-          `try { Expand-Archive -LiteralPath ${psLit(zip)} -DestinationPath ${psLit(projectRoot)} -Force -ErrorAction Stop } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`,
+          `try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop; [System.IO.Compression.ZipFile]::ExtractToDirectory(${psLit(zip)}, ${psLit(projectRoot)}) } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`,
         ],
-        { stdio: 'pipe', timeout: 120000 }
+        { stdio: 'pipe', timeout: 120000, env: cleanEnv }
       );
     } catch (e) {
       // the half-extracted folder would block every retry ("already exists")

@@ -76,7 +76,7 @@ const ARGS = { chipId: 6, clkSpeed: 1, dbgMode: 0 };
       s.indexOf('[McuLink]::OpenDevice()') >= 0 &&
         s.indexOf('[McuLink]::OpenDevice()') < bodyStart &&
         bodyStart < targetInBody &&
-        targetInBody < s.indexOf('[McuLink]::FlashOperationExB(6, 1, 17, 134217728, ', bodyStart) &&
+        targetInBody < s.indexOf('[McuLink]::FlashOperationExB(6, 1, 17, [uint32]134217728, ', bodyStart) &&
         s.includes(`'E:/prj/obj/LED.hex'`)
     );
     check('sdiPrint: generic SetTargetChip prelude excluded', s.includes("-ne 'sdiPrint'"));

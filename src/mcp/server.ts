@@ -23,7 +23,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { MCP_EXPORT_PACKAGE_NAME } from '../core/mcpExport';
-import { callTool, listTools, terminateChildren, SUPPORTED_PROTOCOL_VERSION } from './tools';
+import { callTool, listTools, setServerShuttingDown, terminateChildren, SUPPORTED_PROTOCOL_VERSION } from './tools';
 
 /** version string of a package.json (undefined when absent/unreadable/wrong package) */
 function packageVersion(file: string, expectName?: string): string | undefined {
@@ -195,17 +195,29 @@ function main(): void {
       );
     }
   });
-  process.stdin.on('end', () => {
-    void terminateChildren().then(() => process.exit(0), () => process.exit(0));
-  });
-  process.stdin.on('close', () => {
-    void terminateChildren().then(() => process.exit(0), () => process.exit(0));
-  });
-  const onSignal = () => {
-    void terminateChildren().then(() => process.exit(0), () => process.exit(0));
+  let shutdownPromise: Promise<void> | undefined;
+  const shutdown = (): void => {
+    if (shutdownPromise) return;
+    // R8-P2-4: latch shutdown and abort every in-flight tools/call BEFORE
+    // draining active/bridge children so continuations cannot spawn orphans
+    // right before process.exit releases cross-process locks.
+    setServerShuttingDown(true);
+    for (const ac of inFlight.values()) {
+      try {
+        ac.abort();
+      } catch {
+        // best-effort abort
+      }
+    }
+    shutdownPromise = terminateChildren({ shutdown: true }).then(
+      () => process.exit(0),
+      () => process.exit(0)
+    );
   };
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
+  process.stdin.on('end', shutdown);
+  process.stdin.on('close', shutdown);
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
 main();

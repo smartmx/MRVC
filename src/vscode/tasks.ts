@@ -18,8 +18,65 @@ import { writeBuildTaskWrapper, writeCleanTaskWrapper } from '../core/taskWrappe
 import { ToolchainInfo, resolveMakeExe, selectToolchain } from '../core/toolchain';
 import { downloadProject } from './flash';
 import type { DownloadPin } from './flash';
-import { linkOpActive } from './powerCycle';
-import { LINK_UTILITY_OWNER, probeLinkLock } from '../core/linkLock';
+import { linkOpActiveForProject } from './powerCycle';
+import { waitTaskProcess } from './taskRunner';
+import { LINK_UTILITY_OWNER, normalizeLockProjectRoot, probeLinkLock } from '../core/linkLock';
+
+/** Extract a human-readable, non-empty reason from any rejection value (Error,
+ *  string, plain object, null-prototype object, throwing toString, etc.), or
+ *  undefined when nullish/empty/uninformative (R12-P3-7 / R13-P3-9 / R13-nit-7). */
+function extractStartFailureReason(err: unknown): string | undefined {
+  // R14-P3-3: wrap the entire extraction (including `instanceof Error`, which
+  // invokes GetPrototypeOf and throws on revoked / throwing-trap Proxies) so no
+  // rejection value can ever escape startFailureDetail or hang cleanAllConfigs.
+  try {
+    if (err === undefined || err === null) return undefined;
+    if (err instanceof Error) {
+      const s = typeof err.message === 'string' ? err.message.trim() : '';
+      return s || undefined;
+    }
+    if (typeof err === 'string') {
+      const s = err.trim();
+      return s || undefined;
+    }
+    if (typeof err === 'object') {
+      const obj = err as Record<string, unknown>;
+      for (const key of ['message', 'reason', 'error'] as const) {
+        try {
+          const val = obj[key];
+          if (typeof val === 'string' && val.trim()) return val.trim();
+        } catch {
+          // getter threw: try next field
+        }
+      }
+      try {
+        const json = JSON.stringify(err);
+        if (typeof json === 'string') {
+          const trimmed = json.trim();
+          if (trimmed && trimmed !== '{}' && trimmed !== '[]') return trimmed;
+        }
+      } catch {
+        // circular or throwing toJSON: fall through to default
+      }
+      return undefined;
+    }
+    const s = String(err).trim();
+    return s || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Format a task-start rejection value while falling back to a localized
+ *  default only when nullish/empty/uninformative (R12-P3-7 / R13-P3-9 / R13-nit-7). */
+function startFailureDetail(err: unknown): string {
+  return extractStartFailureReason(err) ?? t('taskStartFailedDefault');
+}
+
+/** Localize BuildKind for user-facing messages (R12-nit-1). */
+function localizedBuildKind(kind: BuildKind): string {
+  return kind === 'rebuild' ? t('buildKindRebuild') : kind === 'clean' ? t('buildKindClean') : t('buildKindBuild');
+}
 
 /**
  * Launch a generated wrapper. Windows runs the .cmd directly (VSCode's
@@ -141,10 +198,17 @@ function sideRecordFile(projectRoot: string, name: string): string {
   return path.join(path.dirname(buildRecordFile(projectRoot)), name);
 }
 
+/** Canonical per-project guard key (R8-P2-5): resolves junction / symlink /
+ *  `subst` / mapped-drive aliases via `realpathSync.native` so alias paths
+ *  never bypass same-project build/download mutual exclusion. */
+function projectGuardKey(root: string): string {
+  return normalizeLockProjectRoot(root) ?? foldPathOnPlatform(path.resolve(root));
+}
+
 /** Roots of builds that are NOT run by this BuildManager but still write the
  *  same output tree: the MRS IDE silent build/clean paths (round16 P3 #99)
- *  register here for their whole run. Keyed like `building`. */
-const externalBuildRoots = new Set<string>();
+ *  register here for their whole run. Reference-counted per canonical key. */
+const externalBuildRoots = new Map<string, number>();
 /** Roots of BuildManager builds, mirrored module-level so that code without a
  *  BuildManager reference (the MRS IDE paths) can ask `anyBuildActive`. */
 const internalBuildRoots = new Set<string>();
@@ -152,13 +216,15 @@ const internalBuildRoots = new Set<string>();
 /** Register an external build (MRS IDE silent build/clean) for `root`; the
  *  returned function releases the registration and is idempotent. */
 export function beginExternalBuild(root: string): () => void {
-  const key = foldPathOnPlatform(path.resolve(root));
-  externalBuildRoots.add(key);
+  const key = projectGuardKey(root);
+  externalBuildRoots.set(key, (externalBuildRoots.get(key) ?? 0) + 1);
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    externalBuildRoots.delete(key);
+    const next = (externalBuildRoots.get(key) ?? 1) - 1;
+    if (next <= 0) externalBuildRoots.delete(key);
+    else externalBuildRoots.set(key, next);
   };
 }
 
@@ -171,16 +237,16 @@ export function noteInternalBuild(key: string, active: boolean): void {
 /** Whether ANY build path (BuildManager or an MRS IDE silent build) holds
  *  `root`; a caller about to write the same output tree refuses on true. */
 export function anyBuildActive(root: string): boolean {
-  const key = foldPathOnPlatform(path.resolve(root));
-  return internalBuildRoots.has(key) || externalBuildRoots.has(key);
+  const key = projectGuardKey(root);
+  return internalBuildRoots.has(key) || (externalBuildRoots.get(key) ?? 0) > 0;
 }
 
 /** The cross-process link gate for build-side operations (round16 P3 #17):
  *  a held lock refuses them — except a WCH-LinkUtility session, whose GUI
  *  watches the link but never writes the project's output tree. `undefined`
  *  = the operation may proceed. */
-function linkLockBuildBlock(): { message: string; isBusy: boolean } | undefined {
-  const probe = probeLinkLock();
+function linkLockBuildBlock(projectRoot?: string): { message: string; isBusy: boolean } | undefined {
+  const probe = probeLinkLock({ projectRoot });
   if (!probe.held || probe.owner === LINK_UTILITY_OWNER) return undefined;
   if (probe.reason === 'held' || probe.reason === undefined) {
     const holder = probe.owner ? `${probe.owner}${probe.pid ? `, pid ${probe.pid}` : ''}` : '';
@@ -217,7 +283,7 @@ export class BuildManager {
    *  clean) — also used by the properties page to refuse a configuration
    *  switch mid-build */
   isBuilding(root: string): boolean {
-    return this.guardHeld(foldPathOnPlatform(path.resolve(root)));
+    return this.guardHeld(projectGuardKey(root));
   }
 
   /** the per-project guard is held by a build or a batch clean */
@@ -232,27 +298,32 @@ export class BuildManager {
   }
 
   /** take the build guard and mirror it into the module-level registry, so
-   *  the download entry and the MRS IDE paths see it (round16 P3 #17) */
-  private holdBuild(key: string, entry: { exec?: vscode.TaskExecution } = {}): void {
+   *  the download entry and the MRS IDE paths see it (round16 P3 #17). Returns
+   *  the ownership token required by `releaseBuild` (R8-P2-6). */
+  private holdBuild(key: string, entry: { exec?: vscode.TaskExecution } = {}): { exec?: vscode.TaskExecution } {
     this.building.set(key, entry);
     noteInternalBuild(key, true);
+    return entry;
   }
 
-  /** release the build guard; the module-level registry only clears once no
-   *  clean guard holds the same project either */
-  private releaseBuild(key: string): void {
+  /** release the build guard ONLY if `token` still owns `key` (R8-P2-6); the
+   *  module-level registry only clears once no clean guard holds `key` either. */
+  private releaseBuild(key: string, token: { exec?: vscode.TaskExecution }): void {
+    if (this.building.get(key) !== token) return;
     this.building.delete(key);
     if (!this.cleaning.has(key)) noteInternalBuild(key, false);
   }
 
   /** take the batch-clean guard and mirror it like the build guard */
-  private holdClean(key: string, entry: { exec?: vscode.TaskExecution } = {}): void {
+  private holdClean(key: string, entry: { exec?: vscode.TaskExecution } = {}): { exec?: vscode.TaskExecution } {
     this.cleaning.set(key, entry);
     noteInternalBuild(key, true);
+    return entry;
   }
 
-  /** release the batch-clean guard (same registry rule as releaseBuild) */
-  private releaseClean(key: string): void {
+  /** release the batch-clean guard ONLY if `token` still owns `key` (R8-P2-6) */
+  private releaseClean(key: string, token: { exec?: vscode.TaskExecution }): void {
+    if (this.cleaning.get(key) !== token) return;
     this.cleaning.delete(key);
     if (!this.building.has(key)) noteInternalBuild(key, false);
   }
@@ -263,13 +334,13 @@ export class BuildManager {
    *  text so batch rows can report it, undefined when the entry may run.
    *  `notify` = false for batch workers: their refusal lands in the batch
    *  summary, and one toast per project would flood the notification area. */
-  private linkGateRefusal(notify = true): string | undefined {
+  private linkGateRefusal(notify = true, projectRoot?: string): string | undefined {
     let message: string | undefined;
     let busy = true;
-    if (linkOpActive()) {
+    if (linkOpActiveForProject(projectRoot)) {
       message = t('linkOpBusy');
     } else {
-      const block = linkLockBuildBlock();
+      const block = linkLockBuildBlock(projectRoot);
       if (!block) return undefined;
       message = block.message;
       busy = block.isBusy;
@@ -363,10 +434,10 @@ export class BuildManager {
   async rebuildAllConfigs(item?: { project?: MrsProject }): Promise<void> {
     const project = item?.project ?? (await this.pickProject());
     if (!project) return;
-    if (this.linkGateRefusal()) return;
+    if (this.linkGateRefusal(true, project.root)) return;
     this.store.setActive(project); // same as a project build: the status bar target follows
 
-    const buildKey = foldPathOnPlatform(path.resolve(project.root));
+    const buildKey = projectGuardKey(project.root);
     if (this.guardHeld(buildKey)) {
       const inFlight = this.guardEntry(buildKey)!;
       void vscode.window
@@ -384,7 +455,15 @@ export class BuildManager {
     try {
       await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: t('progressRebuildAllConfigs', project.projectName), cancellable: true },
-        (_progress, token) => this.rebuildAllConfigsInner(project, buildKey, token)
+        (_progress, token) => {
+          // R8-P3-12: re-check inside withProgress before taking the build guard
+          if (this.guardHeld(buildKey) || anyBuildActive(project.root)) {
+            vscode.window.showWarningMessage(t('buildAlreadyRunning', project.projectName));
+            return Promise.resolve();
+          }
+          if (this.linkGateRefusal(true, project.root)) return Promise.resolve();
+          return this.rebuildAllConfigsInner(project, buildKey, token);
+        }
       );
     } finally {
       this.store.resumeTreeRefresh();
@@ -427,7 +506,7 @@ export class BuildManager {
 
     // from the first clean on, a make may run: hold the single-build guard
     // for the WHOLE two-phase flow (executeAndWait releases nothing)
-    this.holdBuild(buildKey);
+    const guardToken = this.holdBuild(buildKey);
     try {
       // ---- phase 1: clean every configuration that has a makefile ----
       for (const name of names) {
@@ -452,7 +531,12 @@ export class BuildManager {
           []
         );
         cleanTask.presentationOptions = { reveal: vscode.TaskRevealKind.Silent, panel: vscode.TaskPanelKind.Shared, clear: true };
-        const cleanCode = await this.executeAndWait(cleanTask, 'mrvc-clean', this.building.get(buildKey), token);
+        let cleanStartFailed = false;
+        let cleanStartErr: unknown;
+        const cleanCode = await this.executeAndWait(cleanTask, 'mrvc-clean', this.building.get(buildKey), token, (err) => {
+          cleanStartFailed = true;
+          cleanStartErr = err;
+        });
         if (token?.isCancellationRequested) {
           vscode.window.showInformationMessage(t('buildCancelled', project.projectName));
           return;
@@ -463,8 +547,15 @@ export class BuildManager {
         this.store.noteTreeDirs(dir);
         // MRS: a failed clean logs "Clean Failed." and stops the clean phase
         // — the build phase still runs
-        if (cleanCode !== 0 && cleanCode !== undefined) {
-          vscode.window.showWarningMessage(t('rebuildAllCleanFailed', name, cleanCode));
+        if (cleanStartFailed) {
+          vscode.window.showWarningMessage(t('rebuildAllCleanStartFailed', name, startFailureDetail(cleanStartErr)));
+          break;
+        }
+        // `undefined` = the clean task ended without a process exit code
+        // (terminal closed / ConPTY drop, settled by the onDidEndTask fallback):
+        // treat it like a failed clean rather than silently proceeding
+        if (cleanCode !== 0) {
+          vscode.window.showWarningMessage(t('rebuildAllCleanFailed', name, cleanCode ?? 'unknown'));
           break;
         }
       }
@@ -537,8 +628,13 @@ export class BuildManager {
         task.group = vscode.TaskGroup.Build;
         task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, panel: vscode.TaskPanelKind.Shared, focus: false, clear: true };
         let code: number | undefined;
+        let buildStartFailed = false;
+        let buildStartErr: unknown;
         try {
-          code = await this.executeAndWait(task, 'mrvc-build', this.building.get(buildKey), token);
+          code = await this.executeAndWait(task, 'mrvc-build', this.building.get(buildKey), token, (err) => {
+            buildStartFailed = true;
+            buildStartErr = err;
+          });
         } finally {
           recordBuildOutputs(project.root, buildDir, candidateOutputs, preBuildSnap);
         }
@@ -549,6 +645,10 @@ export class BuildManager {
         // this configuration's obj/ just changed — scope the refresh to it
         // (round4 P3: the task-end path only notes the ACTIVE buildDir)
         this.store.noteTreeDirs(buildDir);
+        if (buildStartFailed) {
+          vscode.window.showErrorMessage(t('rebuildAllBuildStartFailed', name, startFailureDetail(buildStartErr)));
+          return;
+        }
         if (code !== 0) {
           // MRS: "Build Failed." — the remaining configurations are skipped
           vscode.window.showErrorMessage(t('rebuildAllBuildFailed', name, code ?? 'unknown'));
@@ -557,7 +657,7 @@ export class BuildManager {
       }
       vscode.window.showInformationMessage(t('rebuildAllConfigsDone', project.projectName, names.length));
     } finally {
-      this.releaseBuild(buildKey);
+      this.releaseBuild(buildKey, guardToken);
     }
   }
 
@@ -575,10 +675,10 @@ export class BuildManager {
   async cleanAllConfigs(item?: { project?: MrsProject }): Promise<void> {
     const project = item?.project ?? (await this.pickProject());
     if (!project) return;
-    if (this.linkGateRefusal()) return;
+    if (this.linkGateRefusal(true, project.root)) return;
     this.store.setActive(project); // same as a project clean: the status bar target follows
 
-    const buildKey = foldPathOnPlatform(path.resolve(project.root));
+    const buildKey = projectGuardKey(project.root);
     if (this.guardHeld(buildKey)) {
       const inFlight = this.guardEntry(buildKey)!;
       void vscode.window
@@ -605,10 +705,12 @@ export class BuildManager {
       void vscode.window.showWarningMessage(t('cfgDuplicateBuildNotice', dupes.join('", "'), project.projectName));
     }
 
-    this.holdClean(buildKey);
+    const cleanToken = this.holdClean(buildKey);
     this.store.suspendTreeRefresh();
     const cleaned: string[] = [];
     const failed: string[] = [];
+    const startFailedNames: string[] = [];
+    let firstStartReason: string | undefined;
     try {
       for (const name of names) {
         const dir = path.join(project.root, name);
@@ -625,22 +727,34 @@ export class BuildManager {
           []
         );
         cleanTask.presentationOptions = { reveal: vscode.TaskRevealKind.Silent, panel: vscode.TaskPanelKind.Shared, clear: true };
-        const code = await this.executeAndWait(cleanTask, 'mrvc-clean', this.guardEntry(buildKey));
+        let startFailed = false;
+        const code = await this.executeAndWait(cleanTask, 'mrvc-clean', this.guardEntry(buildKey), undefined, (err) => {
+          startFailed = true;
+          // R13-nit-6: keep searching for the first informative reason so an
+          // earlier null/empty rejection does not hide a later real error.
+          if (firstStartReason === undefined) firstStartReason = extractStartFailureReason(err);
+        });
         // the cleaned configuration's dir may not be the active one — note it
         // for the scoped refresh (round4 P3)
         this.store.noteTreeDirs(dir);
-        if (code === 0) cleaned.push(name);
+        if (startFailed) startFailedNames.push(name);
+        else if (code === 0) cleaned.push(name);
         else failed.push(name);
       }
     } finally {
-      this.releaseClean(buildKey);
+      this.releaseClean(buildKey, cleanToken);
       this.store.resumeTreeRefresh();
+    }
+    if (startFailedNames.length) {
+      vscode.window.showErrorMessage(
+        t('cleanAllConfigsStartFailed', startFailedNames.join(', '), project.projectName, firstStartReason ?? t('taskStartFailedDefault'))
+      );
     }
     if (failed.length) {
       vscode.window.showErrorMessage(t('cleanAllConfigsFailed', failed.join(', '), project.projectName));
-    } else if (cleaned.length) {
+    } else if (!startFailedNames.length && cleaned.length) {
       vscode.window.showInformationMessage(t('cleanAllConfigsDone', project.projectName, cleaned.length));
-    } else {
+    } else if (!startFailedNames.length) {
       vscode.window.showInformationMessage(t('neverBuilt', project.projectName));
     }
   }
@@ -823,9 +937,9 @@ export class BuildManager {
     const ok = (detail: string): BuildAllResult => ({ project: p.projectName, ok: true, detail });
     // shared guard with run()/buildOne: deleting obj/ under a running make
     // would pull .o/.d files out from under the compiler/linker
-    const refusal = this.linkGateRefusal(false);
+    const refusal = this.linkGateRefusal(false, p.root);
     if (refusal) return { project: p.projectName, ok: false, detail: refusal };
-    if (this.guardHeld(foldPathOnPlatform(path.resolve(p.root)))) {
+    if (this.guardHeld(projectGuardKey(p.root))) {
       return ok(t('buildBusySkip'));
     }
     if (anyBuildActive(p.root)) {
@@ -867,9 +981,9 @@ export class BuildManager {
    *  the core helper. */
   private async deleteAllConfigsOne(p: MrsProject, keepImages: boolean): Promise<BuildAllResult> {
     const ok = (detail: string): BuildAllResult => ({ project: p.projectName, ok: true, detail });
-    const refusal = this.linkGateRefusal(false);
+    const refusal = this.linkGateRefusal(false, p.root);
     if (refusal) return { project: p.projectName, ok: false, detail: refusal };
-    if (this.guardHeld(foldPathOnPlatform(path.resolve(p.root)))) {
+    if (this.guardHeld(projectGuardKey(p.root))) {
       return ok(t('buildBusySkip'));
     }
     if (anyBuildActive(p.root)) {
@@ -917,9 +1031,9 @@ export class BuildManager {
   }
 
   private cleanOneInner(p: MrsProject, install: NonNullable<ReturnType<typeof getInstall>>): Promise<BuildAllResult> {
-    const refusal = this.linkGateRefusal(false);
+    const refusal = this.linkGateRefusal(false, p.root);
     if (refusal) return Promise.resolve({ project: p.projectName, ok: false, detail: refusal });
-    const key = foldPathOnPlatform(path.resolve(p.root));
+    const key = projectGuardKey(p.root);
     // shared guard with run()/buildOne: `make clean` against a running
     // build of the same project would delete .o/.d files mid-compile — and
     // the cleaning key taken below closes the reverse direction too
@@ -938,69 +1052,53 @@ export class BuildManager {
     // (round16 P2 #5). Released by finish/fail below on every path.
     const entry: { exec?: vscode.TaskExecution } = {};
     this.holdClean(key, entry);
-    return new Promise<BuildAllResult>((resolve) => {
-      let settled = false;
-      let exec: vscode.TaskExecution | undefined;
-      let sub: vscode.Disposable | undefined;
-      // end events arriving before executeTask() hands us the execution
-      // cannot be attributed yet — buffer them and match on resolution
-      // (otherwise ANY same-type task ending in that window settles this
-      // waiter with a foreign exit code)
-      const early: Array<[vscode.TaskExecution, number | undefined]> = [];
-      const finish = (code: number | undefined): void => {
-        if (settled) return;
-        settled = true;
-        sub?.dispose();
-        this.releaseClean(key);
+    // the wrapper write runs INSIDE try/catch: a failed write must settle this
+    // clean as ok:false — a rejection would swallow the rest of the batch and
+    // its summary (round16 P3 #89)
+    let task: vscode.Task;
+    try {
+      task = new vscode.Task(
+        { type: 'mrvc-clean-all', project: p.projectName, root: p.root },
+        'MRVC: Clean All',
+        'MRVC',
+        wrapperExecution(
+          this.writeCleanWrapper(p.root, p.buildDir, resolveMakeExe(install), buildMakeArgs('clean', 1, buildVerbosity()).slice(0, -1), install.label),
+          [install.makeBin, process.env['PATH'] ?? ''].filter(Boolean).join(path.delimiter)
+        ),
+        []
+      );
+      task.presentationOptions = { reveal: vscode.TaskRevealKind.Silent, panel: vscode.TaskPanelKind.Shared, clear: true };
+    } catch (e) {
+      this.releaseClean(key, entry);
+      return Promise.resolve({ project: p.projectName, ok: false, detail: msg(e) });
+    }
+    let startFailed = false;
+    let startErr: unknown;
+    return waitTaskProcess(task, 'mrvc-clean-all', undefined, {
+      onStarted: (e) => {
+        entry.exec = e;
+      },
+      onStartFailed: (err) => {
+        startFailed = true;
+        startErr = err;
+      },
+    }).then(
+      (code) => {
+        this.releaseClean(key, entry);
+        if (startFailed) {
+          return { project: p.projectName, ok: false, detail: startFailureDetail(startErr) };
+        }
         const c = code ?? -1;
-        resolve({ project: p.projectName, ok: c === 0, detail: c === 0 ? '' : `make exit ${c}` });
-      };
-      const fail = (detail: string): void => {
-        if (settled) return;
-        settled = true;
-        sub?.dispose();
-        this.releaseClean(key);
-        resolve({ project: p.projectName, ok: false, detail });
-      };
-      // the wrapper write runs INSIDE the promise executor: a failed write
-      // must settle this clean as ok:false — a rejection would swallow the
-      // rest of the batch and its summary (round16 P3 #89)
-      try {
-        sub = vscode.tasks.onDidEndTaskProcess((e) => {
-          if (settled || e.execution.task.definition.type !== 'mrvc-clean-all') return;
-          if (!exec) {
-            early.push([e.execution, e.exitCode]);
-            return;
-          }
-          if (e.execution !== exec) return;
-          finish(e.exitCode);
-        });
-        const task = new vscode.Task(
-          { type: 'mrvc-clean-all', project: p.projectName, root: p.root },
-          'MRVC: Clean All',
-          'MRVC',
-          wrapperExecution(
-            this.writeCleanWrapper(p.root, p.buildDir, resolveMakeExe(install), buildMakeArgs('clean', 1, buildVerbosity()).slice(0, -1), install.label),
-            [install.makeBin, process.env['PATH'] ?? ''].filter(Boolean).join(path.delimiter)
-          ),
-          []
-        );
-        task.presentationOptions = { reveal: vscode.TaskRevealKind.Silent, panel: vscode.TaskPanelKind.Shared, clear: true };
-        // a rejected executeTask must settle the promise too, or the batch
-        // progress hangs forever and buildAllRunning stays latched
-        vscode.tasks.executeTask(task).then(
-          (e) => {
-            exec = e;
-            entry.exec = e;
-            const hit = early.find(([x]) => x === e);
-            if (hit && !settled) finish(hit[1]);
-          },
-          () => fail('task failed to start')
-        );
-      } catch (e) {
-        fail(msg(e));
+        return { project: p.projectName, ok: c === 0, detail: c === 0 ? '' : `make exit ${c}` };
+      },
+      (e) => {
+        // waitTaskProcess itself rejected (e.g. listener registration threw):
+        // release the guard and report this member as failed instead of
+        // leaving the project "already building" for the rest of the window
+        this.releaseClean(key, entry);
+        return { project: p.projectName, ok: false, detail: msg(e) };
       }
-    });
+    );
   }
 
   /** Build one project; never throws. */
@@ -1036,14 +1134,14 @@ export class BuildManager {
     analysis: boolean,
     fail: (detail: string) => BuildAllResult
   ): Promise<BuildAllResult> {
-    const refusal = this.linkGateRefusal(false);
+    const refusal = this.linkGateRefusal(false, p.root);
     if (refusal) return Promise.resolve(fail(refusal));
     // single-build guard, shared with run(): a batch member and a manual
     // Build (or an MRS IDE silent build) of the same project must not both
     // write its obj/. Checked BEFORE the reload/generateMakefiles below —
     // those rewrite the shared makefile, which must not happen while another
     // build owns the tree (round16 follow-up).
-    const key = foldPathOnPlatform(path.resolve(p.root));
+    const key = projectGuardKey(p.root);
     if (this.guardHeld(key)) return Promise.resolve(fail(t('buildAlreadyRunning', p.projectName)));
     if (anyBuildActive(p.root)) return Promise.resolve(fail(t('buildAlreadyRunning', p.projectName)));
     let toolchainBinDir = '';
@@ -1076,93 +1174,66 @@ export class BuildManager {
       candidateOutputs = generated?.outputs ?? candidateBuildOutputs(p.cproject);
       preBuildSnap = snapshotExistingOutputs(buildDir, candidateOutputs);
     } catch (e) {
-      this.releaseBuild(key);
+      this.releaseBuild(key, entry);
       return Promise.resolve(fail(msg(e)));
     }
-    return new Promise<BuildAllResult>((resolve) => {
-      let settled = false;
-      let exec: vscode.TaskExecution | undefined;
-      // pre-resolution end events are buffered and matched on resolution
-      // (same cross-fire hazard as cleanOne above)
-      const early: Array<[vscode.TaskExecution, number | undefined]> = [];
-      const finish = (code: number | undefined): void => {
-        if (settled) return;
-        settled = true;
-        sub.dispose();
-        this.releaseBuild(key);
+    let task: vscode.Task;
+    try {
+      const wrapper = this.writeBuildWrapper(p.root, buildDir, resolveMakeExe(install), buildMakeArgs('build', jobs, buildVerbosity()), buildRecordFile(p.root), install.label);
+      task = new vscode.Task(
+        { type: 'mrvc-build-all', project: p.projectName, root: p.root },
+        'MRVC: Build All',
+        'MRVC',
+        wrapperExecution(wrapper, [toolchainBinDir, install.makeBin, process.env['PATH'] ?? ''].filter(Boolean).join(path.delimiter), buildDir),
+        ['$mrvcgcc']
+      );
+      task.presentationOptions = { reveal: vscode.TaskRevealKind.Silent, panel: vscode.TaskPanelKind.Shared, clear: true };
+    } catch (e) {
+      // wrapper write / task construction failed before any process existed:
+      // release the guard here or the project stays "already building" for
+      // the rest of the window (round17 P3)
+      this.releaseBuild(key, entry);
+      return Promise.resolve(fail(msg(e)));
+    }
+    let startFailed = false;
+    let startErr: unknown;
+    return waitTaskProcess(task, 'mrvc-build-all', undefined, {
+      onStarted: (e) => {
+        entry.exec = e;
+      },
+      onStartFailed: (err) => {
+        startFailed = true;
+        startErr = err;
+      },
+    }).then(
+      (code) => {
+        this.releaseBuild(key, entry);
+        if (startFailed) {
+          return fail(startFailureDetail(startErr));
+        }
         recordBuildOutputs(p.root, buildDir, candidateOutputs, preBuildSnap);
         const c = code ?? -1;
-        resolve({ project: p.projectName, ok: c === 0, detail: c === 0 ? '' : `make exit ${c}` });
-      };
-      const sub = vscode.tasks.onDidEndTaskProcess((e) => {
-        if (settled || e.execution.task.definition.type !== 'mrvc-build-all') return;
-        if (!exec) {
-          early.push([e.execution, e.exitCode]);
-          return;
-        }
-        if (e.execution !== exec) return;
-        finish(e.exitCode);
-      });
-      let task: vscode.Task;
-      try {
-        const wrapper = this.writeBuildWrapper(p.root, buildDir, resolveMakeExe(install), buildMakeArgs('build', jobs, buildVerbosity()), buildRecordFile(p.root), install.label);
-        task = new vscode.Task(
-          { type: 'mrvc-build-all', project: p.projectName, root: p.root },
-          'MRVC: Build All',
-          'MRVC',
-          wrapperExecution(wrapper, [toolchainBinDir, install.makeBin, process.env['PATH'] ?? ''].filter(Boolean).join(path.delimiter), buildDir),
-          ['$mrvcgcc']
-        );
-        task.presentationOptions = { reveal: vscode.TaskRevealKind.Silent, panel: vscode.TaskPanelKind.Shared, clear: true };
-      } catch (e) {
-        // wrapper write / task construction failed before any process existed:
-        // release the guard here or the project stays "already building" for
-        // the rest of the window (round17 P3)
-        if (!settled) {
-          settled = true;
-          sub.dispose();
-          this.releaseBuild(key);
-          resolve(fail(msg(e)));
-        }
-        return;
+        return { project: p.projectName, ok: c === 0, detail: c === 0 ? '' : `make exit ${c}` };
+      },
+      (e) => {
+        // waitTaskProcess itself rejected (e.g. listener registration threw):
+        // release the guard and report this member as failed
+        this.releaseBuild(key, entry);
+        return fail(msg(e));
       }
-      try {
-        vscode.tasks.executeTask(task).then(
-          (e) => {
-            exec = e;
-            entry.exec = e;
-            const hit = early.find(([x]) => x === e);
-            if (hit && !settled) finish(hit[1]);
-          },
-          () => {
-            if (settled) return;
-            settled = true;
-            sub.dispose();
-            this.releaseBuild(key);
-            resolve(fail('task failed to start'));
-          }
-        );
-      } catch (e) {
-        if (!settled) {
-          settled = true;
-          sub.dispose();
-          this.releaseBuild(key);
-          resolve(fail(msg(e)));
-        }
-      }
-    });
+    );
   }
 
   async run(kind: BuildKind, proj?: MrsProject, opts?: RunOptions): Promise<void> {
     const project = proj ?? (await this.pickProject());
     if (!project) return;
-    if (this.linkGateRefusal()) return;
+    if (this.linkGateRefusal(true, project.root)) return;
     this.store.setActive(project); // last explicitly built project = status bar target
 
     // one make per project at a time — F7 double-press, an inline button
     // double-click, or a per-project Build while Build All runs that project
     // would otherwise start two `make -jN` on the same obj/
-    const buildKey = foldPathOnPlatform(path.resolve(project.root));
+    const buildKey = projectGuardKey(project.root);
     if (this.guardHeld(buildKey)) {
       const inFlight = this.guardEntry(buildKey)!;
       void vscode.window
@@ -1207,6 +1278,7 @@ export class BuildManager {
             vscode.window.showWarningMessage(t('buildAlreadyRunning', project.projectName));
             return Promise.resolve();
           }
+          if (this.linkGateRefusal(true, project.root)) return Promise.resolve();
           return this.runInner(kind, project, opts, buildKey, token);
         }
       );
@@ -1275,7 +1347,10 @@ export class BuildManager {
     // also releases it when the make process itself ends (double release is
     // harmless); the outer finally is what keeps the project from staying
     // locked after a clean failure/cancel before any build task exists.
-    this.holdBuild(buildKey);
+    // Ownership token (R8-P2-6): releaseBuild only clears if this run still owns
+    // `buildKey`, so a second build started during Build-And-Download's link
+    // resolution window can never have its guard erased by our outer finally.
+    const guardToken = this.holdBuild(buildKey);
     try {
       const envPath = [path.join(tc.dir, 'bin'), install.makeBin, process.env['PATH'] ?? ''].filter(Boolean).join(path.delimiter);
       const target = kind === 'clean' ? 'MRVC: clean' : kind === 'rebuild' ? 'MRVC: rebuild' : 'MRVC: build';
@@ -1325,13 +1400,25 @@ export class BuildManager {
           []
         );
         cleanTask.presentationOptions = { reveal: vscode.TaskRevealKind.Silent, panel: vscode.TaskPanelKind.Shared, clear: true };
-        const cleanCode = await this.executeAndWait(cleanTask, 'mrvc-clean', this.building.get(buildKey), token);
+        let cleanStartFailed = false;
+        let cleanStartErr: unknown;
+        const cleanCode = await this.executeAndWait(cleanTask, 'mrvc-clean', this.building.get(buildKey), token, (err) => {
+          cleanStartFailed = true;
+          cleanStartErr = err;
+        });
         if (token?.isCancellationRequested) {
           vscode.window.showInformationMessage(t('buildCancelled', project.projectName));
           return;
         }
-        if (cleanCode !== 0 && cleanCode !== undefined) {
-          vscode.window.showErrorMessage(t('rebuildCleanFailed', cleanCode));
+        if (cleanStartFailed) {
+          vscode.window.showErrorMessage(t('rebuildCleanStartFailed', startFailureDetail(cleanStartErr)));
+          return;
+        }
+        // `undefined` = clean ended without a process exit code (terminal
+        // closed / ConPTY drop): a failed clean must not masquerade as a
+        // successful rebuild
+        if (cleanCode !== 0) {
+          vscode.window.showErrorMessage(t('rebuildCleanFailed', cleanCode ?? 'unknown'));
           return;
         }
       }
@@ -1347,13 +1434,22 @@ export class BuildManager {
         // runs only after a successful build — a failed or cancelled build
         // stops here.
         let code: number | undefined;
+        let buildStartFailed = false;
+        let buildStartErr: unknown;
         try {
-          code = await this.executeBuildTask(buildKey, task, token);
+          code = await this.executeBuildTask(buildKey, task, token, guardToken, (err) => {
+            buildStartFailed = true;
+            buildStartErr = err;
+          });
         } finally {
           if (preBuildSnap) recordBuildOutputs(project.root, buildDir, candidateOutputs, preBuildSnap);
         }
         if (token?.isCancellationRequested) {
           vscode.window.showInformationMessage(t('buildCancelled', project.projectName));
+          return;
+        }
+        if (buildStartFailed) {
+          vscode.window.showErrorMessage(t('buildStartFailedNoDownload', project.projectName, startFailureDetail(buildStartErr)));
           return;
         }
         if (code !== 0) {
@@ -1371,16 +1467,23 @@ export class BuildManager {
       }
       // fire-and-forget build: the guard releases when THIS make process ends,
       // not when run() returns — handled inside executeBuildTask
+      let buildStartFailed = false;
+      let buildStartErr: unknown;
       try {
-        await this.executeBuildTask(buildKey, task, token);
+        await this.executeBuildTask(buildKey, task, token, guardToken, (err) => {
+          buildStartFailed = true;
+          buildStartErr = err;
+        });
       } finally {
         if (preBuildSnap) recordBuildOutputs(project.root, buildDir, candidateOutputs, preBuildSnap);
       }
       if (token?.isCancellationRequested) {
         vscode.window.showInformationMessage(t('buildCancelled', project.projectName));
+      } else if (buildStartFailed) {
+        vscode.window.showErrorMessage(t('taskStartFailed', localizedBuildKind(kind), project.projectName, startFailureDetail(buildStartErr)));
       }
     } finally {
-      this.releaseBuild(buildKey);
+      this.releaseBuild(buildKey, guardToken);
     }
 
   }
@@ -1439,9 +1542,9 @@ export class BuildManager {
       vscode.window.showErrorMessage(t('compileFileBadName', base));
       return;
     }
-    if (this.linkGateRefusal()) return;
+    if (this.linkGateRefusal(true, project.root)) return;
     this.store.setActive(project); // same as a project build: the status bar target follows
-    const buildKey = foldPathOnPlatform(path.resolve(project.root));
+    const buildKey = projectGuardKey(project.root);
     if (this.guardHeld(buildKey)) {
       const inFlight = this.guardEntry(buildKey)!;
       void vscode.window
@@ -1461,7 +1564,15 @@ export class BuildManager {
     try {
       await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: t('progressCompileFile', base, project.projectName), cancellable: true },
-        (_progress, token) => this.compileFileInner(project, base, target, mkArg.arg!, buildKey, token)
+        (_progress, token) => {
+          // R8-P3-12: re-check inside withProgress before taking the build guard
+          if (this.guardHeld(buildKey) || anyBuildActive(project.root)) {
+            vscode.window.showWarningMessage(t('buildAlreadyRunning', project.projectName));
+            return Promise.resolve();
+          }
+          if (this.linkGateRefusal(true, project.root)) return Promise.resolve();
+          return this.compileFileInner(project, base, target, mkArg.arg!, buildKey, token);
+        }
       );
     } finally {
       this.store.resumeTreeRefresh();
@@ -1502,7 +1613,7 @@ export class BuildManager {
       vscode.window.showInformationMessage(t('buildCancelled', project.projectName));
       return;
     }
-    this.holdBuild(buildKey);
+    const guardToken = this.holdBuild(buildKey);
     try {
       this.store.reloadProjectQuiet(project);
       const verbosity = buildVerbosity();
@@ -1534,8 +1645,13 @@ export class BuildManager {
       const candidateOutputs = [displayTarget, displayTarget.slice(0, -2) + '.d', displayTarget.slice(0, -2) + '.su'];
       const preBuildSnap = snapshotExistingOutputs(buildDir, candidateOutputs);
       let code: number | undefined;
+      let startFailed = false;
+      let startErr: unknown;
       try {
-        code = await this.executeAndWait(task, 'mrvc-compile-file', this.guardEntry(buildKey), token);
+        code = await this.executeAndWait(task, 'mrvc-compile-file', this.guardEntry(buildKey), token, (err) => {
+          startFailed = true;
+          startErr = err;
+        });
       } finally {
         recordBuildOutputs(project.root, buildDir, candidateOutputs, preBuildSnap);
       }
@@ -1543,13 +1659,15 @@ export class BuildManager {
         vscode.window.showInformationMessage(t('buildCancelled', project.projectName));
         return;
       }
-      if (code !== 0) {
+      if (startFailed) {
+        vscode.window.showErrorMessage(t('compileFileStartFailed', base, startFailureDetail(startErr)));
+      } else if (code !== 0) {
         vscode.window.showErrorMessage(t('compileFileFailed', base, code ?? 'unknown'));
       } else {
         vscode.window.showInformationMessage(t('compileFileDone', base));
       }
     } finally {
-      this.releaseBuild(buildKey);
+      this.releaseBuild(buildKey, guardToken);
     }
   }
 
@@ -1559,59 +1677,20 @@ export class BuildManager {
     task: vscode.Task,
     defType: string,
     entry?: { exec?: vscode.TaskExecution },
-    token?: vscode.CancellationToken
+    token?: vscode.CancellationToken,
+    onStartFailed?: (err?: unknown) => void
   ): Promise<number | undefined> {
-    return new Promise<number | undefined>((resolve) => {
-      let settled = false;
-      let exec: vscode.TaskExecution | undefined;
-      let cancelRequested = token?.isCancellationRequested ?? false;
-      let sub: vscode.Disposable | undefined;
-      let tokenSub: vscode.Disposable | undefined;
-      // pre-resolution end events are buffered and matched on resolution
-      // (same cross-fire hazard as the other task waiters)
-      const early: Array<[vscode.TaskExecution, number | undefined]> = [];
-      const finish = (code: number | undefined): void => {
-        if (settled) return;
-        settled = true;
-        sub?.dispose();
-        tokenSub?.dispose();
-        resolve(code);
-      };
-      const terminate = (): void => {
-        if (!exec) return;
-        try {
-          void Promise.resolve(exec.terminate()).catch(() => undefined);
-        } catch {
-          // terminate is best-effort; the process may already have exited
-        }
-      };
-      sub = vscode.tasks.onDidEndTaskProcess((e) => {
-        if (settled || e.execution.task.definition.type !== defType) return;
-        if (!exec) {
-          early.push([e.execution, e.exitCode]);
-          return;
-        }
-        if (e.execution !== exec) return;
-        finish(e.exitCode);
-      });
-      tokenSub = token?.onCancellationRequested(() => {
-        cancelRequested = true;
-        terminate();
-      });
-      vscode.tasks.executeTask(task).then(
-        (e) => {
-          exec = e;
-          // write the execution into the caller's guard entry as soon as it
-          // exists — during a rebuild's clean phase the entry would
-          // otherwise hold no exec and "Terminate Build" silently no-ops
-          if (entry) entry.exec = e;
-          // cancellation may have been requested before executeTask resolved
-          if (cancelRequested) terminate();
-          const hit = early.find(([x]) => x === e);
-          if (hit) finish(hit[1]);
-        },
-        () => finish(undefined)
-      );
+    // R9-P3-2 / R10-P3-7: share waitTaskProcess (including onDidEndTask 50 ms
+    // fallback and onStartFailed reporting) so terminal drops never hang and
+    // start failures surface clearly.
+    return waitTaskProcess(task, defType, token, {
+      onStarted: (e) => {
+        // write the execution into the caller's guard entry as soon as it
+        // exists — during a rebuild's clean phase the entry would
+        // otherwise hold no exec and "Terminate Build" silently no-ops
+        if (entry) entry.exec = e;
+      },
+      onStartFailed,
     });
   }
 
@@ -1623,57 +1702,22 @@ export class BuildManager {
    * never started. Same execution-identity matching as executeAndWait, so
    * concurrent tasks of the same type cannot cross-fire.
    */
-  private executeBuildTask(key: string, task: vscode.Task, token?: vscode.CancellationToken): Promise<number | undefined> {
-    const entry = this.building.get(key);
-    return new Promise<number | undefined>((resolve) => {
-      let settled = false;
-      let exec: vscode.TaskExecution | undefined;
-      let cancelRequested = token?.isCancellationRequested ?? false;
-      let sub: vscode.Disposable | undefined;
-      let tokenSub: vscode.Disposable | undefined;
-      // pre-resolution end events are buffered and matched on resolution
-      // (same cross-fire hazard as the other task waiters)
-      const early: Array<[vscode.TaskExecution, number | undefined]> = [];
-      const finish = (code: number | undefined): void => {
-        if (settled) return;
-        settled = true;
-        sub?.dispose();
-        tokenSub?.dispose();
-        this.releaseBuild(key);
-        resolve(code);
-      };
-      const terminate = (): void => {
-        if (!exec) return;
-        try {
-          void Promise.resolve(exec.terminate()).catch(() => undefined);
-        } catch {
-          // terminate is best-effort; the process may already have exited
-        }
-      };
-      sub = vscode.tasks.onDidEndTaskProcess((e) => {
-        if (settled || e.execution.task.definition.type !== 'mrvc-build') return;
-        if (!exec) {
-          early.push([e.execution, e.exitCode]);
-          return;
-        }
-        if (e.execution !== exec) return;
-        finish(e.exitCode);
-      });
-      tokenSub = token?.onCancellationRequested(() => {
-        cancelRequested = true;
-        terminate();
-      });
-      vscode.tasks.executeTask(task).then(
-        (e) => {
-          exec = e;
-          if (entry) entry.exec = e;
-          // cancellation may have been requested before executeTask resolved
-          if (cancelRequested) terminate();
-          const hit = early.find(([x]) => x === e);
-          if (hit) finish(hit[1]);
-        },
-        () => finish(undefined)
-      );
+  private executeBuildTask(
+    key: string,
+    task: vscode.Task,
+    token?: vscode.CancellationToken,
+    guardToken?: { exec?: vscode.TaskExecution },
+    onStartFailed?: (err?: unknown) => void
+  ): Promise<number | undefined> {
+    const entry = guardToken ?? this.building.get(key);
+    return waitTaskProcess(task, 'mrvc-build', token, {
+      onStarted: (e) => {
+        if (entry) entry.exec = e;
+      },
+      onStartFailed,
+    }).then((code) => {
+      if (entry) this.releaseBuild(key, entry);
+      return code;
     });
   }
 

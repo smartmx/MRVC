@@ -3,12 +3,22 @@ import * as os from 'os';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { spawnSync } from 'child_process';
+import { foldPathOnPlatform } from './cproject';
 
 export interface AcquireLinkLockOptions {
   /** Human-readable description of the operation holding the lock. */
   owner?: string;
   /** Override lock file path (defaults to MRVC_LINK_LOCK_PATH or ~/.mrvc/link-op.lock). */
   lockPath?: string;
+  /** Stable WCH-Link device identity (0.4.1 multi-device support). When set
+   *  (and `lockPath` is omitted), locks a per-device file so two projects on
+   *  different WCH-Links can flash concurrently while still respecting any
+   *  global lock (e.g. WCH-LinkUtility). */
+  deviceId?: string;
+  /** Optional project root associated with this hardware operation (0.4.1
+   *  P2-4). Recorded in the lock payload so build-side probes for an UNRELATED
+   *  project are not blocked while another project flashes on a separate probe. */
+  projectRoot?: string;
   /** The lease in milliseconds, counted from the holder's last renewal, after
    *  which an existing lock counts as expired and is taken over (default
    *  30 min). It is recorded in the lock and a holder renews it while it
@@ -28,6 +38,13 @@ export interface LinkLockHandle {
    *  calls this between phases to keep its lease fresh. Best effort, like
    *  the interval: a missing/replaced/deleted lock is left alone. */
   renew(): void;
+  /** Transfer lock liveness ownership to a detached child GUI process PID
+   *  (e.g. WCH-LinkUtility.exe) in place so extension reload/close does not
+   *  drop the lock while the GUI still holds the probe (R8-P3-13). */
+  bindToChildPid?(childPid: number): boolean;
+  /** Stop renewing and detach this process's exit cleanup WITHOUT deleting
+   *  the lock file (used after `bindToChildPid` on host deactivation). */
+  detach?(): void;
 }
 
 export type AcquireLinkLockResult =
@@ -52,6 +69,13 @@ interface LockPayload {
   /** the lease the holder acquired with (staleMs): when its lock expires.
    *  Absent from files left by older builds. */
   lease?: number;
+  /** Normalized project root this operation targets (0.4.1). Absent on
+   *  project-agnostic or legacy locks (which conservatively block all builds). */
+  projectRoot?: string;
+  /** True when the lock was transferred to a detached child GUI process via
+   *  `bindToChildPid` (R9-P3-1): kept alive as long as that process lives,
+   *  exempt from legacy 6 h hard-max and transient start-time lookup failures. */
+  childBound?: boolean;
 }
 
 interface LockInfo {
@@ -132,6 +156,51 @@ export function defaultLinkLockPath(): string {
   return path.join(os.homedir(), '.mrvc', 'link-op.lock');
 }
 
+/** Per-device lock path derived from `defaultLinkLockPath()` + 12-hex hash of `deviceId` (0.4.1). */
+export function deviceLinkLockPath(deviceId: string): string {
+  const base = defaultLinkLockPath();
+  const tag = crypto.createHash('sha256').update(deviceId.trim().toLowerCase()).digest('hex').slice(0, 12);
+  const dir = path.dirname(base);
+  const ext = path.extname(base);
+  const stem = ext ? path.basename(base, ext) : path.basename(base);
+  return path.join(dir, `${stem}-${tag}${ext}`);
+}
+
+type DirEntriesResult = { ok: true; names: string[] } | { ok: false; error: NodeJS.ErrnoException };
+
+/** Read lock directory entries with optional IoWait retries on transient FS
+ *  refusals (R13-P3-2). Distinguishes ENOENT/ENOTDIR (genuinely absent -> [])
+ *  from real listing errors (EPERM/EACCES/EBUSY -> fail closed). */
+function readLockDirEntries(dir: string, io?: IoWait): DirEntriesResult {
+  for (;;) {
+    try {
+      return { ok: true, names: fs.readdirSync(dir) };
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      const code = e.code ?? '';
+      if (code === 'ENOENT' || code === 'ENOTDIR') return { ok: true, names: [] };
+      if (io && TRANSIENT_CODES.has(code) && io.more()) {
+        io.pause();
+        continue;
+      }
+      return { ok: false, error: e };
+    }
+  }
+}
+
+/** Build regexes matching sibling per-device lock files and their parked copies. */
+function siblingDevicePatterns(baseLockPath: string): { liveRe: RegExp; parkedRe: RegExp } {
+  const ext = path.extname(baseLockPath);
+  const stem = ext ? path.basename(baseLockPath, ext) : path.basename(baseLockPath);
+  const escStem = stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escExt = ext.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escInfix = PARKED_INFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return {
+    liveRe: new RegExp(`^${escStem}-[0-9a-f]{12}${escExt}$`),
+    parkedRe: new RegExp(`^(${escStem}-[0-9a-f]{12}${escExt})${escInfix}(.+)$`),
+  };
+}
+
 /** owner stamped by the WCH-LinkUtility session (vscode flash.ts). It holds
  *  the same cross-process lock while its GUI runs, but build-type operations
  *  ignore it (round16 P3 #17): a utility session does not write the project's
@@ -190,14 +259,21 @@ function readLockInfo(file: string): LockInfo | undefined {
   let st: fs.BigIntStats | undefined;
   try {
     st = fs.lstatSync(file, { bigint: true });
-  } catch {
-    return undefined;
+  } catch (err) {
+    // R11-P3-2: only ENOENT/ENOTDIR means "nothing stands there"; rethrow
+    // EBUSY/EPERM/EACCES/EIO so IoWait retries and surfaces `io_error` instead
+    // of mistaking an inaccessible lock file for a vanished one.
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw err;
   }
   for (let look = 0; st.isSymbolicLink() && !namesALink(file) && look < 2; look++) {
     try {
       st = fs.lstatSync(file, { bigint: true });
-    } catch {
-      return undefined;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+      throw err;
     }
   }
   if (!isRegular(st)) throw nonRegular(file);
@@ -226,6 +302,8 @@ function readLockInfo(file: string): LockInfo | undefined {
         createdAt: createdAtKnown ? recorded : mtimeMs,
         renews: parsed.renews === true,
         lease: typeof parsed.lease === 'number' && Number.isFinite(parsed.lease) && parsed.lease > 0 ? parsed.lease : undefined,
+        projectRoot: typeof parsed.projectRoot === 'string' && parsed.projectRoot.trim() ? parsed.projectRoot : undefined,
+        childBound: parsed.childBound === true ? true : undefined,
       },
       createdAtKnown,
       mtimeMs,
@@ -268,25 +346,25 @@ function sameLockFile(a: LockInfo, b: LockInfo): boolean {
  *  holder whose PID the OS already handed to a NEW process (round15 P2 #13). */
 function processStartMs(pid: number): number | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
-  if (process.platform === 'win32') {
-    const exe = path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const r = spawnSync(
-      fs.existsSync(exe) ? exe : 'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        `$ErrorActionPreference='Stop'; ([DateTimeOffset]([System.Diagnostics.Process]::GetProcessById(${pid})).StartTime).ToUnixTimeMilliseconds()`,
-      ],
-      { encoding: 'utf8', timeout: 8000, windowsHide: true }
-    );
-    const ms = Number((r.stdout ?? '').trim());
-    return r.status === 0 && Number.isFinite(ms) && ms > 0 ? ms : undefined;
-  }
-  if (process.platform === 'linux') {
-    try {
+  try {
+    if (process.platform === 'win32') {
+      const exe = path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const r = spawnSync(
+        fs.existsSync(exe) ? exe : 'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          `$ErrorActionPreference='Stop'; ([DateTimeOffset]([System.Diagnostics.Process]::GetProcessById(${pid})).StartTime).ToUnixTimeMilliseconds()`,
+        ],
+        { encoding: 'utf8', timeout: 8000, windowsHide: true }
+      );
+      const ms = Number((r.stdout ?? '').trim());
+      return r.status === 0 && Number.isFinite(ms) && ms > 0 ? ms : undefined;
+    }
+    if (process.platform === 'linux') {
       // /proc/<pid>/stat field 22 (starttime) counts clock ticks since boot;
       // the remaining fields start at 3 (state) once the comm "…)" is gone.
       // USER_HZ is 100 on every Linux kernel a userspace process sees.
@@ -295,17 +373,17 @@ function processStartMs(pid: number): number | undefined {
       const btime = Number(/^btime (\d+)$/m.exec(fs.readFileSync('/proc/stat', 'utf8'))?.[1]);
       if (!Number.isFinite(startTicks) || !Number.isFinite(btime)) return undefined;
       return btime * 1000 + startTicks * 10;
-    } catch {
-      return undefined;
     }
+    // darwin and other POSIX: elapsed time since the process started
+    const r = spawnSync('ps', ['-o', 'etime=', '-p', String(pid)], { encoding: 'utf8', timeout: 8000 });
+    // [[dd-]hh:]mm:ss
+    const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec((r.stdout ?? '').trim());
+    if (r.status !== 0 || !m) return undefined;
+    const seconds = Number(m[1] || 0) * 86400 + Number(m[2] || 0) * 3600 + Number(m[3] || 0) * 60 + Number(m[4] || 0);
+    return Date.now() - seconds * 1000;
+  } catch {
+    return undefined;
   }
-  // darwin and other POSIX: elapsed time since the process started
-  const r = spawnSync('ps', ['-o', 'etime=', '-p', String(pid)], { encoding: 'utf8', timeout: 8000 });
-  // [[dd-]hh:]mm:ss
-  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec((r.stdout ?? '').trim());
-  if (r.status !== 0 || !m) return undefined;
-  const seconds = Number(m[1] || 0) * 86400 + Number(m[2] || 0) * 3600 + Number(m[3] || 0) * 60 + Number(m[4] || 0);
-  return Date.now() - seconds * 1000;
 }
 
 /** Test seam for the PID-reuse discriminator (the unit tests SKIP that case
@@ -376,6 +454,17 @@ function isReclaimable(info: LockInfo, lockPath: string, staleMs: number, malfor
     // the caller's thread).
     return true;
   }
+  if (p.childBound) {
+    // R9-P3-1: A lock transferred to a detached child GUI process (e.g.
+    // WCH-LinkUtility.exe via `bindToChildPid`) does not renew once its host
+    // exits, yet remains held for as long as that GUI process lives (even past
+    // 6 h or when `processStartMs` transiently fails). Only reclaim if PID
+    // liveness failed above or if `processStartMs` proves OS PID reuse.
+    if (!info.createdAtKnown) return false;
+    const startedAt = processStartMs(p.pid);
+    if (startedAt === undefined) return false;
+    return startedAt > p.createdAt + START_CLOCK_TOLERANCE_MS;
+  }
   // Written by an OLDER build, which never renews: its long build or
   // download may legitimately still be running, so it is kept — but not for ever.
   if (lockAgeMs(info, now) > hardMaxMs) return true;
@@ -419,6 +508,9 @@ interface IoWait {
   read(file: string): LockInfo | undefined;
   /** stat of the file at the path, undefined when it is not there */
   stat(file: string): fs.BigIntStats | undefined;
+  /** stat of the file at the path — returns undefined ONLY on ENOENT/ENOTDIR;
+   *  waits out transient refusals and throws on persistent refusal (R14-P3-1). */
+  statOrThrow(file: string): fs.BigIntStats | undefined;
 }
 
 function makeIoWait(): IoWait {
@@ -458,6 +550,18 @@ function makeIoWait(): IoWait {
         }
       }
     },
+    statOrThrow: (file) => {
+      for (;;) {
+        try {
+          return fs.lstatSync(file, { bigint: true });
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code ?? '';
+          if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+          if (!transient(err) || !more()) throw err;
+          pause();
+        }
+      }
+    },
   };
 }
 
@@ -477,17 +581,38 @@ function parkedBy(name: string): { pid?: number; at?: number } {
  *  the expiry clock of every lock — is dated back instead, so that the next
  *  reader finds it expired rather than held for a whole lease (round15 P2
  *  #14). `stat` and `utimes` go through where a read or an unlink is refused. */
-function removeOrExpire(lockPath: string, id?: string): void {
+function removeOrExpire(lockPath: string, id?: string, ownedMatch?: () => boolean): void {
+  if (id === undefined && !ownedMatch) {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // Best effort: nothing more to verify without ownership evidence.
+    }
+    return;
+  }
+  // Verify ownership BEFORE the unlink: callers may reach here after an fd was
+  // closed, and a peer could have replaced the file at the path in between
+  // (R15-P3-2 follow-up). When the identity cannot be checked (lstat refused),
+  // touch nothing by path.
+  const stillOurs = (): boolean => {
+    try {
+      if (id !== undefined) return fileIdentity(fs.lstatSync(lockPath, { bigint: true })) === id;
+      return Boolean(ownedMatch && ownedMatch());
+    } catch {
+      return false;
+    }
+  };
+  if (!stillOurs()) return;
   try {
     fs.unlinkSync(lockPath);
     return;
   } catch {
     // refused for a moment: below
   }
-  if (id === undefined) return;
   try {
-    // never a live lock of someone else's that appeared there in the meantime
-    if (fileIdentity(fs.lstatSync(lockPath, { bigint: true })) !== id) return;
+    // confirm once more right before the utimes: a replacement could appear
+    // between the check above and here
+    if (!stillOurs()) return;
     const past = new Date(Date.now() - EXPIRED_MS);
     fs.utimesSync(lockPath, past, past);
   } catch {
@@ -529,9 +654,28 @@ function holds(lockPath: string, mine: { id?: string; text: string }): boolean {
 
 function removePlaceholder(lockPath: string, mine: { id?: string; text: string }): void {
   try {
-    if (holds(lockPath, mine)) removeOrExpire(lockPath, mine.id);
+    if (holds(lockPath, mine)) removeOrExpire(lockPath, mine.id, () => holds(lockPath, mine));
   } catch {
     // Best effort: a placeholder left behind is reclaimed after the grace period.
+  }
+}
+
+/** Remove an empty or partially written placeholder created by this process
+ *  when `mine.id` could not be obtained (fstat failure or ino-less FS, R13-P3-4).
+ *  Only acts when the file is empty or a strict prefix of our unique marker. */
+function removeAbandonedPlaceholder(lockPath: string, markerText: string): void {
+  const matchesEmptyOrPrefix = (): boolean => {
+    try {
+      const raw = fs.readFileSync(lockPath, 'utf8');
+      return raw.length === 0 || markerText.startsWith(raw);
+    } catch {
+      return false;
+    }
+  };
+  try {
+    if (matchesEmptyOrPrefix()) removeOrExpire(lockPath, undefined, matchesEmptyOrPrefix);
+  } catch {
+    // Best effort
   }
 }
 
@@ -635,29 +779,69 @@ function takeStaleLock(lockPath: string, judged: LockInfo, reclaimable: (info: L
   if (!current || !sameLockFile(current, judged)) return; // changed since it was judged — look again
   const parked = parkedName(lockPath);
   let takenAt = 0;
-  try {
-    fs.renameSync(lockPath, parked);
-    takenAt = Date.now();
-  } catch {
-    return; // vanished, held open for a moment, or taken by another reclaimer — look again
+  for (;;) {
+    try {
+      fs.renameSync(lockPath, parked);
+      takenAt = Date.now();
+      break;
+    } catch (err) {
+      // R11-P3-1 / R12-P3-4: honor IoWait on transient rename refusals
+      // (Windows AV / SMB share lock), and re-verify `lockPath` still holds
+      // the SAME judged stale file after pausing so a live lock created during
+      // the wait is never captured into parked.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code && TRANSIENT_CODES.has(code) && io.more()) {
+        io.pause();
+        let latest: LockInfo | undefined;
+        try {
+          latest = io.read(lockPath);
+        } catch {
+          return;
+        }
+        if (!latest || !sameLockFile(latest, judged)) return;
+        continue;
+      }
+      return; // vanished, held open past IO wait, or taken by another reclaimer — look again
+    }
   }
   const mine: { id?: string; text: string } = { text: `${PLACEHOLDER_PREFIX}${process.pid} ${process.hrtime.bigint()}\n` };
   let opened = false; // the empty file at the lock path is this process's own
+  let writtenFull = false;
   try {
     const fd = fs.openSync(lockPath, 'wx', 0o600);
     opened = true;
     try {
       mine.id = fileIdentity(fs.fstatSync(fd, { bigint: true }));
       fs.writeFileSync(fd, mine.text);
+      writtenFull = true;
+    } catch (writeErr) {
+      // R13-P3-4: while we still hold the exclusively created fd, truncate and
+      // backdate it so even if unlink fails on an ino-less FS or after fstat
+      // error, no empty/partial placeholder blocks other processes.
+      try {
+        fs.ftruncateSync(fd, 0);
+      } catch {
+        // best effort
+      }
+      try {
+        const past = new Date(Date.now() - EXPIRED_MS);
+        fs.futimesSync(fd, past, past);
+      } catch {
+        // best effort
+      }
+      throw writeErr;
     } finally {
       fs.closeSync(fd);
     }
   } catch {
     // A third process created its own lock in that instant (nothing opened) —
-    // not touched. Or the text could not be written: an empty file of ours
+    // not touched. Or fstat/write failed: an empty or partial file of ours
     // is standing there and would answer "held" to everyone for the grace
-    // period — take it away.
-    if (opened) removePlaceholder(lockPath, mine);
+    // period — take it away even when mine.id is unavailable (R13-P3-4).
+    if (opened) {
+      if (mine.id !== undefined) removePlaceholder(lockPath, mine);
+      else removeAbandonedPlaceholder(lockPath, mine.text);
+    }
   }
   let caught: LockInfo | undefined;
   try {
@@ -679,8 +863,12 @@ function takeStaleLock(lockPath: string, judged: LockInfo, reclaimable: (info: L
     // and never lets its own file come back as a lock nobody holds. An older
     // build does neither: its creator, told "held" by its own returned file,
     // would be locked out for a whole lease.
+    // R10-P3-1: preserve parked copy on putBack failure for BOTH renewing locks
+    // and detached child-bound GUI locks (`childBound: true`) written by this
+    // build — a live detached GUI process does not renew, so dropping its sole
+    // on-disk lock record would allow a second session to operate concurrently.
     if (caught.payload !== undefined) creditParkTime(parked, caught.mtimeMs, takenAt);
-    putBack(parked, lockPath, mine, io, true, caught.payload?.renews === true);
+    putBack(parked, lockPath, mine, io, true, caught.payload?.renews === true || caught.payload?.childBound === true);
     return;
   } else {
     // The file that was judged — unchanged, so what was judged still holds —
@@ -689,7 +877,7 @@ function takeStaleLock(lockPath: string, judged: LockInfo, reclaimable: (info: L
     // owner manages without it): dropped.
     drop(parked);
   }
-  if (mine.id !== undefined) removePlaceholder(lockPath, mine);
+  if (writtenFull || mine.id !== undefined) removePlaceholder(lockPath, mine);
 }
 
 /** `<lock>.stale.<pid>.<time>.<tick>` files are parked by a reclaimer
@@ -729,26 +917,197 @@ function sweepParked(lockPath: string, reclaimable: (info: LockInfo, now: number
   }
 }
 
-/** Remove a lock file THIS process just created but could not finish writing:
- *  left in place, every later acquisition would read it as held (round15 P2
- *  #14). Only the file this attempt created is — known by its identity,
- *  which `lstat` still gives where the text cannot be read for a moment — or
- *  an empty / half-written file, or one carrying the nonce of this attempt. */
-function removeAbandonedCreate(lockPath: string, nonce: string, id: string | undefined, io: IoWait): void {
+interface AbandonedFallbackHint {
+  size: bigint;
+  mtimeMs: number;
+}
+
+/** Verify ownership of an already-opened fd via fstat identity (`id !== undefined`)
+ *  or JSON payload (`pid === ownerPid && nonce === nonce`). Never uses bare
+ *  size+mtime as ownership proof (R15-P3-1). */
+function isOwnedFd(
+  fd: number,
+  st: fs.BigIntStats,
+  nonce: string,
+  id: string | undefined,
+  ownerPid: number,
+  allowZeroByteAbandoned: boolean,
+  hint?: AbandonedFallbackHint
+): boolean {
+  if (!isRegular(st)) return false;
+  if (id !== undefined) return fileIdentity(st) === id;
+  try {
+    const len = Number(st.size);
+    if (len === 0) {
+      return allowZeroByteAbandoned && Boolean(hint && hint.size === 0n);
+    }
+    if (len > 0 && len <= 65536) {
+      const buf = Buffer.alloc(len);
+      const n = fs.readSync(fd, buf, 0, len, 0);
+      const parsed = JSON.parse(buf.subarray(0, n).toString('utf8')) as Partial<LockPayload>;
+      return parsed.pid === ownerPid && parsed.nonce === nonce;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/** Open an existing file with r+ and verify ownership via fstat identity or
+ *  payload pid/nonce (readSync); if confirmed ours, truncate + backdate via
+ *  the open fd. When `open('r+')` is itself refused (R15-P3-3), fall back to
+ *  read-only `open('r')` verification + path-level `utimesSync` backdating.
+ *  Never calls blind `unlinkSync` after closing the fd (R15-P3-2). */
+function expireOwnedViaFd(
+  file: string,
+  nonce: string,
+  id: string | undefined,
+  hint?: AbandonedFallbackHint,
+  ownerPid: number = process.pid,
+  allowZeroByteAbandoned = false
+): boolean {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, 'r+');
+    const st = fs.fstatSync(fd, { bigint: true });
+    if (!isOwnedFd(fd, st, nonce, id, ownerPid, allowZeroByteAbandoned, hint)) return false;
+    try {
+      fs.ftruncateSync(fd, 0);
+    } catch {
+      // best effort
+    }
+    try {
+      const past = new Date(Date.now() - EXPIRED_MS);
+      fs.futimesSync(fd, past, past);
+    } catch {
+      // best effort
+    }
+    return true;
+  } catch {
+    // r+ open refused or vanished; fall through to read-only verification + utimes
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // best effort
+      }
+    }
+  }
+  // R15-P3-3: if lstat, readFileSync, AND open('r+') are all refused (e.g. AV
+  // read-share lock), verify ownership via read-only open('r') and backdate
+  // mtime via utimesSync so no fresh renews:true lock stays blocking peers.
+  let roFd: number | undefined;
+  let roOwned = false;
+  try {
+    roFd = fs.openSync(file, 'r');
+    const st = fs.fstatSync(roFd, { bigint: true });
+    roOwned = isOwnedFd(roFd, st, nonce, id, ownerPid, allowZeroByteAbandoned, hint);
+  } catch {
+    roOwned = false;
+  } finally {
+    if (roFd !== undefined) {
+      try {
+        fs.closeSync(roFd);
+      } catch {
+        // best effort
+      }
+    }
+  }
+  if (!roOwned) return false;
+  // The read-only fd above was closed; re-open and verify ownership again
+  // right before backdating by path, so the utimes can never land on a
+  // replacement lock a peer put there in between (review 12-22).
+  let roAgain: number | undefined;
+  let stillOurs = false;
+  let expired = false;
+  try {
+    roAgain = fs.openSync(file, 'r');
+    const st2 = fs.fstatSync(roAgain, { bigint: true });
+    stillOurs = isOwnedFd(roAgain, st2, nonce, id, ownerPid, allowZeroByteAbandoned, hint);
+    if (stillOurs) {
+      try {
+        const past = new Date(Date.now() - EXPIRED_MS);
+        fs.utimesSync(file, past, past);
+        expired = true;
+      } catch {
+        // best effort
+      }
+    }
+  } catch {
+    stillOurs = false;
+  } finally {
+    if (roAgain !== undefined) {
+      try {
+        fs.closeSync(roAgain);
+      } catch {
+        // best effort
+      }
+    }
+  }
+  if (!stillOurs) return false;
+  if (id !== undefined) {
+    removeOrExpire(file, id);
+  }
+  return expired;
+}
+
+/** Remove a lock file THIS process just created but could not finish writing
+ *  or verify: left in place, every later acquisition would read it as held
+ *  (round15 P2 #14 / R13-P3-3 / R14-P3-1 / R15-P3-1..3). Ownership is always
+ *  confirmed by inode identity or payload pid/nonce (never bare size+mtime),
+ *  and fd-based truncation/backdating never performs an unverified post-close
+ *  `unlinkSync`. */
+function removeAbandonedCreate(
+  lockPath: string,
+  nonce: string,
+  id: string | undefined,
+  io: IoWait,
+  hint?: AbandonedFallbackHint
+): void {
   if (id !== undefined) {
     const st = io.stat(lockPath);
-    if (st && fileIdentity(st) === id) removeOrExpire(lockPath, id);
+    if (st) {
+      if (fileIdentity(st) === id) removeOrExpire(lockPath, id);
+      return;
+    }
+    // R14-P3-1 / R15-P3-2 / R15-P3-3: io.stat returned undefined (ENOENT or
+    // persistent lstat refusal). Verify & neutralize via fd (r+ or r+utimes);
+    // only unlink via identity-checked removeOrExpire (never blind unlinkSync).
+    if (expireOwnedViaFd(lockPath, nonce, id, hint, process.pid, true)) {
+      removeOrExpire(lockPath, id);
+    }
     return;
   }
+  const verifyOursText = (): boolean => {
+    try {
+      const cur = readLock(lockPath);
+      return Boolean(cur && cur.marker === undefined && cur.payload?.pid === process.pid && cur.payload?.nonce === nonce);
+    } catch {
+      return false;
+    }
+  };
   try {
     const left = io.read(lockPath);
-    if (left && left.marker === undefined && (!left.payload || (left.payload.pid === process.pid && left.payload.nonce === nonce))) removeOrExpire(lockPath);
+    if (left && left.marker === undefined && (!left.payload || (left.payload.pid === process.pid && left.payload.nonce === nonce))) {
+      removeOrExpire(lockPath, undefined, verifyOursText);
+      return;
+    }
   } catch {
-    // Best effort: a file of this PID without a handle is reclaimed by this process's next acquisition.
+    // R13-P3-3 / R14-P3-1 / R15-P3-1..3: on ino-less FS where read-back (and
+    // possibly lstat) is refused, verify payload via fd and truncate/backdate
+    // without calling blind unlinkSync after closing the fd.
+    expireOwnedViaFd(lockPath, nonce, undefined, hint, process.pid, true);
   }
 }
 
-function dropOwnParked(lockPath: string, id: string | undefined, nonce: string): void {
+function dropOwnParked(
+  lockPath: string,
+  id: string | undefined,
+  nonce: string,
+  hint?: AbandonedFallbackHint,
+  ownerPid: number = process.pid
+): void {
   const dir = path.dirname(lockPath);
   const prefix = path.basename(lockPath) + PARKED_INFIX;
   let names: string[];
@@ -762,15 +1121,39 @@ function dropOwnParked(lockPath: string, id: string | undefined, nonce: string):
     const file = path.join(dir, name);
     try {
       if (id !== undefined) {
-        const st = fs.lstatSync(file, { bigint: true });
-        if (fileIdentity(st) === id) {
-          fs.unlinkSync(file);
+        let matchedByStat = false;
+        try {
+          const st = fs.lstatSync(file, { bigint: true });
+          matchedByStat = fileIdentity(st) === id;
+        } catch {
+          matchedByStat = false;
+        }
+        if (matchedByStat) {
+          removeOrExpire(file, id);
+          return;
+        }
+        if (expireOwnedViaFd(file, nonce, id, hint, ownerPid)) {
+          removeOrExpire(file, id);
           return;
         }
       } else {
-        const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<LockPayload>;
-        if (parsed.pid === process.pid && parsed.nonce === nonce) {
-          fs.unlinkSync(file);
+        let matched = false;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<LockPayload>;
+          matched = parsed.pid === ownerPid && parsed.nonce === nonce;
+        } catch {
+          // R15-P3-1: never rely on bare size+mtime hint; verify via fd instead.
+          if (expireOwnedViaFd(file, nonce, undefined, hint, ownerPid)) return;
+        }
+        if (matched) {
+          removeOrExpire(file, undefined, () => {
+            try {
+              const p = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<LockPayload>;
+              return p.pid === ownerPid && p.nonce === nonce;
+            } catch {
+              return false;
+            }
+          });
           return;
         }
       }
@@ -780,11 +1163,19 @@ function dropOwnParked(lockPath: string, id: string | undefined, nonce: string):
   }
 }
 
-function makeHandle(lockPath: string, nonce: string, staleMs: number, id: string | undefined): LinkLockHandle {
+function makeHandle(
+  lockPath: string,
+  nonce: string,
+  staleMs: number,
+  id: string | undefined,
+  hint?: AbandonedFallbackHint
+): LinkLockHandle {
   const key = nonceKey(lockPath, nonce);
   heldNonces.add(key);
   let released = false;
+  let ownerPid = process.pid;
   let timer: ReturnType<typeof setInterval> | undefined;
+  let currentHint: AbandonedFallbackHint | undefined = hint ? { ...hint } : undefined;
   const identityAt = (file: string): string | undefined => {
     try {
       return fileIdentity(fs.lstatSync(file, { bigint: true }));
@@ -794,31 +1185,77 @@ function makeHandle(lockPath: string, nonce: string, staleMs: number, id: string
   };
   /** the file this handle created, at `file` */
   const isThisFile = (file: string): boolean => id !== undefined && identityAt(file) === id;
+  /** bounded-retry variant of `isThisFile` for transient AV/SMB lstat refusals */
+  const isThisFileIo = (file: string, io: IoWait): boolean => {
+    if (id === undefined) return false;
+    const st = io.stat(file);
+    return Boolean(st && fileIdentity(st) === id);
+  };
   /** an earlier file of our PID that no live handle carries any more — one
    *  a reclaimer put back over the lock. Left alone, it answers "held" to
    *  everyone else until its lease ran out. */
+  const isZombiePayload = (parsed: Partial<LockPayload> | undefined): boolean =>
+    Boolean(parsed && parsed.pid === ownerPid && typeof parsed.nonce === 'string' && !heldNonces.has(nonceKey(lockPath, parsed.nonce)));
   const isZombieOfOurs = (file: string): boolean => {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<LockPayload>;
-      return parsed.pid === process.pid && typeof parsed.nonce === 'string' && !heldNonces.has(nonceKey(lockPath, parsed.nonce));
+      return isZombiePayload(parsed);
     } catch {
       return false; // not readable, not a lock file
     }
+  };
+  const isZombieOfOursIo = (file: string, io: IoWait): boolean => {
+    try {
+      const info = io.read(file);
+      return Boolean(info && info.marker === undefined && isZombiePayload(info.payload));
+    } catch {
+      return false;
+    }
+  };
+  const cleanOwnAtPath = (target: string, io: IoWait): boolean => {
+    if (isThisFileIo(target, io)) {
+      removeOrExpire(target, id);
+      return true;
+    }
+    if (isZombieOfOursIo(target, io)) {
+      removeOrExpire(target, undefined, () => isZombieOfOurs(target));
+      return true;
+    }
+    if (expireOwnedViaFd(target, nonce, id, currentHint, ownerPid)) {
+      if (id !== undefined) removeOrExpire(target, id);
+      return true;
+    }
+    return false;
+  };
+  const detach = (): void => {
+    if (released) return;
+    released = true;
+    if (timer) clearInterval(timer);
+    process.removeListener('exit', release);
+    process.removeListener('exit', detach);
+    heldNonces.delete(key);
   };
   const release = (): void => {
     if (released) return;
     released = true;
     if (timer) clearInterval(timer);
     process.removeListener('exit', release);
+    process.removeListener('exit', detach);
     heldNonces.delete(key);
     const io = makeIoWait();
 
     // If the lock path no longer holds our file (our lease ran out and another
     // process took over, or a reclaimer parked our file for a moment), leave
     // whatever stands at the lock path alone and clear any parked copy of ours
-    // so it is never put back as a zombie.
-    if (!isThisFile(lockPath) && !isZombieOfOurs(lockPath)) {
-      dropOwnParked(lockPath, id, nonce);
+    // so it is never put back as a zombie. Ownership is verified strictly by
+    // inode id or payload pid/nonce (never bare size+mtime — R15-P3-1), with
+    // fd fallback covering BOTH id-bearing and ino-less FS (R15-P3-5).
+    const ownsPath = isThisFileIo(lockPath, io) || isZombieOfOursIo(lockPath, io);
+    if (!ownsPath) {
+      if (expireOwnedViaFd(lockPath, nonce, id, currentHint, ownerPid)) {
+        if (id !== undefined) removeOrExpire(lockPath, id);
+      }
+      dropOwnParked(lockPath, id, nonce, currentHint, ownerPid);
       return;
     }
 
@@ -832,43 +1269,68 @@ function makeHandle(lockPath: string, nonce: string, staleMs: number, id: string
       fs.renameSync(lockPath, parked);
       takenAt = Date.now();
     } catch {
-      if (isThisFile(lockPath)) removeOrExpire(lockPath, id);
-      else if (isZombieOfOurs(lockPath)) removeOrExpire(lockPath);
-      else dropOwnParked(lockPath, id, nonce);
+      if (!cleanOwnAtPath(lockPath, io)) {
+        dropOwnParked(lockPath, id, nonce, currentHint, ownerPid);
+      }
       return;
     }
-    if (isThisFile(parked)) {
+    if (isThisFileIo(parked, io)) {
       removeOrExpire(parked, id);
       return;
     }
-    if (isZombieOfOurs(parked)) {
-      removeOrExpire(parked);
+    if (isZombieOfOursIo(parked, io)) {
+      removeOrExpire(parked, undefined, () => isZombieOfOurs(parked));
       return;
+    }
+    // R15-P3-6 & R15-P3-4: inspect `parked` with bounded retry before ever
+    // calling `putBack`. If `parked` holds our own payload, remove it; if
+    // `parked` is persistently unreadable, verify via fd before assuming it
+    // belongs to another owner; if `parked` already vanished (e.g. a concurrent
+    // `createLock` parked-barrier restored our lock back to `lockPath`), clean
+    // the resurrected file at `lockPath` instead of leaving a live zombie lock.
+    let viable = false;
+    let caught: LockInfo | undefined;
+    let readFailed = false;
+    try {
+      caught = io.read(parked);
+      viable = caught?.payload !== undefined;
+    } catch {
+      readFailed = true;
+      viable = true;
+    }
+    if (caught === undefined && !readFailed) {
+      // `parked` vanished (ENOENT) between rename and read — e.g. concurrent
+      // `createLock` parked-barrier linked it back to `lockPath` (R15-P3-4).
+      cleanOwnAtPath(lockPath, io);
+      dropOwnParked(lockPath, id, nonce, currentHint, ownerPid);
+      return;
+    }
+    if (caught && caught.marker === undefined && isZombiePayload(caught.payload)) {
+      removeOrExpire(parked, id, () => isThisFile(parked) || isZombieOfOurs(parked));
+      return;
+    }
+    if (readFailed) {
+      if (expireOwnedViaFd(parked, nonce, id, currentHint, ownerPid)) {
+        if (id !== undefined) removeOrExpire(parked, id);
+        return;
+      }
     }
     // Someone else's file stood at the lock path: a reclaimer's placeholder,
     // a creator's file, or the lock of the process that took over after this
     // handle's lease ran out. Back where it came from — as far as that goes
     // without touching a file that is not ours — and clear any parked copy of
     // our own lock.
-    let viable = false;
-    let caught: LockInfo | undefined;
-    try {
-      caught = readLock(parked);
-      viable = caught?.payload !== undefined;
-    } catch {
-      // not readable: it could be anybody's lock
-      viable = true;
-    }
     if (caught?.payload !== undefined) creditParkTime(parked, caught.mtimeMs, takenAt);
     putBack(parked, lockPath, undefined, io, true, viable);
-    dropOwnParked(lockPath, id, nonce);
+    cleanOwnAtPath(lockPath, io);
+    dropOwnParked(lockPath, id, nonce, currentHint, ownerPid);
   };
   const renew = (): void => {
     if (released) return;
     try {
       const st = fs.lstatSync(lockPath, { bigint: true });
       if (!isRegular(st)) return;
-      if (id !== undefined ? fileIdentity(st) !== id : !saysOurs(lockPath, nonce)) {
+      if (id !== undefined ? fileIdentity(st) !== id : !saysOurs(lockPath, nonce, ownerPid)) {
         // Not ours at this instant: replaced, removed — or parked by a
         // reclaimer for the few syscalls of its check, about to come back.
         // Touch nothing; the next tick looks again.
@@ -876,8 +1338,46 @@ function makeHandle(lockPath: string, nonce: string, staleMs: number, id: string
       }
       const now = new Date();
       fs.utimesSync(lockPath, now, now);
+      if (currentHint) currentHint = { size: st.size, mtimeMs: now.getTime() };
     } catch {
       // Best effort: the lease tolerates several missed ticks before it reads as stale.
+    }
+  };
+  const bindToChildPid = (childPid: number): boolean => {
+    if (released || !Number.isInteger(childPid) || childPid <= 0) return false;
+    try {
+      const st = fs.lstatSync(lockPath, { bigint: true });
+      if (!isRegular(st)) return false;
+      if (id !== undefined ? fileIdentity(st) !== id : !saysOurs(lockPath, nonce, ownerPid)) return false;
+      const existing = readLockInfo(lockPath);
+      if (!existing?.payload || existing.payload.nonce !== nonce) return false;
+      const nextPayload: LockPayload = {
+        ...existing.payload,
+        pid: childPid,
+        createdAt: Date.now(),
+        renews: false,
+        childBound: true,
+      };
+      const buf = Buffer.from(JSON.stringify(nextPayload), 'utf8');
+      const fd = fs.openSync(lockPath, 'r+');
+      try {
+        fs.writeSync(fd, buf, 0, buf.length, 0);
+        fs.ftruncateSync(fd, buf.length);
+        try {
+          const wst = fs.fstatSync(fd, { bigint: true });
+          currentHint = { size: wst.size, mtimeMs: Number(wst.mtimeMs) };
+        } catch {
+          currentHint = { size: BigInt(buf.length), mtimeMs: Date.now() };
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      ownerPid = childPid;
+      process.removeListener('exit', release);
+      process.once('exit', detach);
+      return true;
+    } catch {
+      return false;
     }
   };
   // Lease renewal: the lock's mtime is its expiry clock. A holder touches it
@@ -887,13 +1387,13 @@ function makeHandle(lockPath: string, nonce: string, staleMs: number, id: string
   timer = setInterval(renew, renewalIntervalMs(staleMs));
   timer.unref(); // a lock must never keep its process alive
   process.once('exit', release);
-  return { lockPath, release, renew };
+  return { lockPath, release, renew, bindToChildPid, detach };
 }
 
-function saysOurs(file: string, nonce: string): boolean {
+function saysOurs(file: string, nonce: string, pid: number = process.pid): boolean {
   try {
     const info = readLockInfo(file);
-    return info?.payload?.pid === process.pid && info.payload.nonce === nonce;
+    return info?.payload?.pid === pid && info.payload.nonce === nonce;
   } catch {
     return false;
   }
@@ -906,6 +1406,20 @@ function saysOurs(file: string, nonce: string): boolean {
  *  reporting the link as busy. */
 function looksLikeCreator(info: LockInfo, now: number): boolean {
   return info.payload === undefined && lockAgeMs(info, now) < CREATOR_WINDOW_MS;
+}
+
+/** Canonicalize a project root path via `realpathSync.native` (falling back to
+ *  lexical `path.resolve` if the path does not exist) so junction / symlink /
+ *  `subst` / mapped-drive aliases resolve to the same lock scope (0.4.1 C-3). */
+export function normalizeLockProjectRoot(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const resolved = path.resolve(trimmed);
+  try {
+    return foldPathOnPlatform(fs.realpathSync.native(resolved));
+  } catch {
+    return foldPathOnPlatform(resolved);
+  }
 }
 
 /**
@@ -927,13 +1441,64 @@ function looksLikeCreator(info: LockInfo, now: number): boolean {
  * releases as soon as its operation settles (all four do, in a `finally`).
  */
 export function tryAcquireLinkLock(options?: AcquireLinkLockOptions): AcquireLinkLockResult {
-  const lockPath = options?.lockPath ? path.resolve(options.lockPath) : defaultLinkLockPath();
+  const explicitPath = options?.lockPath ? path.resolve(options.lockPath) : undefined;
+  const deviceId = options?.deviceId?.trim() || undefined;
+  const projectRoot = normalizeLockProjectRoot(options?.projectRoot);
+  const globalPath = defaultLinkLockPath();
   const staleMs = leaseMs(options?.staleMs);
+  const io = makeIoWait();
+  // Cross-lock mutual exclusion (0.4.1 / R13-P3-1 / R13-P3-2 / R13-P3-6):
+  // a per-device lock must yield to a live (or parked-live) global lock, and
+  // a global lock must yield to any live (or parked-live) per-device lock.
+  // Checked BOTH before creation and immediately after creation (P1-2) using a
+  // single shared IoWait per check so total wait stays bounded by IO_WAIT_MS.
+  const probeCrossLockConflict = (activeIo?: IoWait): AcquireLinkLockResult | undefined => {
+    if (explicitPath) return undefined;
+    const crossIo = activeIo ?? makeIoWait();
+    const lockDir = path.dirname(globalPath);
+    const dirEntries = readLockDirEntries(lockDir, crossIo);
+    if (deviceId) {
+      const globalProbe = probeSingleLinkLock(globalPath, staleMs, crossIo, dirEntries);
+      if (globalProbe.held) {
+        return {
+          acquired: false,
+          lockPath: globalProbe.lockPath,
+          owner: globalProbe.owner,
+          pid: globalProbe.pid,
+          reason: globalProbe.reason ?? 'held',
+          error: globalProbe.error,
+        };
+      }
+      return undefined;
+    }
+    if (!dirEntries.ok) {
+      return {
+        acquired: false,
+        lockPath: globalPath,
+        reason: 'io_error',
+        error: dirEntries.error.message,
+      };
+    }
+    const siblingProbe = probeSiblingDeviceLocks(globalPath, staleMs, crossIo, dirEntries);
+    if (siblingProbe.held) {
+      return {
+        acquired: false,
+        lockPath: siblingProbe.lockPath,
+        owner: siblingProbe.owner,
+        pid: siblingProbe.pid,
+        reason: siblingProbe.reason ?? 'held',
+        error: siblingProbe.error,
+      };
+    }
+    return undefined;
+  };
+  const preCross = probeCrossLockConflict(io);
+  if (preCross) return preCross;
+  const lockPath = explicitPath ?? (deviceId ? deviceLinkLockPath(deviceId) : globalPath);
   const malformedGraceMs = Math.min(MAX_MALFORMED_GRACE_MS, staleMs);
   const hardMaxMs = Math.max(HARD_MAX_AGE_MS, staleMs * 2);
   const owner = options?.owner || 'wchlink';
   const dir = path.dirname(lockPath);
-  const io = makeIoWait();
   const refused = (err: { code?: string; message: string }): AcquireLinkLockResult => ({
     acquired: false,
     lockPath,
@@ -997,7 +1562,15 @@ export function tryAcquireLinkLock(options?: AcquireLinkLockOptions): AcquireLin
     try {
       const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as Partial<LockPayload>;
       if (parsed.pid === process.pid && typeof parsed.nonce === 'string' && mine.has(parsed.nonce) && !heldNonces.has(nonceKey(lockPath, parsed.nonce))) {
-        removeOrExpire(lockPath);
+        const lostNonce = parsed.nonce;
+        removeOrExpire(lockPath, undefined, () => {
+          try {
+            const p2 = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as Partial<LockPayload>;
+            return p2.pid === process.pid && p2.nonce === lostNonce && !heldNonces.has(nonceKey(lockPath, lostNonce));
+          } catch {
+            return false;
+          }
+        });
       }
     } catch {
       // not ours or gone
@@ -1008,10 +1581,11 @@ export function tryAcquireLinkLock(options?: AcquireLinkLockOptions): AcquireLin
    *  path is taken, was replaced under us before the read-back, or could not
    *  be created just this moment. */
   let waitedOut = false; // set by createLock: the name was refused for a moment and waited out — costs no round
-  const createLock = (nonce: string): AcquireLinkLockResult | undefined => {
+  const createLock = (nonce: string, activeIo: IoWait = io): AcquireLinkLockResult | undefined => {
     let created = false;
     let id: string | undefined;
     let writtenAt = 0;
+    let fallbackHint: AbandonedFallbackHint | undefined;
     try {
       const fd = fs.openSync(lockPath, 'wx', 0o600);
       created = true;
@@ -1025,20 +1599,47 @@ export function tryAcquireLinkLock(options?: AcquireLinkLockOptions): AcquireLin
           createdAt: writtenAt,
           renews: true,
           lease: staleMs,
+          ...(projectRoot ? { projectRoot } : {}),
         };
-        fs.writeFileSync(fd, JSON.stringify(payload), 'utf8');
+        const payloadStr = JSON.stringify(payload);
+        fs.writeFileSync(fd, payloadStr, 'utf8');
+        try {
+          const wst = fs.fstatSync(fd, { bigint: true });
+          fallbackHint = { size: wst.size, mtimeMs: Number(wst.mtimeMs) };
+        } catch {
+          fallbackHint = { size: BigInt(Buffer.byteLength(payloadStr, 'utf8')), mtimeMs: writtenAt };
+        }
+      } catch (writeErr) {
+        // R13-P3-3: if write/fstat fails after open('wx'), truncate & backdate
+        // via the open fd BEFORE closing so even if lstat/unlink fail during
+        // cleanup, no live `renews:true` lock can ever remain on disk.
+        try {
+          fs.ftruncateSync(fd, 0);
+        } catch {
+          // best effort
+        }
+        try {
+          const past = new Date(Date.now() - EXPIRED_MS);
+          fs.futimesSync(fd, past, past);
+        } catch {
+          // best effort
+        }
+        throw writeErr;
       } finally {
         fs.closeSync(fd);
       }
     } catch (err) {
       // Whatever failed after our file was created, it must not stay behind
-      // as a finished-looking lock (round15 P2 #14).
-      if (created) removeAbandonedCreate(lockPath, nonce, id, io);
+      // as a finished-looking lock (round15 P2 #14 / R13-P3-3).
+      if (created) {
+        removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+        lost.add(nonce);
+      }
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'EEXIST') return undefined;
       if (code && TRANSIENT_CODES.has(code)) {
-        if (io.more()) {
-          io.pause();
+        if (activeIo.more()) {
+          activeIo.pause();
           waitedOut = true;
           return undefined;
         }
@@ -1050,7 +1651,17 @@ export function tryAcquireLinkLock(options?: AcquireLinkLockOptions): AcquireLin
     // acquired (two holders). The identity says so; its text stands in where
     // the file system reports none.
     const stillAtName = (): AcquireLinkLockResult | true | undefined => {
-      const now = io.stat(lockPath);
+      let now: fs.BigIntStats | undefined;
+      try {
+        now = activeIo.statOrThrow(lockPath);
+      } catch (err) {
+        // R14-P3-1: persistent lstat refusal is NOT "file vanished" — clean up /
+        // backdate our freshly created lock and report io_error so we never leave
+        // a live renews:true lock blocking other processes.
+        removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+        lost.add(nonce);
+        return refused(err as Error);
+      }
       if (!now || !isRegular(now) || (id !== undefined && fileIdentity(now) !== id)) {
         lost.add(nonce);
         return undefined;
@@ -1058,8 +1669,13 @@ export function tryAcquireLinkLock(options?: AcquireLinkLockOptions): AcquireLin
       if (id === undefined) {
         let mine: LockInfo | undefined;
         try {
-          mine = io.read(lockPath);
+          mine = activeIo.read(lockPath);
         } catch (err) {
+          // R13-P3-3: clean up and track our just-created lock before returning
+          // io_error so an unreadable lock on an ino-less FS does not strand a
+          // live renews:true lock for other processes.
+          removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+          lost.add(nonce);
           return refused(err as Error);
         }
         if (mine?.payload?.pid !== process.pid || mine.payload.nonce !== nonce) {
@@ -1071,7 +1687,7 @@ export function tryAcquireLinkLock(options?: AcquireLinkLockOptions): AcquireLin
       // inside the parked-barrier scan), the lock may already be expired or
       // about to be reclaimed: back off instead of returning an expired hold.
       if (Date.now() - writtenAt >= staleMs / 2) {
-        removeAbandonedCreate(lockPath, nonce, id, io);
+        removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
         lost.add(nonce);
         return undefined;
       }
@@ -1085,51 +1701,68 @@ export function tryAcquireLinkLock(options?: AcquireLinkLockOptions): AcquireLin
     // `lockPath` becomes free. If this open('wx') slipped into the brief
     // window before the placeholder or putBack while a LIVE lock sits parked,
     // back off, restore the live lock, and report held instead of double-holding.
+    // R13-P3-2: fail closed if `readdirSync(dir)` fails with a real error rather
+    // than silently skipping the barrier.
     const prefix = path.basename(lockPath) + PARKED_INFIX;
-    let parkedNames: string[] | undefined;
-    try {
-      parkedNames = fs.readdirSync(dir);
-    } catch {
-      parkedNames = undefined;
+    const dirList = readLockDirEntries(dir, activeIo);
+    if (!dirList.ok) {
+      removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+      lost.add(nonce);
+      return refused(dirList.error);
     }
+    const parkedNames = dirList.names;
     let sawParked = false;
-    if (parkedNames) {
-      for (const name of parkedNames) {
-        if (!name.startsWith(prefix)) continue;
-        sawParked = true;
-        const file = path.join(dir, name);
-        let pInfo: LockInfo | undefined;
-        let unreadable = false;
-        try {
-          pInfo = io.read(file);
-        } catch {
-          unreadable = true;
-        }
-        if (!unreadable && !pInfo) continue; // vanished while checking
-        if (pInfo && ((id !== undefined && pInfo.id === id) || (pInfo.payload?.pid === process.pid && pInfo.payload.nonce === nonce))) {
-          // our own unreturned lock was parked right after we created it
-          drop(file);
-          lost.add(nonce);
-          return undefined;
-        }
-        if (pInfo && (pInfo.marker !== undefined || pInfo.payload === undefined)) continue;
-        const parkedAt = parkedBy(name.slice(prefix.length)).at ?? Date.now();
-        if (unreadable || (pInfo && !rules(pInfo, parkedAt))) {
-          removeAbandonedCreate(lockPath, nonce, id, io);
-          lost.add(nonce);
-          if (pInfo?.payload !== undefined) {
-            creditParkTime(file, pInfo.mtimeMs, parkedAt);
-            linkIntoFreeName(file, lockPath, io);
-          }
-          return heldBy(pInfo);
-        }
+    for (const name of parkedNames) {
+      if (!name.startsWith(prefix)) continue;
+      sawParked = true;
+      const file = path.join(dir, name);
+      let pInfo: LockInfo | undefined;
+      let readErr: Error | undefined;
+      try {
+        pInfo = activeIo.read(file);
+      } catch (err) {
+        readErr = err as Error;
+      }
+      if (readErr) {
+        // R12-P3-2: preserve the actual `io_error`/`symlink` cause instead of
+        // folding an unreadable or non-regular parked entry into ownerless `held`.
+        removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+        lost.add(nonce);
+        return refused(readErr);
+      }
+      if (!pInfo) continue; // vanished while checking
+      if ((id !== undefined && pInfo.id === id) || (pInfo.payload?.pid === process.pid && pInfo.payload.nonce === nonce)) {
+        // our own unreturned lock was parked right after we created it
+        drop(file);
+        lost.add(nonce);
+        return undefined;
+      }
+      if (pInfo.marker !== undefined || pInfo.payload === undefined) continue;
+      const parkedAt = parkedBy(name.slice(prefix.length)).at ?? Date.now();
+      if (!rules(pInfo, parkedAt)) {
+        removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+        lost.add(nonce);
+        creditParkTime(file, pInfo.mtimeMs, parkedAt);
+        linkIntoFreeName(file, lockPath, activeIo);
+        return heldBy(pInfo);
       }
     }
     if (sawParked) {
       const secondCheck = stillAtName();
       if (secondCheck !== true) return secondCheck;
     }
-    return { acquired: true, lockPath, handle: makeHandle(lockPath, nonce, staleMs, id) };
+    // Post-create cross-lock verification (0.4.1 P1-2 / R13-P3-5 / R13-P3-6):
+    // after our lock file is visible on disk, re-probe the opposite lock class
+    // (global <-> per-device, including parked live locks) with a fresh bounded
+    // IoWait so an exhausted main-loop budget never turns a one-shot EBUSY on
+    // the opposite stale lock into an immediate io_error.
+    const postCross = probeCrossLockConflict(makeIoWait());
+    if (postCross) {
+      removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+      lost.add(nonce);
+      return postCross;
+    }
+    return { acquired: true, lockPath, handle: makeHandle(lockPath, nonce, staleMs, id, fallbackHint) };
   };
 
   try {
@@ -1138,9 +1771,14 @@ export function tryAcquireLinkLock(options?: AcquireLinkLockOptions): AcquireLin
     for (;;) {
       if (!afterWait && rounds++ >= MAX_ROUNDS) break;
       afterWait = false;
+      waitedOut = false;
       const made = createLock(crypto.randomBytes(8).toString('hex'));
       if (made) return made;
       if (waitedOut) {
+        // R8-P1-1: reset `waitedOut` on consumption so a subsequent EEXIST
+        // never replays `afterWait = true` into an unbounded spin loop.
+        // Transient waits remain bounded by `io.more()`'s IO_WAIT_MS budget.
+        waitedOut = false;
         afterWait = true;
         continue;
       }
@@ -1208,15 +1846,82 @@ export function tryAcquireLinkLock(options?: AcquireLinkLockOptions): AcquireLin
       takeStaleLock(lockPath, info, rules, io);
     }
 
-    // Rounds exhausted under contention: report who holds it by now — or, if
-    // the name is free by now, take it.
-    let last: LockInfo | undefined;
-    try {
-      last = io.read(lockPath);
-    } catch (err) {
-      return refused(err as Error);
+    // Rounds exhausted under contention: use a fresh local IoWait budget so a
+    // prior transient wait in the main loop never starves the tail to zero
+    // retries (R11-P3-2). Re-check `rules()` before reporting `heldBy` so a
+    // reclaimable stale file or placeholder is retried/reported as `io_error`
+    // rather than stale/ownerless `held` (R11-P3-1 / R10-nit-5).
+    const tailIo = makeIoWait();
+    let tailRetries = 0;
+    for (;;) {
+      let cur: LockInfo | undefined;
+      try {
+        cur = tailIo.read(lockPath);
+      } catch (err) {
+        return refused(err as Error);
+      }
+      if (cur) {
+        if (cur.marker !== undefined) {
+          if (cur.markerPid === process.pid) {
+            // R12-P3-3: clear our own leftover placeholder, verify whether it
+            // actually disappeared before consulting the retry cap, and wait
+            // with `tailIo` on transient unlink refusals instead of tight spins.
+            removePlaceholder(lockPath, { text: cur.marker, id: cur.id });
+            let afterRemove: LockInfo | undefined;
+            try {
+              afterRemove = tailIo.read(lockPath);
+            } catch (err) {
+              return refused(err as Error);
+            }
+            if (!afterRemove) continue;
+            if (tailRetries++ < MAX_ROUNDS) {
+              if (tailIo.more()) tailIo.pause();
+              continue;
+            }
+            return refused(Object.assign(new Error(`lock placeholder could not be cleared: ${lockPath}`), { code: 'EBUSY' }));
+          }
+          if (!rules(cur, Date.now())) return heldBy(cur);
+          if (tailRetries++ < MAX_ROUNDS) {
+            sweepParked(lockPath, rules, tailIo);
+            takeStaleLock(lockPath, cur, rules, tailIo);
+            continue;
+          }
+          return refused(Object.assign(new Error(`stale lock placeholder could not be reclaimed: ${lockPath}`), { code: 'EBUSY' }));
+        }
+        if (!rules(cur, Date.now())) return heldBy(cur);
+        if (tailRetries++ < MAX_ROUNDS) {
+          sweepParked(lockPath, rules, tailIo);
+          takeStaleLock(lockPath, cur, rules, tailIo);
+          continue;
+        }
+        return refused(Object.assign(new Error(`stale lock file could not be reclaimed: ${lockPath}`), { code: 'EBUSY' }));
+      }
+      waitedOut = false;
+      // R12-P3-1: pass the fresh `tailIo` budget into `createLock` so prior
+      // main-loop waits never starve tail open/stat/parked retries.
+      const tail = createLock(crypto.randomBytes(8).toString('hex'), tailIo);
+      if (tail) return tail;
+      if (waitedOut) {
+        waitedOut = false;
+        continue;
+      }
+      let holder: LockInfo | undefined;
+      try {
+        holder = tailIo.read(lockPath);
+      } catch (err) {
+        return refused(err as Error);
+      }
+      if (holder) {
+        if (holder.marker === undefined && !rules(holder, Date.now())) return heldBy(holder);
+        if (tailRetries++ < MAX_ROUNDS) continue;
+        return refused(Object.assign(new Error(`stale lock contention exhausted: ${lockPath}`), { code: 'EBUSY' }));
+      }
+      if (tailRetries++ < MAX_ROUNDS && tailIo.more()) {
+        tailIo.pause();
+        continue;
+      }
+      return refused(Object.assign(new Error(`lock path remained transiently busy after retries: ${lockPath}`), { code: 'EBUSY' }));
     }
-    return last ? heldBy(last) : createLock(crypto.randomBytes(8).toString('hex')) ?? heldBy(undefined);
   } finally {
     forgetParked();
   }
@@ -1227,6 +1932,7 @@ export interface LinkLockProbeResult {
   lockPath: string;
   owner?: string;
   pid?: number;
+  projectRoot?: string;
   reason?: 'held' | 'symlink' | 'io_error';
   error?: string;
 }
@@ -1240,25 +1946,148 @@ export interface LinkLockProbeResult {
  * acquisition itself; a stale or dead holder's lock reads as free, exactly
  * as an acquisition would judge it.
  */
-export function probeLinkLock(options?: { lockPath?: string; staleMs?: number }): LinkLockProbeResult {
-  const lockPath = options?.lockPath ? path.resolve(options.lockPath) : defaultLinkLockPath();
-  const staleMs = leaseMs(options?.staleMs);
+/** Inspect one parked copy (`<baseLockPath>.stale.<suffix>`) without modifying
+ *  anything (R13-P3-1). Returns `held: true` if unreadable/non-regular or if
+ *  the parked payload is still live as of its park timestamp. */
+function probeParkedLockFile(
+  parkedFile: string,
+  baseLockPath: string,
+  parkedSuffix: string,
+  staleMs: number,
+  probeIo: IoWait
+): LinkLockProbeResult {
   const malformedGraceMs = Math.min(MAX_MALFORMED_GRACE_MS, staleMs);
   const hardMaxMs = Math.max(HARD_MAX_AGE_MS, staleMs * 2);
+  let pInfo: LockInfo | undefined;
+  try {
+    pInfo = probeIo.read(parkedFile);
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    return { held: true, lockPath: parkedFile, reason: e.code === 'MRVC_SYMLINK' ? 'symlink' : 'io_error', error: e.message };
+  }
+  if (!pInfo || pInfo.marker !== undefined || pInfo.payload === undefined) {
+    return { held: false, lockPath: baseLockPath };
+  }
+  const parkedAt = parkedBy(parkedSuffix).at ?? Date.now();
+  if (isReclaimable(pInfo, baseLockPath, staleMs, malformedGraceMs, hardMaxMs, parkedAt)) {
+    return { held: false, lockPath: baseLockPath };
+  }
+  return {
+    held: true,
+    lockPath: baseLockPath,
+    owner: pInfo.payload.owner,
+    pid: pInfo.payload.pid,
+    projectRoot: typeof pInfo.payload.projectRoot === 'string' ? pInfo.payload.projectRoot : undefined,
+    reason: 'held',
+  };
+}
+
+/** Check all sibling per-device locks (both live files and parked copies whose
+ *  base file may currently be absent, R13-P3-1 / R13-P3-2 / R13-P3-6) using a
+ *  single shared IoWait and pre-read directory listing. */
+function probeSiblingDeviceLocks(
+  globalPath: string,
+  staleMs: number,
+  probeIo: IoWait,
+  dirEntries: DirEntriesResult,
+  matchesFilter?: (res: LinkLockProbeResult) => boolean
+): LinkLockProbeResult {
+  if (!dirEntries.ok) {
+    return { held: true, lockPath: globalPath, reason: 'io_error', error: dirEntries.error.message };
+  }
+  const dir = path.dirname(globalPath);
+  const { liveRe, parkedRe } = siblingDevicePatterns(globalPath);
+  const accept = (res: LinkLockProbeResult): boolean => (matchesFilter ? matchesFilter(res) : res.held);
+  for (const name of dirEntries.names) {
+    if (!liveRe.test(name)) continue;
+    const devPath = path.join(dir, name);
+    const devRes = probeSingleLinkLock(devPath, staleMs, probeIo, dirEntries);
+    if (accept(devRes)) return devRes;
+  }
+  // R13-P3-1: also inspect parked sibling copies whose base lock file is absent
+  // (e.g. live device lock parked during rename->putBack gap).
+  for (const name of dirEntries.names) {
+    const m = parkedRe.exec(name);
+    if (!m) continue;
+    const baseDevPath = path.join(dir, m[1]);
+    const pRes = probeParkedLockFile(path.join(dir, name), baseDevPath, m[2], staleMs, probeIo);
+    if (accept(pRes)) return pRes;
+  }
+  return { held: false, lockPath: globalPath };
+}
+
+function probeSingleLinkLock(lockPath: string, staleMs: number, io?: IoWait, dirEntries?: DirEntriesResult): LinkLockProbeResult {
+  const malformedGraceMs = Math.min(MAX_MALFORMED_GRACE_MS, staleMs);
+  const hardMaxMs = Math.max(HARD_MAX_AGE_MS, staleMs * 2);
+  // R12-P3-13 / R13-P3-6: retry transient lstat/read refusals within the shared
+  // IoWait before reporting `io_error`.
+  const probeIo = io ?? makeIoWait();
   let info: LockInfo | undefined;
   try {
-    info = readLock(lockPath);
+    info = probeIo.read(lockPath);
   } catch (err) {
     const e = err as NodeJS.ErrnoException;
     return { held: true, lockPath, reason: e.code === 'MRVC_SYMLINK' ? 'symlink' : 'io_error', error: e.message };
   }
-  if (!info) return { held: false, lockPath };
-  if (info.marker !== undefined) {
-    // A reclaimer is at work (or a reclaimer died mid-take): the name is in
-    // flux — held while its planter lives, free once it is gone.
-    const alive = info.markerPid !== undefined && info.markerPid !== process.pid && isPidAlive(info.markerPid);
-    return alive ? { held: true, lockPath, pid: info.markerPid, reason: 'held' } : { held: false, lockPath };
+  if (info) {
+    if (info.marker !== undefined) {
+      // A reclaimer is at work (or a reclaimer died mid-take): the name is in
+      // flux — held while its planter lives, free once it is gone.
+      const alive = info.markerPid !== undefined && info.markerPid !== process.pid && isPidAlive(info.markerPid);
+      if (alive) return { held: true, lockPath, pid: info.markerPid, reason: 'held' };
+    } else if (!isReclaimable(info, lockPath, staleMs, malformedGraceMs, hardMaxMs, Date.now())) {
+      return {
+        held: true,
+        lockPath,
+        owner: info.payload?.owner,
+        pid: info.payload?.pid,
+        projectRoot: typeof info.payload?.projectRoot === 'string' ? info.payload.projectRoot : undefined,
+        reason: 'held',
+      };
+    }
   }
-  if (isReclaimable(info, lockPath, staleMs, malformedGraceMs, hardMaxMs, Date.now())) return { held: false, lockPath };
-  return { held: true, lockPath, owner: info.payload?.owner, pid: info.payload?.pid, reason: 'held' };
+  // R13-P3-1 / R13-P3-2: when `lockPath` itself is absent or reclaimable,
+  // also check parked copies (`<lockPath>.stale.*`) so a parked live lock is
+  // never reported free and a real readdir error fails closed.
+  const dir = path.dirname(lockPath);
+  const entries = dirEntries ?? readLockDirEntries(dir, probeIo);
+  if (!entries.ok) {
+    return { held: true, lockPath, reason: 'io_error', error: entries.error.message };
+  }
+  const prefix = path.basename(lockPath) + PARKED_INFIX;
+  for (const name of entries.names) {
+    if (!name.startsWith(prefix)) continue;
+    const pRes = probeParkedLockFile(path.join(dir, name), lockPath, name.slice(prefix.length), staleMs, probeIo);
+    if (pRes.held) return pRes;
+  }
+  return { held: false, lockPath };
+}
+
+export function probeLinkLock(options?: { lockPath?: string; deviceId?: string; projectRoot?: string; staleMs?: number }): LinkLockProbeResult {
+  const staleMs = leaseMs(options?.staleMs);
+  const filterProject = normalizeLockProjectRoot(options?.projectRoot);
+  // R13-P3-6: share one IoWait across the entire probe (global + all siblings
+  // + parked copies) so total wait never multiplies with sibling count.
+  const probeIo = makeIoWait();
+  const matchesFilter = (res: LinkLockProbeResult): boolean => {
+    if (!res.held) return false;
+    if (!filterProject) return true;
+    // Locks without a recorded projectRoot (legacy builds, utility, or
+    // project-agnostic checks) stay conservative and match every project.
+    if (!res.projectRoot) return true;
+    return normalizeLockProjectRoot(res.projectRoot) === filterProject;
+  };
+  if (options?.lockPath) {
+    const res = probeSingleLinkLock(path.resolve(options.lockPath), staleMs, probeIo);
+    return matchesFilter(res) ? res : { held: false, lockPath: res.lockPath };
+  }
+  const globalPath = defaultLinkLockPath();
+  const dirEntries = readLockDirEntries(path.dirname(globalPath), probeIo);
+  const globalRes = probeSingleLinkLock(globalPath, staleMs, probeIo, dirEntries);
+  if (matchesFilter(globalRes)) return globalRes;
+  if (options?.deviceId?.trim()) {
+    const devRes = probeSingleLinkLock(deviceLinkLockPath(options.deviceId), staleMs, probeIo, dirEntries);
+    return matchesFilter(devRes) ? devRes : { held: false, lockPath: devRes.lockPath };
+  }
+  return probeSiblingDeviceLocks(globalPath, staleMs, probeIo, dirEntries, matchesFilter);
 }

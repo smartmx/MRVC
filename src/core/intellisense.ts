@@ -203,3 +203,14 @@ export function versionAtLeast(v: string, min: number[]): boolean {
   }
   return true;
 }
+
+/**
+ * Serialize a compile_commands array with one compact JSON entry per line:
+ *   [\n  {"directory":...,"file":...,"arguments":[...]},\n  ...\n]\n
+ * Keeps file size and cpptools parse cost virtually identical to single-line
+ * JSON while avoiding giant single-line files when opened or searched in VS Code.
+ */
+export function serializeCompileDb(entries: readonly CompileCommandEntry[]): string {
+  if (entries.length === 0) return '[]\n';
+  return '[\n' + entries.map((e) => '  ' + JSON.stringify(e)).join(',\n') + '\n]\n';
+}

@@ -22,6 +22,7 @@ import * as vscode from 'vscode';
 import { ProjectStore, selectMrsInstall } from './projects';
 import { sdiPrintfStatus } from '../core/sdiState';
 import { powerOutputRail } from '../core/powerState';
+import { isMultiLinkEffective, readWchLinkBinding } from '../core/wlinkDevices';
 import { t } from '../core/i18n';
 
 interface InfoRow extends vscode.TreeItem {}
@@ -62,6 +63,43 @@ export class InfoTreeProvider implements vscode.TreeDataProvider<InfoRow> {
     projectRow.description = t('infoProjectCat');
     projectRow.iconPath = new vscode.ThemeIcon('folder-active');
     rows.push(projectRow);
+
+    // 2b. Multi-WCH-Link binding row (0.4.1): always shown when multiDevice is
+    // enabled, and also surfaced with an inactive hint when multiDevice is off
+    // but the active project has a saved binding (P3-2).
+    const cfg = vscode.workspace.getConfiguration('mrvc');
+    const multiEnabled = cfg.get<boolean>('wchlink.multiDevice', false);
+    const savedBinding = project ? readWchLinkBinding(project.root) : null;
+    if (multiEnabled) {
+      const gate = isMultiLinkEffective(true, install);
+      if (!gate.enabled) {
+        const linkRow = new vscode.TreeItem(t('infoWchLinkRequiresMrs'), vscode.TreeItemCollapsibleState.None);
+        linkRow.description = t('infoWchLinkCat');
+        linkRow.iconPath = new vscode.ThemeIcon('warning');
+        linkRow.tooltip = t('infoWchLinkTooltipRequiresMrs');
+        linkRow.command = { command: 'mrvc.openSettings', title: t('infoOpenSettings') };
+        rows.push(linkRow);
+      } else {
+        const defaultDev = cfg.get<string>('wchlink.defaultDevice', '').trim();
+        const linkLabel = savedBinding?.label || savedBinding?.deviceId || defaultDev || t('infoWchLinkAuto');
+        const linkRow = new vscode.TreeItem(linkLabel, vscode.TreeItemCollapsibleState.None);
+        linkRow.description = t('infoWchLinkCat');
+        linkRow.iconPath = new vscode.ThemeIcon('plug');
+        linkRow.tooltip = `${t('infoWchLinkTooltip')}${savedBinding ? '\n' + savedBinding.deviceId : ''}`;
+        if (project) {
+          linkRow.command = { command: 'mrvc.selectWchLink', title: t('infoWchLinkSelect'), arguments: [{ project }] };
+        }
+        rows.push(linkRow);
+      }
+    } else if (savedBinding && project) {
+      const linkLabel = `${savedBinding.label || savedBinding.deviceId} ${t('infoWchLinkMultiOffTag')}`;
+      const linkRow = new vscode.TreeItem(linkLabel, vscode.TreeItemCollapsibleState.None);
+      linkRow.description = t('infoWchLinkCat');
+      linkRow.iconPath = new vscode.ThemeIcon('plug');
+      linkRow.tooltip = `${t('infoWchLinkTooltipMultiOff')}\n${savedBinding.deviceId}`;
+      linkRow.command = { command: 'mrvc.selectWchLink', title: t('infoWchLinkSelect'), arguments: [{ project }] };
+      rows.push(linkRow);
+    }
 
     // 3. SDI Printf: NOT a hardware read-back — WCH's CommunicationLib only
     // exposes the SET command (McuCompiler_SetSDIPrn), with no getter. The

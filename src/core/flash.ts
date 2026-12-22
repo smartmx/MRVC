@@ -8,6 +8,8 @@ import { encodeArtifact } from './platformEncoding';
 import { isOutsideRelPath } from './macros';
 
 export const ADDRESS_RE = /^0x[0-9a-fA-F]{1,8}$/;
+/** safe OpenOCD `adapter serial <serial>` token (no whitespace or Tcl metacharacters) */
+export const ADAPTER_SERIAL_RE = /^[A-Za-z0-9_.:-]+$/;
 
 /**
  * Display/apply form of a resolved download target for the Download Settings
@@ -144,6 +146,31 @@ export interface FlashOptions {
    * de-energising). Both rails share one power state (fork-verified); only
    * the actually-fed rail is commanded, mirroring wch-vscode's flow. */
   powerOn?: PowerVoltage;
+  /** POSIX OpenOCD multi-WCH-Link selection (`-c "adapter serial <serial>"`,
+   *  0.4.1). Passed on argv rather than inside mrvc_flash.cfg so the script
+   *  body and its receipt scriptSha stay independent of transport flags. */
+  adapterSerial?: string;
+  /** Optional per-invocation filename tag (`mrvc_flash.<tag>.cfg`, 0.4.1 R3-P3-1):
+   *  keeps concurrent cross-process flashes of the same project to distinct
+   *  probes from truncating or overwriting each other's script while keeping
+   *  the script text (and therefore receipt `scriptSha`) byte-for-byte identical. */
+  scriptTag?: string;
+}
+
+const SCRIPT_TAG_RE = /^[A-Za-z0-9_-]{1,48}$/;
+
+/** Generate a per-invocation script tag safe for `<buildDir>/mrvc_flash.<tag>.cfg`. */
+export function freshFlashScriptTag(): string {
+  return `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** Best-effort cleanup of a tagged per-invocation OpenOCD script after OpenOCD exits. */
+export function cleanupFlashScript(scriptPath: string): void {
+  try {
+    fs.rmSync(scriptPath, { force: true });
+  } catch {
+    // ignore cleanup failure (e.g. transient AV lock)
+  }
 }
 
 /** the WCH-Link's two selectable target-rail voltages (pow3v3 / pow5v) */
@@ -182,39 +209,27 @@ export interface FlashPlan {
   args: string[];
 }
 
+export interface BuiltFlashPlan extends FlashPlan {
+  /** Generated OpenOCD Tcl script content (LF-terminated, unencoded UTF-8 text). */
+  scriptText: string;
+}
+
 /**
- * Build (and write) the OpenOCD flash script; returns the argv to run.
- * The script is loaded after the board cfg so `wlink_set_address` overrides
- * the cfg's default (CH58x boots at 0x00000000, CH32V3xx/CH32H417 at
- * 0x08000000 — the address comes from the project's .template or chip
- * inference).
- *
- * The address must reach OpenOCD TWICE (WCH driver semantics, verified
- * against the 2026-07 openocd snapshot): `wlink_set_address` becomes the
- * flash BANK base (ch32vx_probe sets bank->base = wlink_address), while
- * `program <file> <offset>` passes it as write_image's offset — WCH hex
- * images link at 0x00000000, so without the offset the image sections
- * fall outside a non-zero bank ("no flash bank found for address
- * 0x00000000") and NOTHING is written.
- *
- * For hex firmware the offset is the address MINUS the hex's own base
- * address (write_image adds the offset to the image's record addresses):
- * base 0 keeps the full address as the offset, a hex already linked at the
- * physical base (non-zero ORIGIN linker script) gets offset 0 instead of
- * being shifted out of the bank. Bin firmware has no addresses — the full
- * address is the offset.
- *
- * WCH driver semantics make the download address pure OpenOCD lookup
- * bookkeeping: the probe programs at chipiaddr + (target - bank->base), so
- * with the offset compensation the physical placement is chipiaddr + R -
- * hexBase regardless of the address. When the hex is linked ABOVE the
- * configured address (A < hexBase — e.g. a 0x08000000 ORIGIN ld in a
- * 0-addressed project, both run fine on the aliased chip), the bank window
- * is simply moved up onto the image instead of failing the lookup.
+ * Pure (side-effect-free) flash plan builder: validates all inputs and the
+ * firmware file (readable, non-empty, valid Intel HEX) and builds the OpenOCD
+ * script text + argv WITHOUT touching disk (0.4.1 R2-P2-2). Callers that need
+ * to verify a receipt fingerprint BEFORE acquiring a hardware lock call this,
+ * and only call `prepareFlash` once the gate passes and locks are held.
  */
-export function prepareFlash(opts: FlashOptions): FlashPlan {
+export function buildFlashPlan(opts: FlashOptions): BuiltFlashPlan {
   if (!ADDRESS_RE.test(opts.address)) {
     throw new Error(`Invalid flash address "${opts.address}" (expected form 0x00000000)`);
+  }
+  if (opts.adapterSerial !== undefined && !ADAPTER_SERIAL_RE.test(opts.adapterSerial)) {
+    throw new Error(`Invalid adapter serial "${opts.adapterSerial}"`);
+  }
+  if (opts.scriptTag !== undefined && !SCRIPT_TAG_RE.test(opts.scriptTag)) {
+    throw new Error(`Invalid flash script tag "${opts.scriptTag}"`);
   }
   // (review round7) pure input validation comes BEFORE the firmware gate — a
   // line break in the path must produce the H2 refusal, not an incidental
@@ -324,7 +339,24 @@ export function prepareFlash(opts: FlashOptions): FlashPlan {
     steps.push(prog.join(' '));
   }
 
-  const scriptPath = path.join(opts.buildDir, 'mrvc_flash.cfg');
+  const scriptFile = opts.scriptTag ? `mrvc_flash.${opts.scriptTag}.cfg` : 'mrvc_flash.cfg';
+  const scriptPath = path.join(opts.buildDir, scriptFile);
+  const scriptText = steps.join('\n') + '\n';
+  // NO -l here (see openocdLogArgs): the main download keeps its terminal
+  // progress; the internal passes (enable / power) carry their own logs.
+  const args = ['-f', opts.boardCfg];
+  if (opts.adapterSerial) args.push('-c', `adapter serial ${opts.adapterSerial}`);
+  args.push('-f', scriptPath);
+  return { scriptPath, args, scriptText };
+}
+
+/**
+ * Build AND write the OpenOCD flash script to `<buildDir>/mrvc_flash.cfg`
+ * (or `<buildDir>/mrvc_flash.<scriptTag>.cfg` when `scriptTag` is set);
+ * returns the scriptPath, argv, and exact scriptText that was written.
+ */
+export function prepareFlash(opts: FlashOptions): BuiltFlashPlan {
+  const built = buildFlashPlan(opts);
   // 0.1.6 及更早版本写的是 mrs2_flash.cfg —— 顺手清掉旧名残留。尽力而为：
   // 文件被杀软/索引器瞬时锁住时删除会抛 EPERM/EBUSY，清理失败不该中止下载
   try {
@@ -332,13 +364,11 @@ export function prepareFlash(opts: FlashOptions): FlashPlan {
   } catch {
     // keep going — the stale file is harmless
   }
-  fs.mkdirSync(path.dirname(scriptPath), { recursive: true });
+  fs.mkdirSync(path.dirname(built.scriptPath), { recursive: true });
   // same ANSI-codepage reasoning as the makefiles (makefile.ts): OpenOCD's
   // Jim Tcl reads these bytes on the system code page — a UTF-8 firmware
   // path with Chinese characters would not open. ASCII content is
   // byte-identical in GBK.
-  fs.writeFileSync(scriptPath, encodeArtifact(steps.join('\n') + '\n'));
-  // NO -l here (see openocdLogArgs): the main download keeps its terminal
-  // progress; the internal passes (enable / power) carry their own logs.
-  return { scriptPath, args: ['-f', opts.boardCfg, '-f', scriptPath] };
+  fs.writeFileSync(built.scriptPath, encodeArtifact(built.scriptText));
+  return built;
 }

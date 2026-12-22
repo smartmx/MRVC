@@ -1,4 +1,4 @@
-# MRVC MCP 服务器（`mrvc-mcp`，V0.4.0 二十九个工具）
+# MRVC MCP 服务器（`mrvc-mcp`，V0.4.1 三十一个工具）
 
 当 AI 客户端通过 stdio 挂载了 `mrvc-mcp`（由 MRVC 扩展导出的独立 MCP 服务器，零 `vscode` 依赖）时，**优先使用 `mrvc_*` MCP 工具**完成工程发现、读写、构建、分析、导出与硬件烧录控制——无需手改 `.cproject`/`.project` XML 或手拼命令行。
 
@@ -8,7 +8,7 @@
 
 ```
 <导出位置>/mrvc-mcp/
-├── mcp-server.js          # 独立 stdio JSON-RPC MCP 服务器（29 工具）
+├── mcp-server.js          # 独立 stdio JSON-RPC MCP 服务器（31 工具）
 ├── package.json           # 导出标记（name=mrvc-mcp-server、version、mrvc.installPaths、mrsVersion）
 ├── README.md              # 客户端配置说明与环境变量指南
 ├── mrvc-skills/           # 随导出的同名 Skill 包（可直接复制/链接到 AI 客户端 skills 目录）
@@ -34,12 +34,12 @@ MCP 客户端（Claude Code / ZCode / OpenCode / Cursor 等）标准配置：
 其余可选环境变量：
 - `MRVC_MCP_DEFAULT_ROOT`：`mrvc_discover_projects` 默认扫描根目录（缺省为服务器工作目录）。
 - `MRVC_MCP_BUILD_TIMEOUT_SEC`：单次 `make` 构建超时秒数（默认 `600`）。
-- `MRVC_LINK_LOCK_PATH`：覆盖跨进程 WCH-Link 咨询锁文件路径（缺省为 `~/.mrvc/link-op.lock`，与 VS Code 扩展下载/掉电复位/属性页硬件操作/WCH-LinkUtility 及 MCP 的 4 个硬件工具共享互斥；构建/清理/重构类 MCP 工具走进程内串行互斥，并只读探测跨进程链路锁以避开进行中的烧录/复位，WCH-LinkUtility 会话豁免）。
+- `MRVC_LINK_LOCK_PATH`：覆盖跨进程 WCH-Link 咨询锁文件路径（缺省为 `~/.mrvc/link-op.lock`，多 WCH-Link 模式下按 `deviceId` 派生 `~/.mrvc/link-op-<hash>.lock` 并与全局锁双向互斥，与 VS Code 扩展下载/批量下载/掉电复位/属性页硬件操作/WCH-LinkUtility 及 MCP 的 5 个硬件工具共享互斥；构建/清理/重构类 MCP 工具走进程内串行互斥，并按目标工程 `projectRoot` 只读探测跨进程链路锁以避开针对同一工程进行中的烧录/复位，不影响无关工程，WCH-LinkUtility 会话豁免）。
 - 导出目录下的 `package.json` 会记录 `mrvc.skillFiles`，重新导出在目标真实路径的 `.mrvc-export.lock`（30 分钟租期并显式续租）下按 `payload → prune → marker → README` 顺序执行，并在锁内复核 foreign/降级确认；单次删除失败会保留旧标记供下次重试，升级自无记录旧导出时保守保留原有文件并提示手动检查。
 
-## 二十九个工具清单（按工作流分组）
+## 三十一个工具清单（按工作流分组）
 
-### 1. 工程发现与只读检查（11 个，严格零写入）
+### 1. 工程发现与只读检查（12 个，严格零写入）
 
 | 工具 | 用途 |
 |---|---|
@@ -53,7 +53,8 @@ MCP 客户端（Claude Code / ZCode / OpenCode / Cursor 等）标准配置：
 | `mrvc_get_build_log` | 读取最近一次扩展构建记录（`buildContentRecord.txt` 位置，无记录时结构化返回） |
 | `mrvc_stack_usage` | 解析活动配置输出目录下的 `.su` 文件，统计函数自用栈总量、动态帧函数及 Top N |
 | `mrvc_call_analysis` | 解析 `-fdump-rtl-expand` 转储（兼容 `.cpp/.cc/.Cxx` 等全部后缀变体），跨 TU 去重并按函数头还原 C++ 成员函数/转换运算符限定名，输出 `caller → callee` 调用边表 |
-| `mrvc_check_wchlink_firmware` | 只读探测已连接 WCH-Link 固件版本与期望版本（`wchlink.wcfg`），`upgrade-needed` 时附 WCH-LinkUtility 升级指引 |
+| `mrvc_check_wchlink_firmware` | 只读探测已连接 WCH-Link 固件版本与期望版本（`wchlink.wcfg`），`upgrade-needed` 时附 WCH-LinkUtility 升级指引；可选 `deviceId`/`multiDevice`/`root` 支持多设备路由（需完整 MRS IDE 安装） |
+| `mrvc_list_wchlinks` | 只读列出已连接 WCH-Link：`count`/`devices` 为可用 RV 模式（`1a86:8010`）探针的 `deviceId`（稳定 `sn:<SERIAL>` / `loc:<LOCATION>`，无稳定标识时回退临时不可持久化的 `idx:<n>`）、下标、配对串口与可选工程绑定（`.vscode/mrvc/wchlink-target.json`），`dapCount`/`dapDevices`/`hint` 独立报告处于 DAP 模式（`1a86:8012`；恰好 1 台非 CH549 探针且 `CommunicationLib` 可用时可在扩展 **Select WCH-Link Debugger** / 下载提示中一键原生切回 RV 模式，≥ 2 台请先断开其他 DAP 探针或使用 MounRiver Studio，CH549 需在 MounRiver Studio 刷写固件）的探针；需完整 MounRiver Studio IDE 安装（纯工具链拒绝枚举并返回 `ok: false, multiLinkSupported: false, reason: "requires-ide", count: 0, devices: []`） |
 
 ### 2. 受保护的工程写工具（9 个，均走备份+重解析回滚壳）
 
@@ -83,18 +84,19 @@ MCP 客户端（Claude Code / ZCode / OpenCode / Cursor 等）标准配置：
 | `mrvc_compile_file` | 生成 makefile 后按磁盘逐段规范化逻辑路径大小写（链接段用链接键名），直接无 shell `spawn` make 单个 `<logicDir>/<base>.o` 目标（传未加引号的原始 `objTarget`，不翻倍 `%`）；自动拒绝非编译后缀、输出目录内路径、已排除文件、纯 C 工程里的 C++ 文件及陈旧链接工程 |
 | `mrvc_delete_output` | 删除输出目录（`scope`: `active`/`all`，`keepImages: true/false`）。基于构建模型 + `.vscode/mrvc/output-history.json`（SHA-256 核验；MRVC 自身辅助文件 `*.expand` 与旧电源日志纳入归属），保留 `USER_OBJS` / 外部修改产物并在 `survivors` 回列；`scope:"active"` 会按真实物理路径（fail-closed）合并同一输出目录下所有配置的镜像保留名单与归属 target |
 | `mrvc_export_cmake` | 生成 `CMakeLists.txt`（已存在时需传 `overwrite: true`）；C++ 工程使用 C++ 链接选项，纳入 `USER_OBJS` 与 WCH 辅助库，`-T`/`-L`/`-Wl,-Map` 映射进导出树相对路径，跨盘链接导出为 `Shared/...`，全部写入值拒绝反引号 |
-| `mrvc_generate_intellisense_db` | 生成 `.vscode/compile_commands.json`（包含已排除文件以便编辑器跳转）；先经 `resolveContainedMetaDir` / `assertContainedMetaFile` 校验 `.vscode` 非符号链接/junction 且路径受限于工程根内，再原子 `.tmp` + `rename` 写盘 |
+| `mrvc_generate_intellisense_db` | 生成 `.vscode/compile_commands.json`（包含已排除文件以便编辑器跳转，每条编译记录一行紧凑 JSON 格式）；先经 `resolveContainedMetaDir` / `assertContainedMetaFile` 校验 `.vscode` 非符号链接/junction 且路径受限于工程根内，再原子 `.tmp` + `rename` 写盘 |
 
-### 5. 硬件操作与强安全门禁（3 个）
+### 5. 硬件操作与强安全门禁（4 个）
 
 | 工具 | 门禁条件 |
 |---|---|
-| `mrvc_flash` | 必须存在本机由扩展**手动下载成功**后写入的 `.vscode/mrvc/flash-verified.json`，且 `.template` SHA-256 与整套 FlashPlan 指纹（固件路径/地址/verify/reset/eraseAll/banks/board cfg 路径与内容哈希/openocd 路径/powerOn 轨）**逐字段一致**（烧录脚本哈希对转小写后的脚本内容计算、Windows 上路径比较不区分大小写——工程 `root` 用另一种盘符/目录大小写拼写不算偏离；脚本含大写或扩展/导出 MCP 副本版本不一致时需在扩展里重新手动下载一次并重新导出 MCP 副本；允许重新编译同路径固件，改动参数未重新手动下载即拒绝，回列期望指纹并点名不一致的字段）。没有有效凭据（缺失、失效、旧格式或参数不一致）时返回 `needsUserConfirmation`（附 `unverified` 原因与本次参数摘要）：**先问用户**选「在扩展里手动下载一次生成凭据」还是「强制烧录」；只有用户明确选择强制后才带 `force: true` 重调——强制烧录成功即写入凭据（之后同参数不再提示），失败不写；凭据有效且一致时 `force` 无效果 |
-| `mrvc_power_off_reset` | 使用独立凭据 `.vscode/mrvc/power-verified.json`（需先在扩展手动执行过 Power-Off Reset），严格校验电压（仅 `3v3`/`5v`）及延时/board cfg/openocd 指纹；电源日志写至 `.vscode/mrvc/power/`；OFF 阶段失败或取消时尽力恢复 ON；普通 WCH-Link 拒绝（仅 LinkE/DAPLink/LinkW） |
-| `mrvc_set_power_output` | 立即切换电源轨（off → 延时 → on，不做会话状态锁存）；严格校验电压（仅 `3v3`/`5v`），同样绑定 `power-verified.json` 与支持电源控制的 Link 型号门禁，OFF 失败/取消时尽力恢复 ON |
+| `mrvc_flash` | 必须存在本机由扩展**手动下载成功**后写入的 `.vscode/mrvc/flash-verified.json`，且 `.template` SHA-256 与整套 FlashPlan 指纹（固件路径/地址/verify/reset/eraseAll/banks/board cfg 路径与内容哈希/openocd 路径/powerOn 轨/多设备模式下的稳定 `deviceId`）**逐字段一致**（烧录脚本哈希对转小写后的脚本内容计算、Windows 上路径比较不区分大小写——工程 `root` 用另一种盘符/目录大小写拼写不算偏离；脚本含大写或扩展/导出 MCP 副本版本不一致时需在扩展里重新手动下载一次并重新导出 MCP 副本；允许重新编译同路径固件，改动参数未重新手动下载即拒绝，回列期望指纹并点名不一致的字段）。没有有效凭据（缺失、失效、旧格式或参数不一致）时返回 `needsUserConfirmation`（附 `unverified` 原因与本次参数摘要，含多设备 `deviceId` 提示）：**先问用户**选「在扩展里手动下载一次生成凭据」还是「强制烧录」；只有用户明确选择强制后才带 `force: true` 重调——强制烧录成功即写入凭据（若存在已有 `deviceId` 绑定凭据，多设备异探针或 legacy 强制烧录会保留原凭据并在 `note` 说明），失败不写；凭据有效且一致时 `force` 无效果；`.template` 过期（`stale`）后强制重试仍保留同机有效凭据的 `linkMode`/`deviceId` 路由信息。可选 `deviceId`（支持 `sn:`/`loc:` 与 `1a86:8010:<SERIAL>`，DAP 模式探针需先切换为 RV 模式）与 `multiDevice` 启用多 WCH-Link 路由（需完整 MRS IDE 安装，按 `deviceId` 持独立锁并支持跨设备并发；拒绝同时传 `deviceId` 与 `multiDevice: false`，两者传错类型（非字符串 / 非布尔）返回 `reason: "invalid-args"`；纯工具链无显式多设备参数或凭据 `linkMode: "legacy"` 时回退单设备模式，`linkMode: "multi"` 无 `deviceId` 凭据走枚举路由；传入 `multiDevice: false` 可显式强制单设备模式；存在活跃 RV 探针时解析错误不输出 DAP 提示，传统单设备调用失败且无可用 RV 探针时尽力补报 DAP 模式提示） |
+| `mrvc_flash_all_wchlinks` | 依次将工程固件批量烧录到当前**全部已连接的 RV 模式（`1a86:8010`）WCH-Link**（自动跳过 DAP 模式 `1a86:8012` 探针，结束后在响应中返回 `dapSkipped`/`dapDevices` 与跳过提示；需完整 MounRiver Studio IDE 安装，纯工具链拒绝并返回 `reason: "requires-ide"`）。沿用 `mrvc_flash` 的 `flash-verified.json` 凭据门禁与 `force: true` 用户确认流程，但指纹比对时**豁免 `deviceId`**（因批量烧录本身面向所有在线 RV 设备）。执行期间为每台设备独立获取/释放按 `deviceId` 隔离的锁，单台失败或锁忙记录错误后**继续烧录下一台**，仅在客户端取消（`notifications/cancelled`）时将正在烧录而被中断的设备记为 `cancelled`（`cancelledCount`），尚未开始的剩余设备记为 `skipped`；返回逐设备 `results[]` 与 `total/succeeded/failed/cancelledCount/skipped/dapSkipped/cancelled` 汇总，且**绝不改写**工程的 `wchlink-target.json` 绑定 |
+| `mrvc_power_off_reset` | 使用独立凭据 `.vscode/mrvc/power-verified.json`（需先在扩展手动执行过 Power-Off Reset），严格校验电压（仅 `3v3`/`5v`）及延时/board cfg/openocd/多设备 `deviceId` 指纹；电源日志写至 `.vscode/mrvc/power/`；OFF 阶段失败或取消时尽力恢复 ON（客户端取消的响应带 `powerRestored`，说明目标是否已重新上电）；普通 WCH-Link 拒绝（仅 LinkE/DAPLink/LinkW）；可选 `deviceId`/`multiDevice` 路由（需完整 MRS IDE 安装，支持凭据 `linkMode: "legacy"` 回退与 `linkMode: "multi"` 枚举路由） |
+| `mrvc_set_power_output` | 立即切换电源轨（off → 延时 → on，不做会话状态锁存）；严格校验电压（仅 `3v3`/`5v`），同样绑定 `power-verified.json` 与支持电源控制的 Link 型号门禁，OFF 失败/取消时尽力恢复 ON（取消响应带 `powerRestored`）；可选 `deviceId`/`multiDevice` 路由（需完整 MRS IDE 安装，支持凭据 `linkMode: "legacy"` 回退与 `linkMode: "multi"` 枚举路由） |
 
 ## 安全与并发契约要点
 
 - **写保护壳（`withBackup`）**：所有 9 个写工具在修改前将触及的 `.cproject`/`.project`/`<name>.wvproj`/`.template`/`*.launch` 备份至 `.vscode/mrvc/mcp-backup/<stamp>/`（戳含毫秒与序号防同秒碰撞），写后重新解析 `.cproject`/`.template`，任何校验失败自动恢复原文件。新建工程的 `mrvc_create_project` 不走该壳——它只新建目录、从不修改既有工程。
-- **`.gitignore` fail-closed**：所有 `.vscode/mrvc/` 元数据写盘（`flash-verified.json`、`power-verified.json`、`output-history.json`）都通过跨进程历史锁先确认同目录 `.gitignore` 已包含对应忽略规则；若 `.gitignore` 为链接/目录或写入确认失败，则拒绝写盘并保证旧文件与临时文件不残留。
-- **协议、互斥与取消清理**：仅对带 `id` 的 JSON-RPC 请求应答，`initialize` 固定应答受支持协议版本；构建与硬件工具共用进程内互斥锁并支持 `notifications/cancelled` 取消（通过 `AsyncLocalStorage` 传递取消信号并终止子进程树；Windows 超时与取消调用 `taskkill /PID /T /F` 清理整棵进程树，Linux/macOS 杀进程组）。
+- **`.gitignore` fail-closed**：所有 `.vscode/mrvc/` 元数据写盘（`flash-verified.json`、`power-verified.json`、`output-history.json`、`wchlink-target.json`）都通过跨进程锁先确认同目录 `.gitignore` 已包含对应忽略规则；若 `.gitignore` 为链接/目录或写入确认失败，则拒绝写盘并保证旧文件与临时文件不残留。
+- **协议、互斥与取消清理**：仅对带 `id` 的 JSON-RPC 请求应答，`initialize` 固定应答受支持协议版本；构建与传统单设备硬件工具共用进程内串行互斥锁，多 WCH-Link 调用（含 `mrvc_flash_all_wchlinks`）绕过进程内单串行链、改由按 `deviceId` 隔离的跨进程锁实现不同设备并发；支持 `notifications/cancelled` 取消（通过 `AsyncLocalStorage` 传递取消信号并终止子进程树；Windows 超时与取消调用 `taskkill /PID /T /F` 清理整棵进程树，Linux/macOS 杀进程组）。

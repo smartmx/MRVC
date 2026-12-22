@@ -141,6 +141,54 @@ try {
   const emptyView = new InfoTreeProvider({ active: undefined });
   rows = emptyView.getChildren();
   check('info: without a project the reset row is a bare dash', rows[4].label === '—' && !rows[4].command);
+
+  // 7. 0.4.1 R8-nit-2: WCH-Link row states (multi on/off, requires-ide, bound project)
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { writeWchLinkBinding } = require('../out/core/wlinkDevices.js');
+  const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-info-wlink-'));
+  try {
+    const boundStore = { active: { projectName: 'DemoBound', root: tmpProj, cproject: {} } };
+    const boundView = new InfoTreeProvider(boundStore);
+    // 7a. multiDevice=true + full IDE + unbound -> shows WCH-Link row with Auto (unbound) & mrvc.selectWchLink
+    settings = { 'wchlink.multiDevice': true };
+    rows = boundView.getChildren();
+    const wRowAuto = rows.find((r) => r.description === 'WCH-Link');
+    check(
+      'info: multiDevice=true + IDE shows WCH-Link row (Auto/unbound, clickable selectWchLink)',
+      rows.length === 6 && Boolean(wRowAuto) && /Auto/i.test(String(wRowAuto.label)) && wRowAuto.command?.command === 'mrvc.selectWchLink'
+    );
+    // 7b. multiDevice=true + standalone toolchain -> shows Requires MounRiver IDE
+    const origSelect = projectsStub.selectMrsInstall;
+    projectsStub.selectMrsInstall = () => ({ install: { label: 'Standalone', kind: 'toolchain', root: 'C:/TC', toolchains: [] }, pinnedFellBack: undefined });
+    rows = boundView.getChildren();
+    const wRowReqIde = rows.find((r) => r.description === 'WCH-Link');
+    check(
+      'info: multiDevice=true + standalone toolchain shows Requires MounRiver IDE warning row',
+      Boolean(wRowReqIde) && /Requires MounRiver IDE/i.test(String(wRowReqIde.label)) && wRowReqIde.iconPath.id === 'warning'
+    );
+    projectsStub.selectMrsInstall = origSelect;
+    // 7c. bound project with multiDevice=true -> shows bound label; with multiDevice=false -> shows (multi-device off)
+    writeWchLinkBinding(tmpProj, { deviceId: 'sn:INFO_LINK1', label: '#0 WCH-Link [SN:INFO_LINK1]' });
+    settings = { 'wchlink.multiDevice': true };
+    rows = boundView.getChildren();
+    const wRowBoundOn = rows.find((r) => r.description === 'WCH-Link');
+    settings = { 'wchlink.multiDevice': false };
+    rows = boundView.getChildren();
+    const wRowBoundOff = rows.find((r) => r.description === 'WCH-Link');
+    check(
+      'info: bound project displays bound label (multi on) and multi-device-off tag (multi off)',
+      Boolean(wRowBoundOn) &&
+        String(wRowBoundOn.label).includes('INFO_LINK1') &&
+        Boolean(wRowBoundOff) &&
+        String(wRowBoundOff.label).includes('INFO_LINK1') &&
+        /multi-device off/i.test(String(wRowBoundOff.label))
+    );
+    settings = {};
+  } finally {
+    fs.rmSync(tmpProj, { recursive: true, force: true });
+  }
 } finally {
   Module._load = originalLoad;
 }

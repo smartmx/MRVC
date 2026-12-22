@@ -1,6 +1,6 @@
 ---
 name: mrvc-skills
-description: MRS2/MRS3（MounRiver Studio 2/3）与 MRVC（VSCode 扩展 + mrvc-mcp 29 工具）工程操作技能：凡涉及 MRS2、MRS3、MRVC、mrvc-mcp、MounRiver Studio 2/3、.wvproj/.wvsln/.cproject/.template/.project/.launch、CH32/CH56x/CH57x/CH58x/CH59x、WCH-Link、EVT 例程、riscv-none-embed/riscv-wch-elf 工具链、OpenOCD 烧录、读保护、QingKe RISC-V 汇编、Eclipse CDT 单片机工程的发现/解析/配置/编译/烧录/排错，一律先读本 skill。
+description: MRS2/MRS3（MounRiver Studio 2/3）与 MRVC（VSCode 扩展 + mrvc-mcp 31 工具）工程操作技能：凡涉及 MRS2、MRS3、MRVC、mrvc-mcp、MounRiver Studio 2/3、.wvproj/.wvsln/.cproject/.template/.project/.launch、CH32/CH56x/CH57x/CH58x/CH59x、WCH-Link、EVT 例程、riscv-none-embed/riscv-wch-elf 工具链、OpenOCD 烧录、读保护、QingKe RISC-V 汇编、Eclipse CDT 单片机工程的发现/解析/配置/编译/烧录/排错，一律先读本 skill。
 ---
 
 # MRS2/MRS3 与 MRVC 单片机工程操作（`mrvc-skills`）
@@ -14,7 +14,7 @@ Linux `linux`、macOS `darwin`；mac 在 `.app/Contents/Resources/app/resources/
 
 ## 工作路径选择（MCP 优先，无 MCP 回退）
 
-1. **已接入 `mrvc-mcp` 时（推荐）**：直接读取 `references/mrvc-mcp.md`，优先调用 `mrvc_*` 29 个 MCP 工具（自带备份回滚壳、CDT XML 校验、防误删输出历史、`PARENT-N` 链接管理与硬件指纹门禁），避免手工改 XML 或绕过门禁脚本。
+1. **已接入 `mrvc-mcp` 时（推荐）**：直接读取 `references/mrvc-mcp.md`，优先调用 `mrvc_*` 31 个 MCP 工具（自带备份回滚壳、CDT XML 校验、防误删输出历史、`PARENT-N` 链接管理与硬件指纹门禁），避免手工改 XML 或绕过门禁脚本。
 2. **未接入 MCP 的纯 CLI / 文档环境**：以本 skill 的 `references/*.md` + `scripts/mrs2.py` 为准直接读取工程并调用本机安装目录里的原版 gcc / make / OpenOCD。
    `scripts/mrs2.py` 只做轻量辅助（安装定位、工程发现、配置摘要、芯片库查询、solution 解析、路径字符可构建性警告），**刻意不做编译/烧录执行器**：完整 CDT 构建与烧录引擎由 MounRiver IDE 与 MRVC（github.com/smartmx/MRVC）维护。
 
@@ -62,7 +62,7 @@ Linux `linux`、macOS `darwin`；mac 在 `.app/Contents/Resources/app/resources/
 | **编译一个工程** | 优先 `mrvc_build` / `mrvc_compile_file`；无 MCP 时读 `references/build.md` 复用 obj/ makefile 或组装 gcc |
 | **烧录 / 调试 / 读保护** | 有 MCP 时遵循 `references/mrvc-mcp.md` 硬件凭据门禁（无有效凭据时工具返回「需要用户确认」——先问用户选手动下载生成凭据还是强制烧录，未经用户明确同意不要传 `force: true`）；无 MCP 时读 `references/flash-debug.md`（WCH 双重地址语义是坑） |
 | **新建工程** | `mrvc_list_project_templates` 列模板 → `mrvc_create_project`（`series`/`rtos`/`chip` + 绝对 `parentDir` + `name`）→ `mrvc_build`；无 MCP 时用 MounRiver IDE 新建向导 |
-| **用 MRVC MCP 驱动全部能力** | 读 `references/mrvc-mcp.md`：29 个工具、备份回滚、输出清理与硬件凭据门禁 |
+| **用 MRVC MCP 驱动全部能力** | 读 `references/mrvc-mcp.md`：31 个工具、备份回滚、输出清理与硬件凭据门禁 |
 
 `--mrs2 <安装根>` 是**顶层参数，必须写在子命令之前**（`mrs2.py --mrs2 <安装根> toolchain`，
 写在子命令之后会报 unrecognized arguments）= MounRiver IDE 安装根或纯工具链根
@@ -102,7 +102,7 @@ macOS `/Applications/MounRiver Studio 3.app`），仍找不到才报错提示"�
 3. **顶层输出目录（配置名，默认 `obj/`）与 `.vscode/mrvc/` 元数据保护**：
    - 不要往输出目录放源文件，也不要手工篡改生成器落盘的构建产物（MRVC 基于 `.vscode/mrvc/output-history.json` 按 SHA-256 认领清理，外部改动或 history 损坏会触发 fail-closed 拒删）。
    - `.vscode/mrvc/`（含 `output-history.json`、`flash-verified.json`、`power-verified.json`、`mcp-backup/`）与 `.vscode` 元数据写入禁止经 symlink/junction 逃逸；`.gitignore` 写入确认失败时拒绝落盘历史/凭据文件。
-   - **MCP 硬件工具（`mrvc_flash` / `mrvc_power_off_reset` / `mrvc_set_power_output`）** 依赖本机 `.vscode/mrvc/*-verified.json` 指纹凭据（由扩展手动成功操作写入；`mrvc_flash` 的凭据另可由**用户明确选择强制烧录且烧录成功**后写入），禁止伪造凭据或自行绕过门禁——`force: true` 只能在工具返回「需要用户确认」、且用户明确选择「强制烧录」之后传递。
+   - **MCP 硬件工具（`mrvc_flash` / `mrvc_flash_all_wchlinks` / `mrvc_power_off_reset` / `mrvc_set_power_output`）** 依赖本机 `.vscode/mrvc/*-verified.json` 指纹凭据（由扩展手动成功操作写入；`mrvc_flash` 与 `mrvc_flash_all_wchlinks` 的凭据另可由**用户明确选择强制烧录且烧录成功**后写入），禁止伪造凭据或自行绕过门禁——`force: true` 只能在工具返回「需要用户确认」、且用户明确选择「强制烧录」之后传递。
 4. 写 `.template`、OpenOCD cfg、makefile：Windows 用**系统 ANSI 代码页**（zh-CN 即 GBK），
    不是 UTF-8——OpenOCD 的 Jim Tcl 和 make 都按系统代码页读这些文件；Linux/macOS 没有 ANSI
    代码页，**按文件原编码写回**（新建 cfg 用 UTF-8；从 Windows 拷来的 GBK 文件不要用 UTF-8

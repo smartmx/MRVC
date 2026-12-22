@@ -2,7 +2,7 @@
   "name": "mrvc",
   "displayName": "MRVC",
   "description": "Unofficial, independent project — not developed or supported by WCH or MounRiver. MRVC opens, configures and builds MounRiver (MRS) projects for WCH MCUs directly in VSCode; for development and debugging use.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "smartmx",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -254,6 +254,18 @@
           "maximum": 10000,
           "description": "How long to keep the target de-energised between the power-off pass and the power-up (download or reset command), in milliseconds.",
           "order": 13
+        },
+        "mrvc.wchlink.multiDevice": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable multi-WCH-Link device selection, per-device routing and per-device concurrency when 2+ RV-mode probes are attached (requires a full MounRiver Studio IDE installation). When disabled with 2+ RV probes attached, MRVC keeps the legacy single-link behavior; single-RV direct download (including Windows CH375 index >= 1), 0-RV DAP-mode switch prompts, Select WCH-Link Debugger and Download to All WCH-Links work regardless of this switch.",
+          "order": 13.5
+        },
+        "mrvc.wchlink.defaultDevice": {
+          "type": "string",
+          "default": "",
+          "description": "Default stable WCH-Link deviceId (e.g. sn:188C8F069D76 or loc:...; transient idx:<n> is ignored) used when mrvc.wchlink.multiDevice is enabled and a project has no local binding in .vscode/mrvc/wchlink-target.json.",
+          "order": 13.6
         },
         "mrvc.solution": {
           "type": "string",
@@ -541,6 +553,16 @@
       {
         "command": "mrvc.powerOutputRail",
         "title": "%command.mrvc.powerOutputRail.title%",
+        "category": "MRVC"
+      },
+      {
+        "command": "mrvc.selectWchLink",
+        "title": "%command.mrvc.selectWchLink.title%",
+        "category": "MRVC"
+      },
+      {
+        "command": "mrvc.downloadAllWchLinks",
+        "title": "%command.mrvc.downloadAllWchLinks.title%",
         "category": "MRVC"
       },
       {
@@ -1294,6 +1316,16 @@
           "group": "1_project@7"
         },
         {
+          "command": "mrvc.downloadAllWchLinks",
+          "when": "view == mrvc.projectExplorer && viewItem == project",
+          "group": "1_project@8"
+        },
+        {
+          "command": "mrvc.selectWchLink",
+          "when": "view == mrvc.projectExplorer && viewItem == project",
+          "group": "1_project@9"
+        },
+        {
           "command": "mrvc.configure",
           "when": "view == mrvc.projectExplorer && viewItem == project",
           "group": "6_props@1"
@@ -1398,6 +1430,14 @@
         },
         {
           "command": "mrvc.flash",
+          "when": "mrvc.hasActiveProject"
+        },
+        {
+          "command": "mrvc.downloadAllWchLinks",
+          "when": "mrvc.hasActiveProject"
+        },
+        {
+          "command": "mrvc.selectWchLink",
           "when": "mrvc.hasActiveProject"
         },
         {

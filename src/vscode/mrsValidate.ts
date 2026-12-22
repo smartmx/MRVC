@@ -49,6 +49,7 @@ import { beginExternalBuild, anyBuildActive } from './tasks';
 import { installLauncherPath } from '../core/toolchain';
 import { wvprojPath } from './openMrs';
 import { probeLinkLock, LINK_UTILITY_OWNER } from '../core/linkLock';
+import { linkOpActiveForProject } from './powerCycle';
 import {
   sessionMainLog,
   sessionExthostLog,
@@ -703,7 +704,11 @@ export function mrsRunRefused(root: string, projectName: string): boolean {
     vscode.window.showWarningMessage(t('buildAlreadyRunning', projectName));
     return true;
   }
-  const probe = probeLinkLock();
+  if (linkOpActiveForProject(root)) {
+    vscode.window.showWarningMessage(t('linkOpBusy'));
+    return true;
+  }
+  const probe = probeLinkLock({ projectRoot: root });
   if (!probe.held || probe.owner === LINK_UTILITY_OWNER) return false;
   if (probe.reason === 'symlink' || probe.reason === 'io_error') {
     vscode.window.showErrorMessage(t('linkLockError', probe.lockPath, probe.error ?? probe.reason));

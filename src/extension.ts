@@ -10,7 +10,7 @@ import { autoFillInstalls } from './vscode/installAutoFill';
 import { ProjectTreeProvider, TreeDecorations } from './vscode/tree';
 import { InfoTreeProvider } from './vscode/infoTree';
 import { BuildManager } from './vscode/tasks';
-import { flashProject, openLinkUtility, openMrsTerminal } from './vscode/flash';
+import { flashAllWchLinksCmd, flashProject, openLinkUtility, openMrsTerminal, releaseActiveLinkUtilityLocks } from './vscode/flash';
 import { linkOpActive, powerOffResetCmd } from './vscode/powerCycle';
 import { allProjectsScope, projectSearchScope, searchInScope, searchRootFrom, SearchItem } from './vscode/search';
 import { ppCheckCommand } from './vscode/ppCheck';
@@ -46,6 +46,7 @@ import { mrsValidateCmd, mrsValidateAllCmd, buildWithMrsCmd, consumeMrsBuildFini
 import { initSdiMonitor, sdiPrintMonitorCmd, sdiPrintStopCmd } from './vscode/sdiMonitor';
 import { onSdiPrintfStatusChanged } from './core/sdiState';
 import { notePowerOutputRail, onPowerOutputRailChanged, powerOutputRail } from './core/powerState';
+import { onWchLinkBindingChanged, selectWchLinkCmd } from './vscode/wlinkPicker';
 import { ensureIntellisenseConfigAsync, IntellisenseCache, IntellisensePassRunner, IntellisenseResult, applyCacheOverrides, resolveProjectForFile, switchContext, maybePromptCppTools } from './vscode/intellisense';
 import { applyAsmAssociations } from './vscode/asmAssociations';
 import { registerAsmNavigation } from './vscode/asmNavigation';
@@ -288,6 +289,7 @@ function startExtension(context: vscode.ExtensionContext): void {
   // the Info view's power-output row mirrors the session rail — a manual
   // switch from anywhere (QuickPick) must repaint it
   context.subscriptions.push(onPowerOutputRailChanged(() => info.refresh()));
+  context.subscriptions.push(onWchLinkBindingChanged(() => info.refresh()));
 
   // lazy workspace init (0.2.8): opening a folder must NOT start MRVC —
   // no scan, no compile databases, no cpptools prompt — until the user
@@ -778,7 +780,7 @@ function startExtension(context: vscode.ExtensionContext): void {
   // SDI PRINT monitor: pure serial-port surface (no project store), wired up
   // with its terminal-close tracking
   initSdiMonitor(context);
-  reg('mrvc.sdiPrintMonitor', () => sdiPrintMonitorCmd());
+  reg('mrvc.sdiPrintMonitor', () => sdiPrintMonitorCmd(store));
   reg('mrvc.sdiPrintStop', () => sdiPrintStopCmd());
   // open the project folder in the currently effective MRS IDE (project
   // context menu; launcher resolved per install flavor, folder path arg only)
@@ -816,6 +818,8 @@ function startExtension(context: vscode.ExtensionContext): void {
     );
     if (pick) notePowerOutputRail(pick.rail);
   });
+  reg('mrvc.selectWchLink', (item?: unknown) => void selectWchLinkCmd(store, item as { project?: unknown }));
+  reg('mrvc.downloadAllWchLinks', (item?: unknown) => void flashAllWchLinksCmd(store, (item as { project?: MrsProject } | undefined)?.project));
   // audit & repair project configuration (enumerated-value damage, address
   // format, …): modal findings list, explicit confirm before any write
   reg('mrvc.auditProject', (item?: unknown) => void auditRepairCmd(store, item as { project?: unknown }));
@@ -1022,35 +1026,54 @@ function startExtension(context: vscode.ExtensionContext): void {
   // products nodes of the touched roots re-read their children — never a
   // whole-tree fire (the async decoration pass repaints linked folders
   // white→blue on a full rebuild; user report 2026-11-13).
-  let buildTasksActive = 0;
+  const activeTreeTasks = new Set<vscode.TaskExecution>();
   const dirtyRoots = new Set<string>();
   const isTreeHeavyTask = (type: string): boolean =>
     type === 'mrvc-build' || type === 'mrvc-build-all' || type === 'mrvc-clean' || type === 'mrvc-clean-all' || type === 'mrvc-flash' || type === 'mrvc-compile-file';
+  const finishTreeHeavyTask = (execution: vscode.TaskExecution, root?: string): void => {
+    if (!activeTreeTasks.delete(execution)) return;
+    if (root) dirtyRoots.add(root);
+    if (activeTreeTasks.size === 0) {
+      store.resumeTreeRefresh();
+      if (!store.isTreeRefreshSuspended()) {
+        for (const r of dirtyRoots) {
+          const p = store.all.find((x) => ProjectStore.key(x.root) === ProjectStore.key(r));
+          if (p) store.noteTreeDirs(p.buildDir);
+        }
+      }
+      dirtyRoots.clear();
+    }
+  };
   context.subscriptions.push(
     vscode.tasks.onDidStartTaskProcess((e) => {
-      if (isTreeHeavyTask(e.execution.task.definition.type) && ++buildTasksActive === 1) {
+      if (!isTreeHeavyTask(e.execution.task.definition.type)) return;
+      const wasEmpty = activeTreeTasks.size === 0;
+      activeTreeTasks.add(e.execution);
+      if (wasEmpty) {
         dirtyRoots.clear();
         store.suspendTreeRefresh();
       }
     })
   );
+  if (typeof vscode.tasks.onDidEndTask === 'function') {
+    context.subscriptions.push(
+      vscode.tasks.onDidEndTask((e) => {
+        const def = e.execution.task.definition as { type?: string; root?: string };
+        if (!isTreeHeavyTask(def.type ?? '')) return;
+        // R9-P3-2: fallback when a task terminates without emitting
+        // onDidEndTaskProcess (e.g. terminal closed / ConPTY drop); Set.delete
+        // keeps normal process-end + task-end pairs idempotent.
+        setTimeout(() => finishTreeHeavyTask(e.execution, def.root), 50);
+      })
+    );
+  }
   context.subscriptions.push(
     vscode.tasks.onDidEndTaskProcess((e) => {
       const def = e.execution.task.definition as { type?: string; task?: string; root?: string };
       const t = def.type ?? '';
       const root = def.root;
       if (isTreeHeavyTask(t)) {
-        if (root) dirtyRoots.add(root);
-        if (buildTasksActive > 0 && --buildTasksActive === 0) {
-          store.resumeTreeRefresh();
-          if (!store.isTreeRefreshSuspended()) {
-            for (const r of dirtyRoots) {
-              const p = store.all.find((x) => ProjectStore.key(x.root) === ProjectStore.key(r));
-              if (p) store.noteTreeDirs(p.buildDir);
-            }
-          }
-          dirtyRoots.clear();
-        }
+        finishTreeHeavyTask(e.execution, root);
       }
       // self-heal degraded workspaces (2026-12-10 P3-5 / P3-11): trigger after
       // a SUCCEEDED build (MRVC build exitCode === 0, or Build/Rebuild With MRS
@@ -1105,5 +1128,5 @@ function startExtension(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
-  // nothing to do
+  releaseActiveLinkUtilityLocks();
 }

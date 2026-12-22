@@ -191,9 +191,9 @@ var require_internal = __commonJS({
     }
     InternalCodec.prototype.encoder = InternalEncoder;
     InternalCodec.prototype.decoder = InternalDecoder;
-    var StringDecoder = require("string_decoder").StringDecoder;
+    var StringDecoder2 = require("string_decoder").StringDecoder;
     function InternalDecoder(options, codec) {
-      this.decoder = new StringDecoder(codec.enc);
+      this.decoder = new StringDecoder2(codec.enc);
     }
     InternalDecoder.prototype.write = function(buf) {
       if (!Buffer2.isBuffer(buf)) {
@@ -3814,8 +3814,8 @@ var require_lib = __commonJS({
 });
 
 // src/mcp/server.ts
-var fs25 = __toESM(require("fs"));
-var path26 = __toESM(require("path"));
+var fs27 = __toESM(require("fs"));
+var path28 = __toESM(require("path"));
 
 // src/core/mcpExport.ts
 var fs7 = __toESM(require("fs"));
@@ -6205,6 +6205,41 @@ function defaultLinkLockPath() {
   if (override) return path6.resolve(override);
   return path6.join(os.homedir(), ".mrvc", "link-op.lock");
 }
+function deviceLinkLockPath(deviceId) {
+  const base = defaultLinkLockPath();
+  const tag = crypto.createHash("sha256").update(deviceId.trim().toLowerCase()).digest("hex").slice(0, 12);
+  const dir = path6.dirname(base);
+  const ext = path6.extname(base);
+  const stem = ext ? path6.basename(base, ext) : path6.basename(base);
+  return path6.join(dir, `${stem}-${tag}${ext}`);
+}
+function readLockDirEntries(dir, io) {
+  for (; ; ) {
+    try {
+      return { ok: true, names: fs5.readdirSync(dir) };
+    } catch (err) {
+      const e = err;
+      const code = e.code ?? "";
+      if (code === "ENOENT" || code === "ENOTDIR") return { ok: true, names: [] };
+      if (io && TRANSIENT_CODES.has(code) && io.more()) {
+        io.pause();
+        continue;
+      }
+      return { ok: false, error: e };
+    }
+  }
+}
+function siblingDevicePatterns(baseLockPath) {
+  const ext = path6.extname(baseLockPath);
+  const stem = ext ? path6.basename(baseLockPath, ext) : path6.basename(baseLockPath);
+  const escStem = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escExt = ext.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escInfix = PARKED_INFIX.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return {
+    liveRe: new RegExp(`^${escStem}-[0-9a-f]{12}${escExt}$`),
+    parkedRe: new RegExp(`^(${escStem}-[0-9a-f]{12}${escExt})${escInfix}(.+)$`)
+  };
+}
 var LINK_UTILITY_OWNER = "vscode:WCH-LinkUtility";
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -6241,14 +6276,18 @@ function readLockInfo(file) {
   let st;
   try {
     st = fs5.lstatSync(file, { bigint: true });
-  } catch {
-    return void 0;
+  } catch (err) {
+    const code = err.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return void 0;
+    throw err;
   }
   for (let look = 0; st.isSymbolicLink() && !namesALink(file) && look < 2; look++) {
     try {
       st = fs5.lstatSync(file, { bigint: true });
-    } catch {
-      return void 0;
+    } catch (err) {
+      const code = err.code;
+      if (code === "ENOENT" || code === "ENOTDIR") return void 0;
+      throw err;
     }
   }
   if (!isRegular(st)) throw nonRegular(file);
@@ -6275,7 +6314,9 @@ function readLockInfo(file) {
         owner: typeof parsed.owner === "string" ? parsed.owner : "unknown",
         createdAt: createdAtKnown ? recorded : mtimeMs,
         renews: parsed.renews === true,
-        lease: typeof parsed.lease === "number" && Number.isFinite(parsed.lease) && parsed.lease > 0 ? parsed.lease : void 0
+        lease: typeof parsed.lease === "number" && Number.isFinite(parsed.lease) && parsed.lease > 0 ? parsed.lease : void 0,
+        projectRoot: typeof parsed.projectRoot === "string" && parsed.projectRoot.trim() ? parsed.projectRoot : void 0,
+        childBound: parsed.childBound === true ? true : void 0
       },
       createdAtKnown,
       mtimeMs,
@@ -6300,39 +6341,39 @@ function sameLockFile(a, b) {
 function processStartMs(pid) {
   var _a;
   if (!Number.isInteger(pid) || pid <= 0) return void 0;
-  if (process.platform === "win32") {
-    const exe = path6.join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const r2 = (0, import_child_process.spawnSync)(
-      fs5.existsSync(exe) ? exe : "powershell.exe",
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        `$ErrorActionPreference='Stop'; ([DateTimeOffset]([System.Diagnostics.Process]::GetProcessById(${pid})).StartTime).ToUnixTimeMilliseconds()`
-      ],
-      { encoding: "utf8", timeout: 8e3, windowsHide: true }
-    );
-    const ms = Number((r2.stdout ?? "").trim());
-    return r2.status === 0 && Number.isFinite(ms) && ms > 0 ? ms : void 0;
-  }
-  if (process.platform === "linux") {
-    try {
+  try {
+    if (process.platform === "win32") {
+      const exe = path6.join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const r2 = (0, import_child_process.spawnSync)(
+        fs5.existsSync(exe) ? exe : "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-Command",
+          `$ErrorActionPreference='Stop'; ([DateTimeOffset]([System.Diagnostics.Process]::GetProcessById(${pid})).StartTime).ToUnixTimeMilliseconds()`
+        ],
+        { encoding: "utf8", timeout: 8e3, windowsHide: true }
+      );
+      const ms = Number((r2.stdout ?? "").trim());
+      return r2.status === 0 && Number.isFinite(ms) && ms > 0 ? ms : void 0;
+    }
+    if (process.platform === "linux") {
       const stat = fs5.readFileSync(`/proc/${pid}/stat`, "utf8");
       const startTicks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
       const btime = Number((_a = /^btime (\d+)$/m.exec(fs5.readFileSync("/proc/stat", "utf8"))) == null ? void 0 : _a[1]);
       if (!Number.isFinite(startTicks) || !Number.isFinite(btime)) return void 0;
       return btime * 1e3 + startTicks * 10;
-    } catch {
-      return void 0;
     }
+    const r = (0, import_child_process.spawnSync)("ps", ["-o", "etime=", "-p", String(pid)], { encoding: "utf8", timeout: 8e3 });
+    const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec((r.stdout ?? "").trim());
+    if (r.status !== 0 || !m) return void 0;
+    const seconds = Number(m[1] || 0) * 86400 + Number(m[2] || 0) * 3600 + Number(m[3] || 0) * 60 + Number(m[4] || 0);
+    return Date.now() - seconds * 1e3;
+  } catch {
+    return void 0;
   }
-  const r = (0, import_child_process.spawnSync)("ps", ["-o", "etime=", "-p", String(pid)], { encoding: "utf8", timeout: 8e3 });
-  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec((r.stdout ?? "").trim());
-  if (r.status !== 0 || !m) return void 0;
-  const seconds = Number(m[1] || 0) * 86400 + Number(m[2] || 0) * 3600 + Number(m[3] || 0) * 60 + Number(m[4] || 0);
-  return Date.now() - seconds * 1e3;
 }
 var heldNonces = /* @__PURE__ */ new Set();
 var nonceKey = (lockPath, nonce) => `${lockPath}\0${nonce}`;
@@ -6360,6 +6401,12 @@ function isReclaimable(info, lockPath, staleMs, malformedGraceMs, hardMaxMs, now
   if (lockAgeMs(info, now) <= Math.max(staleMs, p.lease ?? 0)) return false;
   if (p.renews) {
     return true;
+  }
+  if (p.childBound) {
+    if (!info.createdAtKnown) return false;
+    const startedAt2 = processStartMs(p.pid);
+    if (startedAt2 === void 0) return false;
+    return startedAt2 > p.createdAt + START_CLOCK_TOLERANCE_MS;
   }
   if (lockAgeMs(info, now) > hardMaxMs) return true;
   if (!info.createdAtKnown) return false;
@@ -6412,6 +6459,18 @@ function makeIoWait() {
           pause();
         }
       }
+    },
+    statOrThrow: (file) => {
+      for (; ; ) {
+        try {
+          return fs5.lstatSync(file, { bigint: true });
+        } catch (err) {
+          const code = err.code ?? "";
+          if (code === "ENOENT" || code === "ENOTDIR") return void 0;
+          if (!transient(err) || !more()) throw err;
+          pause();
+        }
+      }
     }
   };
 }
@@ -6423,15 +6482,30 @@ function parkedBy(name) {
   const [pid, at] = name.split(".");
   return { pid: digits(pid), at: digits(at) };
 }
-function removeOrExpire(lockPath, id) {
+function removeOrExpire(lockPath, id, ownedMatch) {
+  if (id === void 0 && !ownedMatch) {
+    try {
+      fs5.unlinkSync(lockPath);
+    } catch {
+    }
+    return;
+  }
+  const stillOurs = () => {
+    try {
+      if (id !== void 0) return fileIdentity(fs5.lstatSync(lockPath, { bigint: true })) === id;
+      return Boolean(ownedMatch && ownedMatch());
+    } catch {
+      return false;
+    }
+  };
+  if (!stillOurs()) return;
   try {
     fs5.unlinkSync(lockPath);
     return;
   } catch {
   }
-  if (id === void 0) return;
   try {
-    if (fileIdentity(fs5.lstatSync(lockPath, { bigint: true })) !== id) return;
+    if (!stillOurs()) return;
     const past = new Date(Date.now() - EXPIRED_MS);
     fs5.utimesSync(lockPath, past, past);
   } catch {
@@ -6462,7 +6536,21 @@ function holds(lockPath, mine) {
 }
 function removePlaceholder(lockPath, mine) {
   try {
-    if (holds(lockPath, mine)) removeOrExpire(lockPath, mine.id);
+    if (holds(lockPath, mine)) removeOrExpire(lockPath, mine.id, () => holds(lockPath, mine));
+  } catch {
+  }
+}
+function removeAbandonedPlaceholder(lockPath, markerText) {
+  const matchesEmptyOrPrefix = () => {
+    try {
+      const raw = fs5.readFileSync(lockPath, "utf8");
+      return raw.length === 0 || markerText.startsWith(raw);
+    } catch {
+      return false;
+    }
+  };
+  try {
+    if (matchesEmptyOrPrefix()) removeOrExpire(lockPath, void 0, matchesEmptyOrPrefix);
   } catch {
   }
 }
@@ -6516,7 +6604,7 @@ function linkIntoFreeName(parked, lockPath, io) {
   }
 }
 function takeStaleLock(lockPath, judged, reclaimable, io) {
-  var _a;
+  var _a, _b;
   let current;
   try {
     current = io.read(lockPath);
@@ -6526,26 +6614,57 @@ function takeStaleLock(lockPath, judged, reclaimable, io) {
   if (!current || !sameLockFile(current, judged)) return;
   const parked = parkedName(lockPath);
   let takenAt = 0;
-  try {
-    fs5.renameSync(lockPath, parked);
-    takenAt = Date.now();
-  } catch {
-    return;
+  for (; ; ) {
+    try {
+      fs5.renameSync(lockPath, parked);
+      takenAt = Date.now();
+      break;
+    } catch (err) {
+      const code = err.code;
+      if (code && TRANSIENT_CODES.has(code) && io.more()) {
+        io.pause();
+        let latest;
+        try {
+          latest = io.read(lockPath);
+        } catch {
+          return;
+        }
+        if (!latest || !sameLockFile(latest, judged)) return;
+        continue;
+      }
+      return;
+    }
   }
   const mine = { text: `${PLACEHOLDER_PREFIX}${process.pid} ${process.hrtime.bigint()}
 ` };
   let opened = false;
+  let writtenFull = false;
   try {
     const fd = fs5.openSync(lockPath, "wx", 384);
     opened = true;
     try {
       mine.id = fileIdentity(fs5.fstatSync(fd, { bigint: true }));
       fs5.writeFileSync(fd, mine.text);
+      writtenFull = true;
+    } catch (writeErr) {
+      try {
+        fs5.ftruncateSync(fd, 0);
+      } catch {
+      }
+      try {
+        const past = new Date(Date.now() - EXPIRED_MS);
+        fs5.futimesSync(fd, past, past);
+      } catch {
+      }
+      throw writeErr;
     } finally {
       fs5.closeSync(fd);
     }
   } catch {
-    if (opened) removePlaceholder(lockPath, mine);
+    if (opened) {
+      if (mine.id !== void 0) removePlaceholder(lockPath, mine);
+      else removeAbandonedPlaceholder(lockPath, mine.text);
+    }
   }
   let caught;
   try {
@@ -6557,12 +6676,12 @@ function takeStaleLock(lockPath, judged, reclaimable, io) {
   if (caught === void 0) {
   } else if (caught.marker === void 0 && !sameLockFile(caught, judged) && !reclaimable(caught, takenAt)) {
     if (caught.payload !== void 0) creditParkTime(parked, caught.mtimeMs, takenAt);
-    putBack(parked, lockPath, mine, io, true, ((_a = caught.payload) == null ? void 0 : _a.renews) === true);
+    putBack(parked, lockPath, mine, io, true, ((_a = caught.payload) == null ? void 0 : _a.renews) === true || ((_b = caught.payload) == null ? void 0 : _b.childBound) === true);
     return;
   } else {
     drop(parked);
   }
-  if (mine.id !== void 0) removePlaceholder(lockPath, mine);
+  if (writtenFull || mine.id !== void 0) removePlaceholder(lockPath, mine);
 }
 function sweepParked(lockPath, reclaimable, io) {
   const dir = path6.dirname(lockPath);
@@ -6594,19 +6713,130 @@ function sweepParked(lockPath, reclaimable, io) {
     }
   }
 }
-function removeAbandonedCreate(lockPath, nonce, id, io) {
+function isOwnedFd(fd, st, nonce, id, ownerPid, allowZeroByteAbandoned, hint) {
+  if (!isRegular(st)) return false;
+  if (id !== void 0) return fileIdentity(st) === id;
+  try {
+    const len = Number(st.size);
+    if (len === 0) {
+      return allowZeroByteAbandoned && Boolean(hint && hint.size === 0n);
+    }
+    if (len > 0 && len <= 65536) {
+      const buf = Buffer.alloc(len);
+      const n = fs5.readSync(fd, buf, 0, len, 0);
+      const parsed = JSON.parse(buf.subarray(0, n).toString("utf8"));
+      return parsed.pid === ownerPid && parsed.nonce === nonce;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+function expireOwnedViaFd(file, nonce, id, hint, ownerPid = process.pid, allowZeroByteAbandoned = false) {
+  let fd;
+  try {
+    fd = fs5.openSync(file, "r+");
+    const st = fs5.fstatSync(fd, { bigint: true });
+    if (!isOwnedFd(fd, st, nonce, id, ownerPid, allowZeroByteAbandoned, hint)) return false;
+    try {
+      fs5.ftruncateSync(fd, 0);
+    } catch {
+    }
+    try {
+      const past = new Date(Date.now() - EXPIRED_MS);
+      fs5.futimesSync(fd, past, past);
+    } catch {
+    }
+    return true;
+  } catch {
+  } finally {
+    if (fd !== void 0) {
+      try {
+        fs5.closeSync(fd);
+      } catch {
+      }
+    }
+  }
+  let roFd;
+  let roOwned = false;
+  try {
+    roFd = fs5.openSync(file, "r");
+    const st = fs5.fstatSync(roFd, { bigint: true });
+    roOwned = isOwnedFd(roFd, st, nonce, id, ownerPid, allowZeroByteAbandoned, hint);
+  } catch {
+    roOwned = false;
+  } finally {
+    if (roFd !== void 0) {
+      try {
+        fs5.closeSync(roFd);
+      } catch {
+      }
+    }
+  }
+  if (!roOwned) return false;
+  let roAgain;
+  let stillOurs = false;
+  let expired = false;
+  try {
+    roAgain = fs5.openSync(file, "r");
+    const st2 = fs5.fstatSync(roAgain, { bigint: true });
+    stillOurs = isOwnedFd(roAgain, st2, nonce, id, ownerPid, allowZeroByteAbandoned, hint);
+    if (stillOurs) {
+      try {
+        const past = new Date(Date.now() - EXPIRED_MS);
+        fs5.utimesSync(file, past, past);
+        expired = true;
+      } catch {
+      }
+    }
+  } catch {
+    stillOurs = false;
+  } finally {
+    if (roAgain !== void 0) {
+      try {
+        fs5.closeSync(roAgain);
+      } catch {
+      }
+    }
+  }
+  if (!stillOurs) return false;
+  if (id !== void 0) {
+    removeOrExpire(file, id);
+  }
+  return expired;
+}
+function removeAbandonedCreate(lockPath, nonce, id, io, hint) {
   if (id !== void 0) {
     const st = io.stat(lockPath);
-    if (st && fileIdentity(st) === id) removeOrExpire(lockPath, id);
+    if (st) {
+      if (fileIdentity(st) === id) removeOrExpire(lockPath, id);
+      return;
+    }
+    if (expireOwnedViaFd(lockPath, nonce, id, hint, process.pid, true)) {
+      removeOrExpire(lockPath, id);
+    }
     return;
   }
+  const verifyOursText = () => {
+    var _a, _b;
+    try {
+      const cur = readLock(lockPath);
+      return Boolean(cur && cur.marker === void 0 && ((_a = cur.payload) == null ? void 0 : _a.pid) === process.pid && ((_b = cur.payload) == null ? void 0 : _b.nonce) === nonce);
+    } catch {
+      return false;
+    }
+  };
   try {
     const left = io.read(lockPath);
-    if (left && left.marker === void 0 && (!left.payload || left.payload.pid === process.pid && left.payload.nonce === nonce)) removeOrExpire(lockPath);
+    if (left && left.marker === void 0 && (!left.payload || left.payload.pid === process.pid && left.payload.nonce === nonce)) {
+      removeOrExpire(lockPath, void 0, verifyOursText);
+      return;
+    }
   } catch {
+    expireOwnedViaFd(lockPath, nonce, void 0, hint, process.pid, true);
   }
 }
-function dropOwnParked(lockPath, id, nonce) {
+function dropOwnParked(lockPath, id, nonce, hint, ownerPid = process.pid) {
   const dir = path6.dirname(lockPath);
   const prefix = path6.basename(lockPath) + PARKED_INFIX;
   let names;
@@ -6620,15 +6850,38 @@ function dropOwnParked(lockPath, id, nonce) {
     const file = path6.join(dir, name);
     try {
       if (id !== void 0) {
-        const st = fs5.lstatSync(file, { bigint: true });
-        if (fileIdentity(st) === id) {
-          fs5.unlinkSync(file);
+        let matchedByStat = false;
+        try {
+          const st = fs5.lstatSync(file, { bigint: true });
+          matchedByStat = fileIdentity(st) === id;
+        } catch {
+          matchedByStat = false;
+        }
+        if (matchedByStat) {
+          removeOrExpire(file, id);
+          return;
+        }
+        if (expireOwnedViaFd(file, nonce, id, hint, ownerPid)) {
+          removeOrExpire(file, id);
           return;
         }
       } else {
-        const parsed = JSON.parse(fs5.readFileSync(file, "utf8"));
-        if (parsed.pid === process.pid && parsed.nonce === nonce) {
-          fs5.unlinkSync(file);
+        let matched = false;
+        try {
+          const parsed = JSON.parse(fs5.readFileSync(file, "utf8"));
+          matched = parsed.pid === ownerPid && parsed.nonce === nonce;
+        } catch {
+          if (expireOwnedViaFd(file, nonce, void 0, hint, ownerPid)) return;
+        }
+        if (matched) {
+          removeOrExpire(file, void 0, () => {
+            try {
+              const p = JSON.parse(fs5.readFileSync(file, "utf8"));
+              return p.pid === ownerPid && p.nonce === nonce;
+            } catch {
+              return false;
+            }
+          });
           return;
         }
       }
@@ -6636,11 +6889,13 @@ function dropOwnParked(lockPath, id, nonce) {
     }
   }
 }
-function makeHandle(lockPath, nonce, staleMs, id) {
+function makeHandle(lockPath, nonce, staleMs, id, hint) {
   const key = nonceKey(lockPath, nonce);
   heldNonces.add(key);
   let released = false;
+  let ownerPid = process.pid;
   let timer;
+  let currentHint = hint ? { ...hint } : void 0;
   const identityAt = (file) => {
     try {
       return fileIdentity(fs5.lstatSync(file, { bigint: true }));
@@ -6649,23 +6904,65 @@ function makeHandle(lockPath, nonce, staleMs, id) {
     }
   };
   const isThisFile = (file) => id !== void 0 && identityAt(file) === id;
+  const isThisFileIo = (file, io) => {
+    if (id === void 0) return false;
+    const st = io.stat(file);
+    return Boolean(st && fileIdentity(st) === id);
+  };
+  const isZombiePayload = (parsed) => Boolean(parsed && parsed.pid === ownerPid && typeof parsed.nonce === "string" && !heldNonces.has(nonceKey(lockPath, parsed.nonce)));
   const isZombieOfOurs = (file) => {
     try {
       const parsed = JSON.parse(fs5.readFileSync(file, "utf8"));
-      return parsed.pid === process.pid && typeof parsed.nonce === "string" && !heldNonces.has(nonceKey(lockPath, parsed.nonce));
+      return isZombiePayload(parsed);
     } catch {
       return false;
     }
+  };
+  const isZombieOfOursIo = (file, io) => {
+    try {
+      const info = io.read(file);
+      return Boolean(info && info.marker === void 0 && isZombiePayload(info.payload));
+    } catch {
+      return false;
+    }
+  };
+  const cleanOwnAtPath = (target, io) => {
+    if (isThisFileIo(target, io)) {
+      removeOrExpire(target, id);
+      return true;
+    }
+    if (isZombieOfOursIo(target, io)) {
+      removeOrExpire(target, void 0, () => isZombieOfOurs(target));
+      return true;
+    }
+    if (expireOwnedViaFd(target, nonce, id, currentHint, ownerPid)) {
+      if (id !== void 0) removeOrExpire(target, id);
+      return true;
+    }
+    return false;
+  };
+  const detach = () => {
+    if (released) return;
+    released = true;
+    if (timer) clearInterval(timer);
+    process.removeListener("exit", release);
+    process.removeListener("exit", detach);
+    heldNonces.delete(key);
   };
   const release = () => {
     if (released) return;
     released = true;
     if (timer) clearInterval(timer);
     process.removeListener("exit", release);
+    process.removeListener("exit", detach);
     heldNonces.delete(key);
     const io = makeIoWait();
-    if (!isThisFile(lockPath) && !isZombieOfOurs(lockPath)) {
-      dropOwnParked(lockPath, id, nonce);
+    const ownsPath = isThisFileIo(lockPath, io) || isZombieOfOursIo(lockPath, io);
+    if (!ownsPath) {
+      if (expireOwnedViaFd(lockPath, nonce, id, currentHint, ownerPid)) {
+        if (id !== void 0) removeOrExpire(lockPath, id);
+      }
+      dropOwnParked(lockPath, id, nonce, currentHint, ownerPid);
       return;
     }
     const parked = parkedName(lockPath);
@@ -6674,54 +6971,110 @@ function makeHandle(lockPath, nonce, staleMs, id) {
       fs5.renameSync(lockPath, parked);
       takenAt = Date.now();
     } catch {
-      if (isThisFile(lockPath)) removeOrExpire(lockPath, id);
-      else if (isZombieOfOurs(lockPath)) removeOrExpire(lockPath);
-      else dropOwnParked(lockPath, id, nonce);
+      if (!cleanOwnAtPath(lockPath, io)) {
+        dropOwnParked(lockPath, id, nonce, currentHint, ownerPid);
+      }
       return;
     }
-    if (isThisFile(parked)) {
+    if (isThisFileIo(parked, io)) {
       removeOrExpire(parked, id);
       return;
     }
-    if (isZombieOfOurs(parked)) {
-      removeOrExpire(parked);
+    if (isZombieOfOursIo(parked, io)) {
+      removeOrExpire(parked, void 0, () => isZombieOfOurs(parked));
       return;
     }
     let viable = false;
     let caught;
+    let readFailed = false;
     try {
-      caught = readLock(parked);
+      caught = io.read(parked);
       viable = (caught == null ? void 0 : caught.payload) !== void 0;
     } catch {
+      readFailed = true;
       viable = true;
+    }
+    if (caught === void 0 && !readFailed) {
+      cleanOwnAtPath(lockPath, io);
+      dropOwnParked(lockPath, id, nonce, currentHint, ownerPid);
+      return;
+    }
+    if (caught && caught.marker === void 0 && isZombiePayload(caught.payload)) {
+      removeOrExpire(parked, id, () => isThisFile(parked) || isZombieOfOurs(parked));
+      return;
+    }
+    if (readFailed) {
+      if (expireOwnedViaFd(parked, nonce, id, currentHint, ownerPid)) {
+        if (id !== void 0) removeOrExpire(parked, id);
+        return;
+      }
     }
     if ((caught == null ? void 0 : caught.payload) !== void 0) creditParkTime(parked, caught.mtimeMs, takenAt);
     putBack(parked, lockPath, void 0, io, true, viable);
-    dropOwnParked(lockPath, id, nonce);
+    cleanOwnAtPath(lockPath, io);
+    dropOwnParked(lockPath, id, nonce, currentHint, ownerPid);
   };
   const renew = () => {
     if (released) return;
     try {
       const st = fs5.lstatSync(lockPath, { bigint: true });
       if (!isRegular(st)) return;
-      if (id !== void 0 ? fileIdentity(st) !== id : !saysOurs(lockPath, nonce)) {
+      if (id !== void 0 ? fileIdentity(st) !== id : !saysOurs(lockPath, nonce, ownerPid)) {
         return;
       }
       const now = /* @__PURE__ */ new Date();
       fs5.utimesSync(lockPath, now, now);
+      if (currentHint) currentHint = { size: st.size, mtimeMs: now.getTime() };
     } catch {
+    }
+  };
+  const bindToChildPid = (childPid) => {
+    if (released || !Number.isInteger(childPid) || childPid <= 0) return false;
+    try {
+      const st = fs5.lstatSync(lockPath, { bigint: true });
+      if (!isRegular(st)) return false;
+      if (id !== void 0 ? fileIdentity(st) !== id : !saysOurs(lockPath, nonce, ownerPid)) return false;
+      const existing = readLockInfo(lockPath);
+      if (!(existing == null ? void 0 : existing.payload) || existing.payload.nonce !== nonce) return false;
+      const nextPayload = {
+        ...existing.payload,
+        pid: childPid,
+        createdAt: Date.now(),
+        renews: false,
+        childBound: true
+      };
+      const buf = Buffer.from(JSON.stringify(nextPayload), "utf8");
+      const fd = fs5.openSync(lockPath, "r+");
+      try {
+        fs5.writeSync(fd, buf, 0, buf.length, 0);
+        fs5.ftruncateSync(fd, buf.length);
+        try {
+          const wst = fs5.fstatSync(fd, { bigint: true });
+          currentHint = { size: wst.size, mtimeMs: Number(wst.mtimeMs) };
+        } catch {
+          currentHint = { size: BigInt(buf.length), mtimeMs: Date.now() };
+        }
+      } finally {
+        fs5.closeSync(fd);
+      }
+      ownerPid = childPid;
+      process.removeListener("exit", release);
+      process.once("exit", detach);
+      return true;
+    } catch {
+      return false;
     }
   };
   timer = setInterval(renew, renewalIntervalMs(staleMs));
   timer.unref();
   process.once("exit", release);
-  return { lockPath, release, renew };
+  return { lockPath, release, renew, bindToChildPid, detach };
 }
-function saysOurs(file, nonce) {
+function saysOurs(file, nonce, pid = process.pid) {
   var _a;
   try {
     const info = readLockInfo(file);
-    return ((_a = info == null ? void 0 : info.payload) == null ? void 0 : _a.pid) === process.pid && info.payload.nonce === nonce;
+    return ((_a = info == null ? void 0 : info.payload) == null ? void 0 : _a.pid) === pid && info.payload.nonce === nonce;
   } catch {
     return false;
   }
@@ -6729,14 +7082,71 @@ function saysOurs(file, nonce) {
 function looksLikeCreator(info, now) {
   return info.payload === void 0 && lockAgeMs(info, now) < CREATOR_WINDOW_MS;
 }
+function normalizeLockProjectRoot(raw) {
+  const trimmed = raw == null ? void 0 : raw.trim();
+  if (!trimmed) return void 0;
+  const resolved = path6.resolve(trimmed);
+  try {
+    return foldPathOnPlatform(fs5.realpathSync.native(resolved));
+  } catch {
+    return foldPathOnPlatform(resolved);
+  }
+}
 function tryAcquireLinkLock(options) {
-  const lockPath = (options == null ? void 0 : options.lockPath) ? path6.resolve(options.lockPath) : defaultLinkLockPath();
+  var _a;
+  const explicitPath = (options == null ? void 0 : options.lockPath) ? path6.resolve(options.lockPath) : void 0;
+  const deviceId = ((_a = options == null ? void 0 : options.deviceId) == null ? void 0 : _a.trim()) || void 0;
+  const projectRoot = normalizeLockProjectRoot(options == null ? void 0 : options.projectRoot);
+  const globalPath = defaultLinkLockPath();
   const staleMs = leaseMs(options == null ? void 0 : options.staleMs);
+  const io = makeIoWait();
+  const probeCrossLockConflict = (activeIo) => {
+    if (explicitPath) return void 0;
+    const crossIo = activeIo ?? makeIoWait();
+    const lockDir = path6.dirname(globalPath);
+    const dirEntries = readLockDirEntries(lockDir, crossIo);
+    if (deviceId) {
+      const globalProbe = probeSingleLinkLock(globalPath, staleMs, crossIo, dirEntries);
+      if (globalProbe.held) {
+        return {
+          acquired: false,
+          lockPath: globalProbe.lockPath,
+          owner: globalProbe.owner,
+          pid: globalProbe.pid,
+          reason: globalProbe.reason ?? "held",
+          error: globalProbe.error
+        };
+      }
+      return void 0;
+    }
+    if (!dirEntries.ok) {
+      return {
+        acquired: false,
+        lockPath: globalPath,
+        reason: "io_error",
+        error: dirEntries.error.message
+      };
+    }
+    const siblingProbe = probeSiblingDeviceLocks(globalPath, staleMs, crossIo, dirEntries);
+    if (siblingProbe.held) {
+      return {
+        acquired: false,
+        lockPath: siblingProbe.lockPath,
+        owner: siblingProbe.owner,
+        pid: siblingProbe.pid,
+        reason: siblingProbe.reason ?? "held",
+        error: siblingProbe.error
+      };
+    }
+    return void 0;
+  };
+  const preCross = probeCrossLockConflict(io);
+  if (preCross) return preCross;
+  const lockPath = explicitPath ?? (deviceId ? deviceLinkLockPath(deviceId) : globalPath);
   const malformedGraceMs = Math.min(MAX_MALFORMED_GRACE_MS, staleMs);
   const hardMaxMs = Math.max(HARD_MAX_AGE_MS, staleMs * 2);
   const owner = (options == null ? void 0 : options.owner) || "wchlink";
   const dir = path6.dirname(lockPath);
-  const io = makeIoWait();
   const refused = (err) => ({
     acquired: false,
     lockPath,
@@ -6744,11 +7154,11 @@ function tryAcquireLinkLock(options) {
     error: err.message
   });
   const heldBy = (info) => {
-    var _a, _b;
+    var _a2, _b;
     return {
       acquired: false,
       lockPath,
-      owner: (_a = info == null ? void 0 : info.payload) == null ? void 0 : _a.owner,
+      owner: (_a2 = info == null ? void 0 : info.payload) == null ? void 0 : _a2.owner,
       pid: (_b = info == null ? void 0 : info.payload) == null ? void 0 : _b.pid,
       reason: "held"
     };
@@ -6794,17 +7204,26 @@ function tryAcquireLinkLock(options) {
     try {
       const parsed = JSON.parse(fs5.readFileSync(lockPath, "utf8"));
       if (parsed.pid === process.pid && typeof parsed.nonce === "string" && mine.has(parsed.nonce) && !heldNonces.has(nonceKey(lockPath, parsed.nonce))) {
-        removeOrExpire(lockPath);
+        const lostNonce = parsed.nonce;
+        removeOrExpire(lockPath, void 0, () => {
+          try {
+            const p2 = JSON.parse(fs5.readFileSync(lockPath, "utf8"));
+            return p2.pid === process.pid && p2.nonce === lostNonce && !heldNonces.has(nonceKey(lockPath, lostNonce));
+          } catch {
+            return false;
+          }
+        });
       }
     } catch {
     }
   };
   let waitedOut = false;
-  const createLock = (nonce) => {
-    var _a;
+  const createLock = (nonce, activeIo = io) => {
+    var _a2;
     let created = false;
     let id;
     let writtenAt = 0;
+    let fallbackHint;
     try {
       const fd = fs5.openSync(lockPath, "wx", 384);
       created = true;
@@ -6817,19 +7236,41 @@ function tryAcquireLinkLock(options) {
           owner,
           createdAt: writtenAt,
           renews: true,
-          lease: staleMs
+          lease: staleMs,
+          ...projectRoot ? { projectRoot } : {}
         };
-        fs5.writeFileSync(fd, JSON.stringify(payload), "utf8");
+        const payloadStr = JSON.stringify(payload);
+        fs5.writeFileSync(fd, payloadStr, "utf8");
+        try {
+          const wst = fs5.fstatSync(fd, { bigint: true });
+          fallbackHint = { size: wst.size, mtimeMs: Number(wst.mtimeMs) };
+        } catch {
+          fallbackHint = { size: BigInt(Buffer.byteLength(payloadStr, "utf8")), mtimeMs: writtenAt };
+        }
+      } catch (writeErr) {
+        try {
+          fs5.ftruncateSync(fd, 0);
+        } catch {
+        }
+        try {
+          const past = new Date(Date.now() - EXPIRED_MS);
+          fs5.futimesSync(fd, past, past);
+        } catch {
+        }
+        throw writeErr;
       } finally {
         fs5.closeSync(fd);
       }
     } catch (err) {
-      if (created) removeAbandonedCreate(lockPath, nonce, id, io);
+      if (created) {
+        removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+        lost.add(nonce);
+      }
       const code = err.code;
       if (code === "EEXIST") return void 0;
       if (code && TRANSIENT_CODES.has(code)) {
-        if (io.more()) {
-          io.pause();
+        if (activeIo.more()) {
+          activeIo.pause();
           waitedOut = true;
           return void 0;
         }
@@ -6837,8 +7278,15 @@ function tryAcquireLinkLock(options) {
       return refused(err);
     }
     const stillAtName = () => {
-      var _a2;
-      const now = io.stat(lockPath);
+      var _a3;
+      let now;
+      try {
+        now = activeIo.statOrThrow(lockPath);
+      } catch (err) {
+        removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+        lost.add(nonce);
+        return refused(err);
+      }
       if (!now || !isRegular(now) || id !== void 0 && fileIdentity(now) !== id) {
         lost.add(nonce);
         return void 0;
@@ -6846,17 +7294,19 @@ function tryAcquireLinkLock(options) {
       if (id === void 0) {
         let mine;
         try {
-          mine = io.read(lockPath);
+          mine = activeIo.read(lockPath);
         } catch (err) {
+          removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+          lost.add(nonce);
           return refused(err);
         }
-        if (((_a2 = mine == null ? void 0 : mine.payload) == null ? void 0 : _a2.pid) !== process.pid || mine.payload.nonce !== nonce) {
+        if (((_a3 = mine == null ? void 0 : mine.payload) == null ? void 0 : _a3.pid) !== process.pid || mine.payload.nonce !== nonce) {
           lost.add(nonce);
           return void 0;
         }
       }
       if (Date.now() - writtenAt >= staleMs / 2) {
-        removeAbandonedCreate(lockPath, nonce, id, io);
+        removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
         lost.add(nonce);
         return void 0;
       }
@@ -6865,49 +7315,57 @@ function tryAcquireLinkLock(options) {
     const firstCheck = stillAtName();
     if (firstCheck !== true) return firstCheck;
     const prefix = path6.basename(lockPath) + PARKED_INFIX;
-    let parkedNames;
-    try {
-      parkedNames = fs5.readdirSync(dir);
-    } catch {
-      parkedNames = void 0;
+    const dirList = readLockDirEntries(dir, activeIo);
+    if (!dirList.ok) {
+      removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+      lost.add(nonce);
+      return refused(dirList.error);
     }
+    const parkedNames = dirList.names;
     let sawParked = false;
-    if (parkedNames) {
-      for (const name of parkedNames) {
-        if (!name.startsWith(prefix)) continue;
-        sawParked = true;
-        const file = path6.join(dir, name);
-        let pInfo;
-        let unreadable = false;
-        try {
-          pInfo = io.read(file);
-        } catch {
-          unreadable = true;
-        }
-        if (!unreadable && !pInfo) continue;
-        if (pInfo && (id !== void 0 && pInfo.id === id || ((_a = pInfo.payload) == null ? void 0 : _a.pid) === process.pid && pInfo.payload.nonce === nonce)) {
-          drop(file);
-          lost.add(nonce);
-          return void 0;
-        }
-        if (pInfo && (pInfo.marker !== void 0 || pInfo.payload === void 0)) continue;
-        const parkedAt = parkedBy(name.slice(prefix.length)).at ?? Date.now();
-        if (unreadable || pInfo && !rules(pInfo, parkedAt)) {
-          removeAbandonedCreate(lockPath, nonce, id, io);
-          lost.add(nonce);
-          if ((pInfo == null ? void 0 : pInfo.payload) !== void 0) {
-            creditParkTime(file, pInfo.mtimeMs, parkedAt);
-            linkIntoFreeName(file, lockPath, io);
-          }
-          return heldBy(pInfo);
-        }
+    for (const name of parkedNames) {
+      if (!name.startsWith(prefix)) continue;
+      sawParked = true;
+      const file = path6.join(dir, name);
+      let pInfo;
+      let readErr;
+      try {
+        pInfo = activeIo.read(file);
+      } catch (err) {
+        readErr = err;
+      }
+      if (readErr) {
+        removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+        lost.add(nonce);
+        return refused(readErr);
+      }
+      if (!pInfo) continue;
+      if (id !== void 0 && pInfo.id === id || ((_a2 = pInfo.payload) == null ? void 0 : _a2.pid) === process.pid && pInfo.payload.nonce === nonce) {
+        drop(file);
+        lost.add(nonce);
+        return void 0;
+      }
+      if (pInfo.marker !== void 0 || pInfo.payload === void 0) continue;
+      const parkedAt = parkedBy(name.slice(prefix.length)).at ?? Date.now();
+      if (!rules(pInfo, parkedAt)) {
+        removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+        lost.add(nonce);
+        creditParkTime(file, pInfo.mtimeMs, parkedAt);
+        linkIntoFreeName(file, lockPath, activeIo);
+        return heldBy(pInfo);
       }
     }
     if (sawParked) {
       const secondCheck = stillAtName();
       if (secondCheck !== true) return secondCheck;
     }
-    return { acquired: true, lockPath, handle: makeHandle(lockPath, nonce, staleMs, id) };
+    const postCross = probeCrossLockConflict(makeIoWait());
+    if (postCross) {
+      removeAbandonedCreate(lockPath, nonce, id, activeIo, fallbackHint);
+      lost.add(nonce);
+      return postCross;
+    }
+    return { acquired: true, lockPath, handle: makeHandle(lockPath, nonce, staleMs, id, fallbackHint) };
   };
   try {
     let rounds = 0;
@@ -6915,9 +7373,11 @@ function tryAcquireLinkLock(options) {
     for (; ; ) {
       if (!afterWait && rounds++ >= MAX_ROUNDS) break;
       afterWait = false;
+      waitedOut = false;
       const made = createLock(crypto.randomBytes(8).toString("hex"));
       if (made) return made;
       if (waitedOut) {
+        waitedOut = false;
         afterWait = true;
         continue;
       }
@@ -6968,37 +7428,188 @@ function tryAcquireLinkLock(options) {
       sweepParked(lockPath, rules, io);
       takeStaleLock(lockPath, info, rules, io);
     }
-    let last;
-    try {
-      last = io.read(lockPath);
-    } catch (err) {
-      return refused(err);
+    const tailIo = makeIoWait();
+    let tailRetries = 0;
+    for (; ; ) {
+      let cur;
+      try {
+        cur = tailIo.read(lockPath);
+      } catch (err) {
+        return refused(err);
+      }
+      if (cur) {
+        if (cur.marker !== void 0) {
+          if (cur.markerPid === process.pid) {
+            removePlaceholder(lockPath, { text: cur.marker, id: cur.id });
+            let afterRemove;
+            try {
+              afterRemove = tailIo.read(lockPath);
+            } catch (err) {
+              return refused(err);
+            }
+            if (!afterRemove) continue;
+            if (tailRetries++ < MAX_ROUNDS) {
+              if (tailIo.more()) tailIo.pause();
+              continue;
+            }
+            return refused(Object.assign(new Error(`lock placeholder could not be cleared: ${lockPath}`), { code: "EBUSY" }));
+          }
+          if (!rules(cur, Date.now())) return heldBy(cur);
+          if (tailRetries++ < MAX_ROUNDS) {
+            sweepParked(lockPath, rules, tailIo);
+            takeStaleLock(lockPath, cur, rules, tailIo);
+            continue;
+          }
+          return refused(Object.assign(new Error(`stale lock placeholder could not be reclaimed: ${lockPath}`), { code: "EBUSY" }));
+        }
+        if (!rules(cur, Date.now())) return heldBy(cur);
+        if (tailRetries++ < MAX_ROUNDS) {
+          sweepParked(lockPath, rules, tailIo);
+          takeStaleLock(lockPath, cur, rules, tailIo);
+          continue;
+        }
+        return refused(Object.assign(new Error(`stale lock file could not be reclaimed: ${lockPath}`), { code: "EBUSY" }));
+      }
+      waitedOut = false;
+      const tail = createLock(crypto.randomBytes(8).toString("hex"), tailIo);
+      if (tail) return tail;
+      if (waitedOut) {
+        waitedOut = false;
+        continue;
+      }
+      let holder;
+      try {
+        holder = tailIo.read(lockPath);
+      } catch (err) {
+        return refused(err);
+      }
+      if (holder) {
+        if (holder.marker === void 0 && !rules(holder, Date.now())) return heldBy(holder);
+        if (tailRetries++ < MAX_ROUNDS) continue;
+        return refused(Object.assign(new Error(`stale lock contention exhausted: ${lockPath}`), { code: "EBUSY" }));
+      }
+      if (tailRetries++ < MAX_ROUNDS && tailIo.more()) {
+        tailIo.pause();
+        continue;
+      }
+      return refused(Object.assign(new Error(`lock path remained transiently busy after retries: ${lockPath}`), { code: "EBUSY" }));
     }
-    return last ? heldBy(last) : createLock(crypto.randomBytes(8).toString("hex")) ?? heldBy(void 0);
   } finally {
     forgetParked();
   }
 }
-function probeLinkLock(options) {
-  var _a, _b;
-  const lockPath = (options == null ? void 0 : options.lockPath) ? path6.resolve(options.lockPath) : defaultLinkLockPath();
-  const staleMs = leaseMs(options == null ? void 0 : options.staleMs);
+function probeParkedLockFile(parkedFile, baseLockPath, parkedSuffix, staleMs, probeIo) {
   const malformedGraceMs = Math.min(MAX_MALFORMED_GRACE_MS, staleMs);
   const hardMaxMs = Math.max(HARD_MAX_AGE_MS, staleMs * 2);
+  let pInfo;
+  try {
+    pInfo = probeIo.read(parkedFile);
+  } catch (err) {
+    const e = err;
+    return { held: true, lockPath: parkedFile, reason: e.code === "MRVC_SYMLINK" ? "symlink" : "io_error", error: e.message };
+  }
+  if (!pInfo || pInfo.marker !== void 0 || pInfo.payload === void 0) {
+    return { held: false, lockPath: baseLockPath };
+  }
+  const parkedAt = parkedBy(parkedSuffix).at ?? Date.now();
+  if (isReclaimable(pInfo, baseLockPath, staleMs, malformedGraceMs, hardMaxMs, parkedAt)) {
+    return { held: false, lockPath: baseLockPath };
+  }
+  return {
+    held: true,
+    lockPath: baseLockPath,
+    owner: pInfo.payload.owner,
+    pid: pInfo.payload.pid,
+    projectRoot: typeof pInfo.payload.projectRoot === "string" ? pInfo.payload.projectRoot : void 0,
+    reason: "held"
+  };
+}
+function probeSiblingDeviceLocks(globalPath, staleMs, probeIo, dirEntries, matchesFilter) {
+  if (!dirEntries.ok) {
+    return { held: true, lockPath: globalPath, reason: "io_error", error: dirEntries.error.message };
+  }
+  const dir = path6.dirname(globalPath);
+  const { liveRe, parkedRe } = siblingDevicePatterns(globalPath);
+  const accept = (res) => matchesFilter ? matchesFilter(res) : res.held;
+  for (const name of dirEntries.names) {
+    if (!liveRe.test(name)) continue;
+    const devPath = path6.join(dir, name);
+    const devRes = probeSingleLinkLock(devPath, staleMs, probeIo, dirEntries);
+    if (accept(devRes)) return devRes;
+  }
+  for (const name of dirEntries.names) {
+    const m = parkedRe.exec(name);
+    if (!m) continue;
+    const baseDevPath = path6.join(dir, m[1]);
+    const pRes = probeParkedLockFile(path6.join(dir, name), baseDevPath, m[2], staleMs, probeIo);
+    if (accept(pRes)) return pRes;
+  }
+  return { held: false, lockPath: globalPath };
+}
+function probeSingleLinkLock(lockPath, staleMs, io, dirEntries) {
+  var _a, _b, _c;
+  const malformedGraceMs = Math.min(MAX_MALFORMED_GRACE_MS, staleMs);
+  const hardMaxMs = Math.max(HARD_MAX_AGE_MS, staleMs * 2);
+  const probeIo = io ?? makeIoWait();
   let info;
   try {
-    info = readLock(lockPath);
+    info = probeIo.read(lockPath);
   } catch (err) {
     const e = err;
     return { held: true, lockPath, reason: e.code === "MRVC_SYMLINK" ? "symlink" : "io_error", error: e.message };
   }
-  if (!info) return { held: false, lockPath };
-  if (info.marker !== void 0) {
-    const alive = info.markerPid !== void 0 && info.markerPid !== process.pid && isPidAlive(info.markerPid);
-    return alive ? { held: true, lockPath, pid: info.markerPid, reason: "held" } : { held: false, lockPath };
+  if (info) {
+    if (info.marker !== void 0) {
+      const alive = info.markerPid !== void 0 && info.markerPid !== process.pid && isPidAlive(info.markerPid);
+      if (alive) return { held: true, lockPath, pid: info.markerPid, reason: "held" };
+    } else if (!isReclaimable(info, lockPath, staleMs, malformedGraceMs, hardMaxMs, Date.now())) {
+      return {
+        held: true,
+        lockPath,
+        owner: (_a = info.payload) == null ? void 0 : _a.owner,
+        pid: (_b = info.payload) == null ? void 0 : _b.pid,
+        projectRoot: typeof ((_c = info.payload) == null ? void 0 : _c.projectRoot) === "string" ? info.payload.projectRoot : void 0,
+        reason: "held"
+      };
+    }
   }
-  if (isReclaimable(info, lockPath, staleMs, malformedGraceMs, hardMaxMs, Date.now())) return { held: false, lockPath };
-  return { held: true, lockPath, owner: (_a = info.payload) == null ? void 0 : _a.owner, pid: (_b = info.payload) == null ? void 0 : _b.pid, reason: "held" };
+  const dir = path6.dirname(lockPath);
+  const entries = dirEntries ?? readLockDirEntries(dir, probeIo);
+  if (!entries.ok) {
+    return { held: true, lockPath, reason: "io_error", error: entries.error.message };
+  }
+  const prefix = path6.basename(lockPath) + PARKED_INFIX;
+  for (const name of entries.names) {
+    if (!name.startsWith(prefix)) continue;
+    const pRes = probeParkedLockFile(path6.join(dir, name), lockPath, name.slice(prefix.length), staleMs, probeIo);
+    if (pRes.held) return pRes;
+  }
+  return { held: false, lockPath };
+}
+function probeLinkLock(options) {
+  var _a;
+  const staleMs = leaseMs(options == null ? void 0 : options.staleMs);
+  const filterProject = normalizeLockProjectRoot(options == null ? void 0 : options.projectRoot);
+  const probeIo = makeIoWait();
+  const matchesFilter = (res) => {
+    if (!res.held) return false;
+    if (!filterProject) return true;
+    if (!res.projectRoot) return true;
+    return normalizeLockProjectRoot(res.projectRoot) === filterProject;
+  };
+  if (options == null ? void 0 : options.lockPath) {
+    const res = probeSingleLinkLock(path6.resolve(options.lockPath), staleMs, probeIo);
+    return matchesFilter(res) ? res : { held: false, lockPath: res.lockPath };
+  }
+  const globalPath = defaultLinkLockPath();
+  const dirEntries = readLockDirEntries(path6.dirname(globalPath), probeIo);
+  const globalRes = probeSingleLinkLock(globalPath, staleMs, probeIo, dirEntries);
+  if (matchesFilter(globalRes)) return globalRes;
+  if ((_a = options == null ? void 0 : options.deviceId) == null ? void 0 : _a.trim()) {
+    const devRes = probeSingleLinkLock(deviceLinkLockPath(options.deviceId), staleMs, probeIo, dirEntries);
+    return matchesFilter(devRes) ? devRes : { held: false, lockPath: devRes.lockPath };
+  }
+  return probeSiblingDeviceLocks(globalPath, staleMs, probeIo, dirEntries, matchesFilter);
 }
 
 // src/core/toolchain.ts
@@ -7450,8 +8061,8 @@ function installFromRecord(rec) {
 }
 
 // src/mcp/tools.ts
-var fs24 = __toESM(require("fs"));
-var path25 = __toESM(require("path"));
+var fs26 = __toESM(require("fs"));
+var path27 = __toESM(require("path"));
 var import_child_process4 = require("child_process");
 var import_async_hooks = require("async_hooks");
 
@@ -9568,6 +10179,7 @@ function singleFileSpawnArg(target) {
 var fs12 = __toESM(require("fs"));
 var path13 = __toESM(require("path"));
 var ADDRESS_RE = /^0x[0-9a-fA-F]{1,8}$/;
+var ADAPTER_SERIAL_RE = /^[A-Za-z0-9_.:-]+$/;
 function inferFlashAddress(sourcePaths) {
   for (const p of sourcePaths) {
     const base = p.replace(/\\/g, "/").split("/").pop().toLowerCase();
@@ -9609,6 +10221,16 @@ function checkedHexBase(text) {
   if (!eof || base === void 0) throw new Error("Intel HEX: missing EOF record or no data records \u2014 rebuild the project first");
   return base;
 }
+var SCRIPT_TAG_RE = /^[A-Za-z0-9_-]{1,48}$/;
+function freshFlashScriptTag() {
+  return `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+function cleanupFlashScript(scriptPath) {
+  try {
+    fs12.rmSync(scriptPath, { force: true });
+  } catch {
+  }
+}
 function openocdLogArgs(logPath) {
   return ["-l", logPath.replace(/\\/g, "/")];
 }
@@ -9616,9 +10238,15 @@ var TRANSIENT_OPEN_RE = /wlink open error|unknown wch-link|(?:unable to open|cou
 function transientOpenOcdFailure(logText) {
   return TRANSIENT_OPEN_RE.test(logText);
 }
-function prepareFlash(opts) {
+function buildFlashPlan(opts) {
   if (!ADDRESS_RE.test(opts.address)) {
     throw new Error(`Invalid flash address "${opts.address}" (expected form 0x00000000)`);
+  }
+  if (opts.adapterSerial !== void 0 && !ADAPTER_SERIAL_RE.test(opts.adapterSerial)) {
+    throw new Error(`Invalid adapter serial "${opts.adapterSerial}"`);
+  }
+  if (opts.scriptTag !== void 0 && !SCRIPT_TAG_RE.test(opts.scriptTag)) {
+    throw new Error(`Invalid flash script tag "${opts.scriptTag}"`);
   }
   if (/[\r\n]/.test(opts.firmware)) {
     throw new Error("invalid firmware path (line break): " + opts.firmware);
@@ -9688,14 +10316,23 @@ function prepareFlash(opts) {
     prog.push("exit");
     steps.push(prog.join(" "));
   }
-  const scriptPath = path13.join(opts.buildDir, "mrvc_flash.cfg");
+  const scriptFile = opts.scriptTag ? `mrvc_flash.${opts.scriptTag}.cfg` : "mrvc_flash.cfg";
+  const scriptPath = path13.join(opts.buildDir, scriptFile);
+  const scriptText = steps.join("\n") + "\n";
+  const args = ["-f", opts.boardCfg];
+  if (opts.adapterSerial) args.push("-c", `adapter serial ${opts.adapterSerial}`);
+  args.push("-f", scriptPath);
+  return { scriptPath, args, scriptText };
+}
+function prepareFlash(opts) {
+  const built = buildFlashPlan(opts);
   try {
     fs12.rmSync(path13.join(opts.buildDir, "mrs2_flash.cfg"), { force: true });
   } catch {
   }
-  fs12.mkdirSync(path13.dirname(scriptPath), { recursive: true });
-  fs12.writeFileSync(scriptPath, encodeArtifact(steps.join("\n") + "\n"));
-  return { scriptPath, args: ["-f", opts.boardCfg, "-f", scriptPath] };
+  fs12.mkdirSync(path13.dirname(built.scriptPath), { recursive: true });
+  fs12.writeFileSync(built.scriptPath, encodeArtifact(built.scriptText));
+  return built;
 }
 
 // src/core/powerCycle.ts
@@ -9703,10 +10340,13 @@ var fs13 = __toESM(require("fs"));
 var os2 = __toESM(require("os"));
 var path14 = __toESM(require("path"));
 function preparePowerPass(opts) {
+  if (opts.adapterSerial !== void 0 && !ADAPTER_SERIAL_RE.test(opts.adapterSerial)) {
+    throw new Error(`Invalid adapter serial "${opts.adapterSerial}"`);
+  }
   const rail = opts.voltage === "5v" ? "pow5v" : "pow3v3";
-  const args = [
-    "-f",
-    opts.boardCfg,
+  const args = ["-f", opts.boardCfg];
+  if (opts.adapterSerial) args.push("-c", `adapter serial ${opts.adapterSerial}`);
+  args.push(
     "-c",
     "gdb_port disabled",
     "-c",
@@ -9715,7 +10355,7 @@ function preparePowerPass(opts) {
     "tcl_port disabled",
     "-c",
     `${rail} ${opts.state}`
-  ];
+  );
   args.push("-c", opts.state === "off" ? "echo MRVC_POWER_OFF_OK" : "echo MRVC_POWER_ON_OK");
   args.push("-c", "init");
   if (opts.state === "on" && opts.halt) args.push("-c", "halt");
@@ -9736,7 +10376,7 @@ function tempPowerLogPath(base, attempt) {
   }
   return path14.join(dir, `${base}.${process.pid}-${attempt}-${Date.now().toString(36)}.log`);
 }
-function freshLogPath(root, buildDir, base, attempt) {
+function freshLogPath(root, buildDir, base, attempt, logTag) {
   const rootAbs = path14.resolve(root);
   const buildAbs = path14.resolve(buildDir);
   if (buildAbs !== rootAbs && !buildAbs.startsWith(rootAbs + path14.sep)) throw new Error("power log path escaped the project root");
@@ -9752,6 +10392,15 @@ function freshLogPath(root, buildDir, base, attempt) {
   } catch {
   }
   const dir = path14.join(rootAbs, ...POWER_LOG_DIR);
+  if (logTag && /^[A-Za-z0-9_-]{1,48}$/.test(logTag)) {
+    const tagged = path14.join(dir, `${base}.${logTag}-${attempt}.log`);
+    try {
+      fs13.rmSync(tagged, { force: true });
+    } catch {
+      return tempPowerLogPath(base, attempt);
+    }
+    return tagged;
+  }
   const primary = path14.join(dir, `${base}.log`);
   try {
     const st = fs13.lstatSync(primary);
@@ -9782,7 +10431,205 @@ function powerPassVerdict(state, exitCode, logText, attempt) {
 var fs14 = __toESM(require("fs"));
 var os3 = __toESM(require("os"));
 var path15 = __toESM(require("path"));
+var import_string_decoder = require("string_decoder");
 var import_child_process2 = require("child_process");
+var liveBridgeChildren = /* @__PURE__ */ new Set();
+var bridgeShuttingDown = false;
+function setBridgeShuttingDown(shuttingDown) {
+  bridgeShuttingDown = shuttingDown;
+}
+async function terminateBridgeChildren() {
+  const deadline = Date.now() + 2500;
+  while (liveBridgeChildren.size > 0 && Date.now() < deadline) {
+    const running = [...liveBridgeChildren];
+    for (const proc of running) killChildTree(proc);
+    const remainingMs = Math.max(50, deadline - Date.now());
+    await Promise.race([
+      Promise.allSettled(
+        running.map(
+          (proc) => (proc.exitCode ?? null) !== null || (proc.signalCode ?? null) !== null ? Promise.resolve() : new Promise((resolve19) => proc.once("close", () => resolve19()))
+        )
+      ),
+      new Promise((resolve19) => setTimeout(resolve19, remainingMs))
+    ]);
+    for (const proc of running) {
+      if ((proc.exitCode ?? null) !== null || (proc.signalCode ?? null) !== null) {
+        liveBridgeChildren.delete(proc);
+      }
+    }
+    if (running.length === liveBridgeChildren.size && running.every((p) => liveBridgeChildren.has(p))) {
+      break;
+    }
+  }
+  liveBridgeChildren.clear();
+}
+function killChildTree(proc) {
+  if ((proc.exitCode ?? null) !== null || (proc.signalCode ?? null) !== null) return;
+  const pid = proc.pid;
+  if (process.platform === "win32") {
+    if (pid) {
+      try {
+        const killer = (0, import_child_process2.spawn)(
+          path15.join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "taskkill.exe"),
+          ["/PID", String(pid), "/T", "/F"],
+          { windowsHide: true, stdio: "ignore" }
+        );
+        const direct = () => {
+          try {
+            proc.kill();
+          } catch {
+          }
+        };
+        killer.on("error", direct);
+        killer.on("close", (code) => {
+          if (code !== 0) direct();
+        });
+        return;
+      } catch {
+      }
+    }
+    try {
+      proc.kill();
+    } catch {
+    }
+    return;
+  }
+  if (pid) {
+    try {
+      process.kill(-pid, "SIGKILL");
+      return;
+    } catch {
+    }
+  }
+  try {
+    proc.kill();
+  } catch {
+  }
+}
+function execFileCancellable(exe, args, opts) {
+  var _a;
+  if (bridgeShuttingDown || ((_a = opts.signal) == null ? void 0 : _a.aborted)) {
+    return Promise.resolve({ stdout: "", stderr: "", exitCode: null, cancelled: true, timedOut: false, error: "operation cancelled" });
+  }
+  const maxBytes = opts.maxBytes ?? 8 * 1024 * 1024;
+  return new Promise((resolve19) => {
+    var _a2, _b, _c, _d;
+    let proc;
+    try {
+      proc = (0, import_child_process2.spawn)(exe, args, {
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+    } catch (e) {
+      resolve19({ stdout: "", stderr: "", exitCode: null, cancelled: false, timedOut: false, error: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    liveBridgeChildren.add(proc);
+    proc.once("close", () => liveBridgeChildren.delete(proc));
+    proc.once("error", () => liveBridgeChildren.delete(proc));
+    const stdoutDec = new import_string_decoder.StringDecoder("utf8");
+    const stderrDec = new import_string_decoder.StringDecoder("utf8");
+    let stdout = "";
+    let stderr = "";
+    let stdoutLineBuf = "";
+    const emitStdoutLines = (text, flush = false) => {
+      if (!opts.onStdoutLine) return;
+      stdoutLineBuf += text;
+      const parts = stdoutLineBuf.split(/\r?\n/);
+      stdoutLineBuf = flush ? "" : parts.pop() ?? "";
+      for (const line of parts) {
+        if (line.length > 0) {
+          try {
+            opts.onStdoutLine(line);
+          } catch {
+          }
+        }
+      }
+      if (flush && stdoutLineBuf.length > 0) {
+        const tail = stdoutLineBuf;
+        stdoutLineBuf = "";
+        try {
+          opts.onStdoutLine(tail);
+        } catch {
+        }
+      }
+    };
+    let settled = false;
+    let cancelled = false;
+    let timedOut = false;
+    let timer = null;
+    let grace = null;
+    const finish = (res) => {
+      var _a3;
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (grace) clearTimeout(grace);
+      if (onAbort) (_a3 = opts.signal) == null ? void 0 : _a3.removeEventListener("abort", onAbort);
+      resolve19(res);
+    };
+    const flushStreams = () => {
+      const remOut = stdoutDec.end();
+      if (stdout.length < maxBytes) stdout += remOut;
+      emitStdoutLines(remOut, true);
+      if (stderr.length < maxBytes) stderr += stderrDec.end();
+    };
+    const scheduleGrace = () => {
+      if (grace) return;
+      grace = setTimeout(() => {
+        flushStreams();
+        finish({
+          stdout,
+          stderr,
+          exitCode: null,
+          cancelled,
+          timedOut,
+          error: cancelled ? "operation cancelled" : timedOut ? `operation timed out after ${opts.timeout} ms` : void 0
+        });
+      }, 1e3);
+    };
+    (_a2 = proc.stdout) == null ? void 0 : _a2.on("data", (chunk) => {
+      const text = typeof chunk === "string" ? chunk : stdoutDec.write(chunk);
+      if (stdout.length < maxBytes) stdout += text;
+      emitStdoutLines(text, false);
+    });
+    (_b = proc.stderr) == null ? void 0 : _b.on("data", (chunk) => {
+      if (stderr.length < maxBytes) stderr += typeof chunk === "string" ? chunk : stderrDec.write(chunk);
+    });
+    const onAbort = () => {
+      if (settled || cancelled) return;
+      cancelled = true;
+      killChildTree(proc);
+      scheduleGrace();
+    };
+    (_c = opts.signal) == null ? void 0 : _c.addEventListener("abort", onAbort, { once: true });
+    if ((_d = opts.signal) == null ? void 0 : _d.aborted) onAbort();
+    if (opts.timeout > 0) {
+      timer = setTimeout(() => {
+        if (settled || timedOut) return;
+        timedOut = true;
+        killChildTree(proc);
+        scheduleGrace();
+      }, opts.timeout);
+    }
+    proc.on("error", (e) => {
+      flushStreams();
+      finish({ stdout, stderr, exitCode: null, cancelled, timedOut, error: e.message });
+    });
+    proc.on("close", (code) => {
+      flushStreams();
+      finish({
+        stdout,
+        stderr,
+        exitCode: code,
+        cancelled,
+        timedOut,
+        error: cancelled ? "operation cancelled" : timedOut ? `operation timed out after ${opts.timeout} ms` : code !== 0 && !stdout.trim() ? stderr.trim() || `process exited with code ${code}` : void 0
+      });
+    });
+  });
+}
 var systemRoot = process.env.SystemRoot ?? "C:\\Windows";
 var POWERSHELL_X86 = path15.join(systemRoot, "SysWOW64", "WindowsPowerShell", "v1.0", "powershell.exe");
 var POWERSHELL_X64 = path15.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -9837,11 +10684,144 @@ function resolveCommLib(install, platform = process.platform) {
     return null;
   }
 }
+function psDeclarations() {
+  const decl = (name, entry, sig) => `  [DllImport("McuCompilerDll.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "${entry}")]
+  public static extern int ${name}(${sig});
+`;
+  return `
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+public static class McuLink {
+` + decl("QueryRProtect", "MRSFunc_QueryRProtect", "int chipId, int clk") + decl("EnableRProtect", "MRSFunc_EnableRProtect", "int chipId, int clk") + decl("DisableRProtect", "MRSFunc_DisableRProtect", "int chipId, int clk") + decl("DisableDbgInterface", "MRSFunc_DisableDbgInterface", "int chipId, int clk") + decl("GetLinkedMCUID", "MRSFunc_GetLinkedMCUID", "") + decl("GetMemType", "MRSFunc_GetMemType", "int chipId, int clk") + decl("SetMemType", "MRSFunc_SetMemType", "int chipId, int clk, int val") + decl("ClearCodeFlash", "MRSFunc_ClearCodeFlash", "int chipId, int clk, int mode") + decl("SetTargetChip", "McuCompiler_SetTargetChip", "int chipId, int dbgMode") + decl("SetLinkIndex", "McuCompiler_SetLinkIndex", "int index") + decl("OpenDevice", "McuCompiler_OpenDevice", "") + decl("CloseDevice", "McuCompiler_CloseDevice", "") + decl("CompareVersion", "McuCompiler_CompareVersion", "string path, ref int a, ref int b") + // sdiPrint only: MRSFunc_FlashOperationExB is the same entry MRS2's
+  // DownloadOperation binds; flags = RESET(1) | SDIPrintf(16) performs the
+  // one sequence the WCH link needs before it forwards SDI data.
+  decl("GetDeviceVersion", "McuCompiler_GetDeviceVersion", "ref int a, ref int b") + decl("FlashOperationExB", "MRSFunc_FlashOperationExB", "int chipId, int clk, int flags, uint address, string path") + `
+}
+'@;
+Add-Type -TypeDefinition $code;
+`;
+}
 var PS_CURLY_QUOTES = /[\u2018\u2019\u201A\u201B]/;
 function assertPsSafePath(value, what) {
+  if (/[\x00-\x1f]/.test(value)) {
+    throw new Error(`${what} contains unsafe control characters`);
+  }
   if (PS_CURLY_QUOTES.test(value)) {
     throw new Error(`${what} contains a character PowerShell treats as a string delimiter (\u2018/\u2019/\u201A/\u201B): ${value}`);
   }
+}
+function assertPsInt(value, what) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new Error(`${what} must be an integer (got ${JSON.stringify(value)})`);
+  }
+}
+function assertPsUint32(value, what) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 4294967295) {
+    throw new Error(`${what} must be an unsigned 32-bit integer (got ${JSON.stringify(value)})`);
+  }
+  return value >>> 0;
+}
+function buildPsScript(commLib, op, args) {
+  const { chipId, clkSpeed, dbgMode } = args;
+  assertPsInt(chipId, "chipId");
+  assertPsInt(clkSpeed, "clkSpeed");
+  assertPsInt(dbgMode, "dbgMode");
+  if (args.eraseMode !== void 0) assertPsInt(args.eraseMode, "eraseMode");
+  if (args.memVal !== void 0) assertPsInt(args.memVal, "memVal");
+  if (args.flashAddress !== void 0) assertPsInt(args.flashAddress, "flashAddress");
+  if (args.linkIndex !== void 0) {
+    assertPsInt(args.linkIndex, "linkIndex");
+    if (args.linkIndex < 0 || args.linkIndex > 15) throw new Error(`linkIndex out of range (0..15): ${args.linkIndex}`);
+  }
+  assertPsSafePath(commLib.dir, "communication library directory");
+  if (args.wcfgPath !== void 0) assertPsSafePath(args.wcfgPath, "firmware-config path");
+  if (args.flashPath !== void 0) assertPsSafePath(args.flashPath, "firmware path");
+  const initQueryMcuId = op === "queryMcuId" ? `  $r.init = 'missing-wcfg';
+` + (args.wcfgPath ? `  try {
+    $r.init = 'failed';
+    if ([McuLink]::OpenDevice() -eq 0) {
+      try {
+        $ia = 0; $ib = 0;
+        $rc = [McuLink]::CompareVersion('${String(args.wcfgPath).replace(/'/g, "''")}', [ref]$ia, [ref]$ib);
+        if ($rc -eq 0) { $r.init = 'ok' } else { $r.init = 'upgrade-needed' }
+      } finally { [void][McuLink]::CloseDevice(); }
+    }
+  } catch { }
+` : "") : "";
+  const setIdxLine = args.linkIndex !== void 0 ? `  [void][McuLink]::SetLinkIndex(${args.linkIndex});
+` : "";
+  const pre = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);
+Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetDllDirectory(string path);';
+[void][Win32.Native]::SetDllDirectory('${commLib.dir.replace(/'/g, "''")}');
+` + psDeclarations() + `$r = @{op='${op}'};
+try {
+` + setIdxLine + `  if ('${op}' -ne 'queryMcuId' -and '${op}' -ne 'sdiPrint') { [void][McuLink]::SetTargetChip(${chipId}, ${dbgMode}); }
+`;
+  let body;
+  switch (op) {
+    case "queryMcuId":
+      body = initQueryMcuId + `  $v = [McuLink]::GetLinkedMCUID(); $r.result = $v;
+`;
+      break;
+    case "queryRpt":
+      body = `  $v = [McuLink]::QueryRProtect(${chipId}, ${clkSpeed}); $r.result = $v;
+`;
+      break;
+    case "enableRpt":
+      body = `  [void][McuLink]::EnableRProtect(${chipId}, ${clkSpeed}); Start-Sleep -Milliseconds 200;
+  $v = [McuLink]::QueryRProtect(${chipId}, ${clkSpeed}); $r.result = $v; $r.ok = ($v -eq 3);
+`;
+      break;
+    case "disableRpt":
+      body = `  [void][McuLink]::DisableRProtect(${chipId}, ${clkSpeed}); Start-Sleep -Milliseconds 200;
+  $v = [McuLink]::QueryRProtect(${chipId}, ${clkSpeed}); $r.result = $v; $r.ok = ($v -eq 4);
+`;
+      break;
+    case "disableDbg":
+      body = `  $v = [McuLink]::DisableDbgInterface(${chipId}, ${clkSpeed}); $r.result = $v;
+`;
+      break;
+    case "clearCodeFlash": {
+      const mode = args.eraseMode ?? 0;
+      body = `  $v = [McuLink]::ClearCodeFlash(${chipId}, ${clkSpeed}, ${mode}); $r.result = $v; $r.ok = ($v -eq 0);
+`;
+      break;
+    }
+    case "getMemType":
+      body = `  $v = [McuLink]::GetMemType(${chipId}, ${clkSpeed}); $r.result = $v;
+`;
+      break;
+    case "setMemType": {
+      const val = args.memVal ?? 0;
+      body = `  $v = [McuLink]::SetMemType(${chipId}, ${clkSpeed}, ${val}); $r.result = $v; $r.ok = ($v -eq 0);
+`;
+      break;
+    }
+    case "sdiPrint": {
+      const addr = assertPsUint32(args.flashAddress ?? 0, "flashAddress");
+      const hexPath = String(args.flashPath ?? "").replace(/'/g, "''");
+      body = `  if ([McuLink]::OpenDevice() -ne 0) { $r.error = 'McuCompiler_OpenDevice failed'; }
+  else {
+    try {
+      $ga = 0; $gb = 0; [void][McuLink]::GetDeviceVersion([ref]$ga, [ref]$gb);
+      [void][McuLink]::SetTargetChip(${chipId}, ${dbgMode});
+      $v = [McuLink]::FlashOperationExB(${chipId}, ${clkSpeed}, 17, [uint32]${addr}, '${hexPath}');
+      $r.result = $v; $r.ok = ($v -eq 0);
+    } finally { [void][McuLink]::CloseDevice(); }
+  }
+`;
+      break;
+    }
+    default:
+      throw new Error(`unknown wlink op: ${op}`);
+  }
+  const post = `} catch {
+  $r.error = $_.Exception.Message;
+}
+$r | ConvertTo-Json -Compress | Write-Output;
+`;
+  return pre + body + post;
 }
 function loadMcuLib(koffi, libPath) {
   try {
@@ -9863,6 +10843,188 @@ function loadMcuLib(koffi, libPath) {
       throw first instanceof Error ? first : new Error(String(first));
     }
   }
+}
+async function runWlinkOpPosix(install, op, args, koffiModule, platform = process.platform) {
+  if (args.linkIndex !== void 0 && args.linkIndex > 0) {
+    return {
+      op,
+      ok: false,
+      error: "WCH CommunicationLib on Linux/macOS (libmcuupdate) does not support selecting WCH-Link index > 0 \u2014 keep only the target WCH-Link connected for Download Settings / chip operations."
+    };
+  }
+  const commLib = resolveCommLib(install, platform);
+  if (!commLib) {
+    return {
+      op,
+      ok: false,
+      error: `WCH CommunicationLib (${mcuLibFileName(platform)}) not found under the MounRiver installation`
+    };
+  }
+  let koffi;
+  if (koffiModule !== void 0) {
+    if (!koffiModule) {
+      return { op, ok: false, error: "the koffi dependency is missing from this MRVC installation" };
+    }
+    koffi = koffiModule;
+  } else {
+    try {
+      koffi = require("koffi");
+    } catch {
+      try {
+        koffi = require("../vendor-ffi/node_modules/koffi");
+      } catch {
+        return { op, ok: false, error: "the koffi dependency is missing from this MRVC installation" };
+      }
+    }
+  }
+  try {
+    const lib = loadMcuLib(koffi, commLib.mcuDll);
+    const bind = (name, n) => lib.func(name, "int", Array(n).fill("int"));
+    const SetTargetChip = bind("McuCompiler_SetTargetChip", 2);
+    const QueryRProtect = bind("MRSFunc_QueryRProtect", 2);
+    const EnableRProtect = bind("MRSFunc_EnableRProtect", 2);
+    const DisableRProtect = bind("MRSFunc_DisableRProtect", 2);
+    const DisableDbgInterface = bind("MRSFunc_DisableDbgInterface", 2);
+    const GetLinkedMCUID = bind("MRSFunc_GetLinkedMCUID", 0);
+    const GetMemType = bind("MRSFunc_GetMemType", 2);
+    const SetMemType = bind("MRSFunc_SetMemType", 3);
+    const ClearCodeFlash = bind("MRSFunc_ClearCodeFlash", 3);
+    if (op !== "queryMcuId" && op !== "sdiPrint") {
+      SetTargetChip(args.chipId, args.dbgMode);
+    }
+    let ok = false;
+    let result;
+    let initState;
+    switch (op) {
+      case "queryMcuId":
+        {
+          const wcfg = wchlinkFirmwareCfgPath(install);
+          if (!fs14.existsSync(wcfg)) {
+            initState = "missing-wcfg";
+          } else {
+            initState = "failed";
+            try {
+              const OpenDevice = bind("McuCompiler_OpenDevice", 0);
+              const CloseDevice = bind("McuCompiler_CloseDevice", 0);
+              const CompareVersion = lib.func("McuCompiler_CompareVersion", "int", ["string", "int *", "int *"]);
+              if (OpenDevice() === 0) {
+                try {
+                  initState = CompareVersion(wcfg, Buffer.alloc(4), Buffer.alloc(4)) === 0 ? "ok" : "upgrade-needed";
+                } finally {
+                  CloseDevice();
+                }
+              }
+            } catch {
+            }
+          }
+        }
+        result = GetLinkedMCUID();
+        break;
+      case "queryRpt":
+        result = QueryRProtect(args.chipId, args.clkSpeed);
+        break;
+      case "enableRpt":
+        EnableRProtect(args.chipId, args.clkSpeed);
+        await new Promise((res) => setTimeout(res, 200));
+        result = QueryRProtect(args.chipId, args.clkSpeed);
+        ok = result === 3;
+        break;
+      case "disableRpt":
+        DisableRProtect(args.chipId, args.clkSpeed);
+        await new Promise((res) => setTimeout(res, 200));
+        result = QueryRProtect(args.chipId, args.clkSpeed);
+        ok = result === 4;
+        break;
+      case "disableDbg":
+        result = DisableDbgInterface(args.chipId, args.clkSpeed);
+        break;
+      case "clearCodeFlash":
+        result = ClearCodeFlash(args.chipId, args.clkSpeed, args.eraseMode ?? 0);
+        ok = result === 0;
+        break;
+      case "getMemType":
+        result = GetMemType(args.chipId, args.clkSpeed);
+        break;
+      case "setMemType":
+        result = SetMemType(args.chipId, args.clkSpeed, args.memVal ?? 0);
+        ok = result === 0;
+        break;
+      case "sdiPrint": {
+        const OpenDevice = bind("McuCompiler_OpenDevice", 0);
+        const CloseDevice = bind("McuCompiler_CloseDevice", 0);
+        const GetDeviceVersion = lib.func("McuCompiler_GetDeviceVersion", "int", ["int *", "int *"]);
+        const FlashOperationExB = lib.func("MRSFunc_FlashOperationExB", "int", ["int", "int", "int", "uint", "string"]);
+        if (OpenDevice() !== 0) {
+          return { op, ok: false, error: "McuCompiler_OpenDevice failed" };
+        }
+        try {
+          GetDeviceVersion(Buffer.alloc(4), Buffer.alloc(4));
+          SetTargetChip(args.chipId, args.dbgMode);
+          result = FlashOperationExB(args.chipId, args.clkSpeed, 17, args.flashAddress ?? 0, args.flashPath ?? "");
+          ok = result === 0;
+        } finally {
+          CloseDevice();
+        }
+        break;
+      }
+      default:
+        throw new Error(`unknown wlink op: ${op}`);
+    }
+    return { op, ok, result, initState };
+  } catch (e) {
+    return { op, ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+function runWlinkOp(install, op, args) {
+  if (process.platform !== "win32") {
+    return runWlinkOpPosix(install, op, args);
+  }
+  const commLib = resolveCommLib(install);
+  if (!commLib || !fs14.existsSync(commLib.mcuDll)) {
+    return Promise.resolve({ op, ok: false, error: "WCH CommunicationLib (McuCompilerDll.dll) not found under the MounRiver installation" });
+  }
+  const psExe = bridgePowerShell(commLib.mcuDll);
+  if (!fs14.existsSync(psExe)) {
+    return Promise.resolve({ op, ok: false, error: "Windows PowerShell not found on this system (" + psExe + ")" });
+  }
+  let psArgs = args;
+  if (op === "queryMcuId") {
+    const wcfgPath = wchlinkFirmwareCfgPath(install);
+    psArgs = { ...args, wcfgPath: fs14.existsSync(wcfgPath) ? wcfgPath : void 0 };
+  }
+  let script;
+  let ps1;
+  try {
+    script = buildPsScript(commLib, op, psArgs);
+    ps1 = path15.join(fs14.mkdtempSync(path15.join(os3.tmpdir(), "mrvc-wlink-")), "op.ps1");
+    fs14.writeFileSync(ps1, "\uFEFF" + script, "utf-8");
+  } catch (e) {
+    return Promise.resolve({ op, ok: false, error: e instanceof Error ? e.message : String(e) });
+  }
+  const timeout = op === "clearCodeFlash" ? 12e4 : 3e4;
+  return execFileCancellable(
+    psExe,
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps1],
+    { timeout, signal: args.signal }
+  ).then((res) => {
+    try {
+      fs14.rmSync(path15.dirname(ps1), { recursive: true, force: true });
+    } catch {
+    }
+    if (res.cancelled) return { op, ok: false, error: "operation cancelled" };
+    const line = res.stdout.split(/\r?\n/).filter((l) => l.startsWith("{")).pop();
+    if (!line) {
+      return { op, ok: false, error: res.error ?? "no result from the PowerShell bridge" };
+    }
+    try {
+      const parsed = JSON.parse(line);
+      const init = parsed.init;
+      const initState = init === "ok" || init === "upgrade-needed" || init === "failed" || init === "missing-wcfg" ? init : void 0;
+      return { op, ok: parsed.ok === true, ...parsed, initState };
+    } catch {
+      return { op, ok: false, error: `unparsable bridge output: ${line}` };
+    }
+  });
 }
 function wchlinkFirmwareCfgPath(install) {
   return path15.join(install.resourcesDir, "components", "WCH", "Others", "Firmware_Link", "default", "wchlink.wcfg");
@@ -9901,28 +11063,35 @@ function expectedFirmwareVersion(cfgText, linkId, isDap = false) {
 function formatLinkVersion(n) {
   return n !== void 0 && n >= 10 && n <= 99 ? "v" + String(n).padStart(2, "0") : "?";
 }
-function buildPsFirmwareCheckScript(commLib, wcfgPath) {
+function buildPsFirmwareCheckScript(commLib, wcfgPath, linkIndex) {
   assertPsSafePath(commLib.dir, "communication library directory");
   assertPsSafePath(wcfgPath, "firmware-config path");
-  const decl = (name, entry, sig) => `  [DllImport("McuCompilerDll.dll", CallingConvention = CallingConvention.StdCall, EntryPoint = "${entry}")]
+  if (linkIndex !== void 0) {
+    assertPsInt(linkIndex, "linkIndex");
+    if (linkIndex < 0 || linkIndex > 15) throw new Error(`linkIndex out of range (0..15): ${linkIndex}`);
+  }
+  const decl = (name, entry, sig) => `  [DllImport("McuCompilerDll.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "${entry}")]
   public static extern int ${name}(${sig});
 `;
   const quoted = wcfgPath.replace(/'/g, "''");
-  return `$ErrorActionPreference='Stop';
+  const setIdxDecl = linkIndex !== void 0 ? decl("SetLinkIndex", "McuCompiler_SetLinkIndex", "int index") : "";
+  const setIdxCall = linkIndex !== void 0 ? `  [void][McuLink]::SetLinkIndex(${linkIndex});
+` : "";
+  return `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);
 Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetDllDirectory(string path);';
-[Win32.Native]::SetDllDirectory('${commLib.dir.replace(/'/g, "''")}');
+[void][Win32.Native]::SetDllDirectory('${commLib.dir.replace(/'/g, "''")}');
 $code = @'
 using System;
 using System.Runtime.InteropServices;
 public static class McuLink {
-` + decl("OpenDevice", "McuCompiler_OpenDevice", "") + decl("CloseDevice", "McuCompiler_CloseDevice", "") + decl("GetDeviceVersion", "McuCompiler_GetDeviceVersion", "ref int a, ref int b") + decl("CompareVersion", "McuCompiler_CompareVersion", "string path, ref int a, ref int b") + `
+` + setIdxDecl + decl("OpenDevice", "McuCompiler_OpenDevice", "") + decl("CloseDevice", "McuCompiler_CloseDevice", "") + decl("GetDeviceVersion", "McuCompiler_GetDeviceVersion", "ref int a, ref int b") + decl("CompareVersion", "McuCompiler_CompareVersion", "string path, ref int a, ref int b") + `
 }
 '@;
 Add-Type -TypeDefinition $code;
 $r = @{op='firmwareCheck'};
 $opened = $false;
 try {
-  $open = [McuLink]::OpenDevice();
+` + setIdxCall + `  $open = [McuLink]::OpenDevice();
   if ($open -ne 0) { $r.state = 'no-link'; }
   else {
     $opened = $true;
@@ -9956,7 +11125,7 @@ function normalizeFirmwareCheck(parsed) {
   }
   return parsed;
 }
-async function checkWCHLinkFirmware(install, koffiModule, platform = process.platform) {
+async function checkWCHLinkFirmware(install, koffiModule, platform = process.platform, linkIndex, signal) {
   const wcfg = wchlinkFirmwareCfgPath(install);
   const finish = (c) => {
     if (c.linkId !== void 0) {
@@ -9969,6 +11138,12 @@ async function checkWCHLinkFirmware(install, koffiModule, platform = process.pla
     }
     return { state: "error", ...c };
   };
+  if (platform !== "win32" && linkIndex !== void 0 && linkIndex > 0) {
+    return {
+      state: "error",
+      error: "WCH CommunicationLib on Linux/macOS (libmcuupdate) does not support selecting WCH-Link index > 0"
+    };
+  }
   if (!fs14.existsSync(wcfg)) {
     return { state: "error", error: "wchlink.wcfg not found under the MounRiver installation" };
   }
@@ -10033,44 +11208,372 @@ async function checkWCHLinkFirmware(install, koffiModule, platform = process.pla
   let script;
   let ps1;
   try {
-    script = buildPsFirmwareCheckScript(commLib, wcfg);
+    script = buildPsFirmwareCheckScript(commLib, wcfg, linkIndex);
     ps1 = path15.join(fs14.mkdtempSync(path15.join(os3.tmpdir(), "mrvc-wlink-")), "fwcheck.ps1");
     fs14.writeFileSync(ps1, "\uFEFF" + script, "utf-8");
   } catch (e) {
     return { state: "error", error: e instanceof Error ? e.message : String(e) };
   }
-  return new Promise((resolve19) => {
-    (0, import_child_process2.execFile)(
-      psExe,
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps1],
-      { timeout: 15e3, windowsHide: true },
-      (err, stdout) => {
-        try {
-          fs14.rmSync(path15.dirname(ps1), { recursive: true, force: true });
-        } catch {
-        }
-        const line = (stdout ?? "").split(/\r?\n/).filter((l) => l.startsWith("{")).pop();
-        if (!line) {
-          resolve19({ state: "error", error: (err == null ? void 0 : err.message) ?? "no result from the PowerShell bridge" });
-          return;
-        }
-        try {
-          const parsed = JSON.parse(line);
-          delete parsed.op;
-          resolve19(finish(normalizeFirmwareCheck(parsed)));
-        } catch {
-          resolve19({ state: "error", error: `unparsable bridge output: ${line}` });
+  const res = await execFileCancellable(
+    psExe,
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps1],
+    { timeout: 15e3, signal }
+  );
+  try {
+    fs14.rmSync(path15.dirname(ps1), { recursive: true, force: true });
+  } catch {
+  }
+  if (res.cancelled) return { state: "error", error: "operation cancelled" };
+  const line = res.stdout.split(/\r?\n/).filter((l) => l.startsWith("{")).pop();
+  if (!line) {
+    return { state: "error", error: res.error ?? "no result from the PowerShell bridge" };
+  }
+  try {
+    const parsed = JSON.parse(line);
+    delete parsed.op;
+    return finish(normalizeFirmwareCheck(parsed));
+  } catch {
+    return { state: "error", error: `unparsable bridge output: ${line}` };
+  }
+}
+var NATIVE_FLASH_TIMEOUT_MS = 3e5;
+function flashOperationFlags(opts) {
+  return (opts.reset ? 1 : 0) | (opts.verify ? 2 : 0) | (opts.program ? 4 : 0) | (opts.erase ? 8 : 0) | (opts.sdiPrint ? 16 : 0);
+}
+function describeMrsFuncError(code) {
+  switch (code) {
+    case 0:
+      return "OK";
+    case 1:
+      return "operation failed";
+    case 2:
+      return "WCH-Link not found / open device failed";
+    case 10001:
+      return "target MCU not connected or debug interface disabled";
+    case 10006:
+      return "chip type mismatch between project target and connected MCU";
+    default:
+      return `MRSFunc error code ${code}`;
+  }
+}
+function buildPsSlotVerify(commLib, linkIndex, expectedDeviceName, wchLinkDll) {
+  const expected = expectedDeviceName == null ? void 0 : expectedDeviceName.trim();
+  if (!expected) {
+    return {
+      dllDecl: "",
+      prelude: "",
+      closeGuard: "",
+      idxExpr: String(linkIndex),
+      idxTag: String(linkIndex)
+    };
+  }
+  assertPsSafePath(expected, "expected WCH-Link device path");
+  const resolvedWchLinkDll = wchLinkDll && typeof wchLinkDll.dir === "string" && wchLinkDll.dir.trim() !== "" && typeof wchLinkDll.dllName === "string" && /^[A-Za-z0-9_.-]+\.dll$/i.test(wchLinkDll.dllName) ? path15.join(wchLinkDll.dir, wchLinkDll.dllName) : path15.join(commLib.dir, peMachine(commLib.mcuDll) === 332 ? "WCHLinkDll.dll" : "WCHLinkDll64.dll");
+  assertPsSafePath(resolvedWchLinkDll, "WCHLinkDll path");
+  const wchDllLit = '@"' + resolvedWchLinkDll.replace(/"/g, '""') + '"';
+  const expectedQuoted = expected.replace(/'/g, "''");
+  const dllDecl = `  [DllImport(${wchDllLit}, CallingConvention = CallingConvention.StdCall, EntryPoint = "CH375GetDeviceName")]
+  public static extern IntPtr CH375GetDeviceName(uint iIndex);
+`;
+  const prelude = `  $idx = ${linkIndex};
+  $expectedDev = '${expectedQuoted}';
+  $matchedIdx = -1;
+  $curName = '';
+  try {
+    $curPtr = [McuLink]::CH375GetDeviceName([uint32]$idx);
+    if ($curPtr -ne [IntPtr]::Zero) { $curName = [System.Runtime.InteropServices.Marshal]::PtrToStringAnsi($curPtr); }
+    if ($curName -and $curName.Equals($expectedDev, [System.StringComparison]::OrdinalIgnoreCase)) {
+      $matchedIdx = $idx;
+    } else {
+      for ($scan = 0; $scan -lt 16; $scan++) {
+        $sp = [McuLink]::CH375GetDeviceName([uint32]$scan);
+        if ($sp -eq [IntPtr]::Zero) { continue }
+        $sn = [System.Runtime.InteropServices.Marshal]::PtrToStringAnsi($sp);
+        if ($sn -and $sn.Equals($expectedDev, [System.StringComparison]::OrdinalIgnoreCase)) {
+          $matchedIdx = $scan; $curName = $sn; break;
         }
       }
+    }
+  } catch {
+    $r.error = ('WCHLinkDll slot verification failed: ' + $_.Exception.Message);
+    Write-Output ('MRVC: ' + $r.error);
+    $matchedIdx = -2;
+  }
+  if ($matchedIdx -eq -1) {
+    $r.error = ('target WCH-Link no longer present at expected device path (hotplug mismatch): ' + $expectedDev);
+    Write-Output ('MRVC: ' + $r.error);
+  } elseif ($matchedIdx -ge 0) {
+    if ($matchedIdx -ne $idx) {
+      Write-Output ('MRVC: WCH-Link slot shifted #' + $idx + ' -> #' + $matchedIdx + ' (re-targeted by hardware device path)');
+      $idx = $matchedIdx;
+    }
+    Write-Output ('MRVC: [WCH-Link #' + $idx + '] Verified device: ' + $curName);
+`;
+  return {
+    dllDecl,
+    prelude,
+    closeGuard: `  }
+`,
+    idxExpr: "$idx",
+    idxTag: `' + $idx + '`
+  };
+}
+function buildPsFlashScript(commLib, opts) {
+  assertPsInt(opts.chipId, "chipId");
+  assertPsInt(opts.clkSpeed, "clkSpeed");
+  assertPsInt(opts.dbgMode, "dbgMode");
+  const addressUint32 = assertPsUint32(opts.address, "address");
+  assertPsInt(opts.linkIndex, "linkIndex");
+  if (opts.linkIndex < 0 || opts.linkIndex > 15) throw new Error(`linkIndex out of range (0..15): ${opts.linkIndex}`);
+  if (opts.chipId <= 0) throw new Error(`chipId must be > 0 for native WCH-Link flash (got ${opts.chipId})`);
+  if (opts.flashType && opts.flashType.trim().toLowerCase() === "external") {
+    throw new Error(
+      "External Flash (Flash Type=External) is not supported via the Windows multi-WCH-Link native DLL channel (linkIndex >= 1) \u2014 connect only the target WCH-Link (index 0) or disable multi-device mode to use OpenOCD"
     );
+  }
+  assertPsSafePath(commLib.dir, "communication library directory");
+  assertPsSafePath(opts.firmwarePath, "firmware path");
+  const verifySlot = buildPsSlotVerify(commLib, opts.linkIndex, opts.expectedDeviceName, opts.wchLinkDll);
+  const flags = flashOperationFlags(opts);
+  const decl = (name, entry, sig) => `  [DllImport("McuCompilerDll.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "${entry}")]
+  public static extern int ${name}(${sig});
+`;
+  const fwQuoted = opts.firmwarePath.replace(/'/g, "''");
+  const powerFn = opts.powerOn === "5v" ? "Opt50VOut" : opts.powerOn === "3v3" ? "Opt33VOut" : "";
+  const powerOnOpen = powerFn ? `    Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] Enabling target power (${opts.powerOn})...');
+    $pwr = [McuLink]::${powerFn}(1);
+    if ($pwr -ne 0) { $r.code = $pwr; $r.error = ('McuCompiler_${powerFn}(1) failed: ' + $pwr); }
+    else {
+      Start-Sleep -Milliseconds 120;
+` : "";
+  const powerOnClose = powerFn ? `    }
+` : "";
+  const pad = powerFn ? "      " : "    ";
+  const addrHex = "0x" + addressUint32.toString(16).padStart(8, "0");
+  const flagsHex = "0x" + flags.toString(16);
+  return `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);
+Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetDllDirectory(string path);';
+[void][Win32.Native]::SetDllDirectory('${commLib.dir.replace(/'/g, "''")}');
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+public static class McuLink {
+` + verifySlot.dllDecl + decl("SetLinkIndex", "McuCompiler_SetLinkIndex", "int index") + decl("OpenDevice", "McuCompiler_OpenDevice", "") + decl("CloseDevice", "McuCompiler_CloseDevice", "") + decl("GetDeviceVersion", "McuCompiler_GetDeviceVersion", "ref int a, ref int b") + decl("SetTargetChip", "McuCompiler_SetTargetChip", "int chipId, int dbgMode") + decl("Opt33VOut", "McuCompiler_Opt33VOut", "int enable") + decl("Opt50VOut", "McuCompiler_Opt50VOut", "int enable") + decl("FlashOperationExB", "MRSFunc_FlashOperationExB", "int chipId, int clk, int flags, uint address, string path") + `
+}
+'@;
+Add-Type -TypeDefinition $code;
+$r = @{op='flash'; ok=$false};
+$opened = $false;
+try {
+` + verifySlot.prelude + `  Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] Opening device (McuCompiler_SetLinkIndex=${verifySlot.idxTag})...');
+  [void][McuLink]::SetLinkIndex(${verifySlot.idxExpr});
+  $open = [McuLink]::OpenDevice();
+  if ($open -ne 0) { $r.code = $open; $r.error = ('McuCompiler_OpenDevice failed: ' + $open); Write-Output ('MRVC: OpenDevice failed (code=' + $open + ')'); }
+  else {
+    $opened = $true;
+` + powerOnOpen + `${pad}$ga = 0; $gb = 0; [void][McuLink]::GetDeviceVersion([ref]$ga, [ref]$gb);
+${pad}Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] Link version=' + $ga + '.' + $gb + '; SetTargetChip(chipId=${opts.chipId}, dbgMode=${opts.dbgMode})');
+${pad}[void][McuLink]::SetTargetChip(${opts.chipId}, ${opts.dbgMode});
+${pad}Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] MRSFunc_FlashOperationExB(chipId=${opts.chipId}, clk=${opts.clkSpeed}, flags=${flagsHex}, addr=${addrHex})');
+${pad}$v = [McuLink]::FlashOperationExB(${opts.chipId}, ${opts.clkSpeed}, ${flags}, [uint32]${addressUint32}, '${fwQuoted}');
+${pad}$r.code = $v; $r.ok = ($v -eq 0);
+${pad}if ($v -eq 0) { Write-Output '** Native Flash Finished (OK) **'; } else { Write-Output ('** Native Flash Failed (code=' + $v + ') **'); }
+` + powerOnClose + `  }
+` + verifySlot.closeGuard + `} catch {
+  $r.error = $_.Exception.Message; Write-Output ('MRVC: Error: ' + $r.error);
+} finally {
+  if ($opened) { try { [void][McuLink]::CloseDevice(); } catch { } }
+}
+$r | ConvertTo-Json -Compress | Write-Output;
+`;
+}
+function runWlinkFlash(install, opts) {
+  var _a;
+  if (process.platform !== "win32") {
+    return Promise.resolve({ ok: false, error: "runWlinkFlash is only supported on Windows (Linux/macOS use OpenOCD adapter serial)" });
+  }
+  if ((_a = opts.signal) == null ? void 0 : _a.aborted) {
+    return Promise.resolve({ ok: false, cancelled: true, error: "operation cancelled" });
+  }
+  const commLib = resolveCommLib(install, "win32");
+  if (!commLib || !fs14.existsSync(commLib.mcuDll)) {
+    return Promise.resolve({ ok: false, error: "WCH CommunicationLib (McuCompilerDll.dll) not found under the MounRiver installation" });
+  }
+  const psExe = bridgePowerShell(commLib.mcuDll);
+  if (!fs14.existsSync(psExe)) {
+    return Promise.resolve({ ok: false, error: "Windows PowerShell not found (" + psExe + ")" });
+  }
+  let script;
+  let ps1;
+  try {
+    script = buildPsFlashScript(commLib, opts);
+    ps1 = path15.join(fs14.mkdtempSync(path15.join(os3.tmpdir(), "mrvc-wlink-flash-")), "flash.ps1");
+    fs14.writeFileSync(ps1, "\uFEFF" + script, "utf-8");
+  } catch (e) {
+    return Promise.resolve({ ok: false, error: e instanceof Error ? e.message : String(e) });
+  }
+  return execFileCancellable(
+    psExe,
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps1],
+    {
+      timeout: NATIVE_FLASH_TIMEOUT_MS,
+      signal: opts.signal,
+      onStdoutLine: opts.onOutput ? (line) => {
+        var _a2;
+        if (!line.startsWith("{")) (_a2 = opts.onOutput) == null ? void 0 : _a2.call(opts, line);
+      } : void 0
+    }
+  ).then((res) => {
+    try {
+      fs14.rmSync(path15.dirname(ps1), { recursive: true, force: true });
+    } catch {
+    }
+    if (res.cancelled) return { ok: false, cancelled: true, error: "operation cancelled" };
+    if (res.timedOut) {
+      return { ok: false, timedOut: true, error: `native flash bridge timed out after ${NATIVE_FLASH_TIMEOUT_MS} ms` };
+    }
+    const line = res.stdout.split(/\r?\n/).filter((l) => l.startsWith("{")).pop();
+    if (!line) {
+      return { ok: false, error: res.error ?? "no result from WCH-Link flash bridge" };
+    }
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed.ok === true) {
+        return { ok: true, code: 0 };
+      }
+      const code = typeof parsed.code === "number" ? parsed.code : void 0;
+      return {
+        ok: false,
+        code,
+        error: parsed.error ?? (code !== void 0 ? describeMrsFuncError(code) : "flash operation failed")
+      };
+    } catch {
+      return { ok: false, error: `unparsable flash bridge output: ${line}` };
+    }
   });
 }
+function buildPsPowerScript(commLib, opts) {
+  assertPsInt(opts.linkIndex, "linkIndex");
+  if (opts.linkIndex < 0 || opts.linkIndex > 15) throw new Error(`linkIndex out of range (0..15): ${opts.linkIndex}`);
+  if (opts.voltage !== "3v3" && opts.voltage !== "5v") throw new Error(`invalid voltage: ${opts.voltage}`);
+  if (opts.state !== "off" && opts.state !== "on") throw new Error(`invalid power state: ${opts.state}`);
+  assertPsSafePath(commLib.dir, "communication library directory");
+  const verifySlot = buildPsSlotVerify(commLib, opts.linkIndex, opts.expectedDeviceName, opts.wchLinkDll);
+  const decl = (name, entry, sig) => `  [DllImport("McuCompilerDll.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "${entry}")]
+  public static extern int ${name}(${sig});
+`;
+  const fn = opts.voltage === "5v" ? "Opt50VOut" : "Opt33VOut";
+  const arg = opts.state === "on" ? 1 : 0;
+  return `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);
+Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetDllDirectory(string path);';
+[void][Win32.Native]::SetDllDirectory('${commLib.dir.replace(/'/g, "''")}');
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+public static class McuLink {
+` + verifySlot.dllDecl + decl("SetLinkIndex", "McuCompiler_SetLinkIndex", "int index") + decl("OpenDevice", "McuCompiler_OpenDevice", "") + decl("CloseDevice", "McuCompiler_CloseDevice", "") + decl("Opt33VOut", "McuCompiler_Opt33VOut", "int enable") + decl("Opt50VOut", "McuCompiler_Opt50VOut", "int enable") + `
+}
+'@;
+Add-Type -TypeDefinition $code;
+$r = @{op='power'; ok=$false};
+$opened = $false;
+try {
+` + verifySlot.prelude + `  Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] Opening device for power ${opts.state} (${opts.voltage})...');
+  [void][McuLink]::SetLinkIndex(${verifySlot.idxExpr});
+  $open = [McuLink]::OpenDevice();
+  if ($open -ne 0) { $r.code = $open; $r.error = ('McuCompiler_OpenDevice failed: ' + $open); Write-Output ('MRVC: OpenDevice failed (code=' + $open + ')'); }
+  else {
+    $opened = $true;
+    Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] McuCompiler_${fn}(${arg})');
+    $v = [McuLink]::${fn}(${arg});
+    $r.code = $v; $r.ok = ($v -eq 0);
+    if ($v -eq 0) { Write-Output '** Power ${opts.state} OK **'; } else { Write-Output ('** Power ${opts.state} Failed (code=' + $v + ') **'); }
+  }
+` + verifySlot.closeGuard + `} catch {
+  $r.error = $_.Exception.Message; Write-Output ('MRVC: Error: ' + $r.error);
+} finally {
+  if ($opened) { try { [void][McuLink]::CloseDevice(); } catch { } }
+}
+$r | ConvertTo-Json -Compress | Write-Output;
+`;
+}
+function runWlinkPower(install, opts) {
+  var _a;
+  if (process.platform !== "win32") {
+    return Promise.resolve({ ok: false, error: "runWlinkPower is only supported on Windows (Linux/macOS use OpenOCD adapter serial)" });
+  }
+  if ((_a = opts.signal) == null ? void 0 : _a.aborted) {
+    return Promise.resolve({ ok: false, cancelled: true, error: "operation cancelled" });
+  }
+  const commLib = resolveCommLib(install, "win32");
+  if (!commLib || !fs14.existsSync(commLib.mcuDll)) {
+    return Promise.resolve({ ok: false, error: "WCH CommunicationLib (McuCompilerDll.dll) not found under the MounRiver installation" });
+  }
+  const psExe = bridgePowerShell(commLib.mcuDll);
+  if (!fs14.existsSync(psExe)) {
+    return Promise.resolve({ ok: false, error: "Windows PowerShell not found (" + psExe + ")" });
+  }
+  let script;
+  let ps1;
+  try {
+    script = buildPsPowerScript(commLib, opts);
+    ps1 = path15.join(fs14.mkdtempSync(path15.join(os3.tmpdir(), "mrvc-wlink-pwr-")), "power.ps1");
+    fs14.writeFileSync(ps1, "\uFEFF" + script, "utf-8");
+  } catch (e) {
+    return Promise.resolve({ ok: false, error: e instanceof Error ? e.message : String(e) });
+  }
+  return execFileCancellable(
+    psExe,
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps1],
+    {
+      timeout: 15e3,
+      signal: opts.signal,
+      onStdoutLine: opts.onOutput ? (line) => {
+        var _a2;
+        if (!line.startsWith("{")) (_a2 = opts.onOutput) == null ? void 0 : _a2.call(opts, line);
+      } : void 0
+    }
+  ).then((res) => {
+    try {
+      fs14.rmSync(path15.dirname(ps1), { recursive: true, force: true });
+    } catch {
+    }
+    if (res.cancelled) return { ok: false, cancelled: true, error: "operation cancelled" };
+    if (res.timedOut) return { ok: false, timedOut: true, error: "native power bridge timed out after 15000 ms" };
+    const line = res.stdout.split(/\r?\n/).filter((l) => l.startsWith("{")).pop();
+    if (!line) {
+      return { ok: false, error: res.error ?? "no result from WCH-Link power bridge" };
+    }
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed.ok === true) {
+        return { ok: true, code: 0 };
+      }
+      const code = typeof parsed.code === "number" ? parsed.code : void 0;
+      return {
+        ok: false,
+        code,
+        error: parsed.error ?? (code !== void 0 ? `power rail command returned code ${code}` : "power rail command failed")
+      };
+    } catch {
+      return { ok: false, error: `unparsable power bridge output: ${line}` };
+    }
+  });
+}
+
+// src/core/wlinkDevices.ts
+var fs16 = __toESM(require("fs"));
+var os5 = __toESM(require("os"));
+var path17 = __toESM(require("path"));
 
 // src/core/flashAck.ts
 var fs15 = __toESM(require("fs"));
 var path16 = __toESM(require("path"));
 var os4 = __toESM(require("os"));
 var import_crypto5 = require("crypto");
+function normDeviceId(id) {
+  return id ? normalizeDeviceId(id) : "";
+}
 function flashAckPath(root) {
   return path16.join(root, ".vscode", "mrvc", "flash-verified.json");
 }
@@ -10105,6 +11608,9 @@ function scriptSha(file) {
     return "";
   }
   return (0, import_crypto5.createHash)("sha256").update(decodeArtifact(bytes).toLowerCase(), "utf8").digest("hex");
+}
+function scriptShaText(text) {
+  return (0, import_crypto5.createHash)("sha256").update(decodeArtifact(encodeArtifact(text)).toLowerCase(), "utf8").digest("hex");
 }
 function normPath(p) {
   return foldPathOnPlatform(path16.resolve(p)).replace(/\\/g, "/");
@@ -10154,19 +11660,23 @@ function writeAckAtomically(realMrvcDir, fileName, content) {
   }
 }
 function fingerprintFlashPlan(o) {
+  const normDev = normDeviceId(o.deviceId);
+  const sha = o.scriptText !== void 0 ? scriptShaText(o.scriptText) : o.scriptPath ? scriptSha(o.scriptPath) : "";
   return {
     address: o.address.toLowerCase(),
     verify: o.verify,
     reset: o.reset,
     eraseAll: o.eraseAll,
     banks: o.banks,
-    scriptSha: scriptSha(o.scriptPath),
+    scriptSha: sha,
     firmwarePath: normPath(o.firmware),
     firmwareSha: sha256File2(o.firmware),
     boardCfgPath: normPath(o.boardCfg),
     boardCfgSha: sha256File2(o.boardCfg),
     openocdExe: normPath(o.openocdExe),
-    powerOn: o.powerOn ?? null
+    powerOn: o.powerOn ?? null,
+    ...normDev ? { deviceId: normDev } : {},
+    ...o.linkMode === "legacy" || o.linkMode === "multi" ? { linkMode: o.linkMode } : {}
   };
 }
 function diffPlanFingerprint(a, b) {
@@ -10182,10 +11692,11 @@ function diffPlanFingerprint(a, b) {
   if (a.boardCfgSha !== b.boardCfgSha) diff.push("boardCfgSha");
   if (normPath(a.openocdExe) !== normPath(b.openocdExe)) diff.push("openocdExe");
   if (a.powerOn !== b.powerOn) diff.push("powerOn");
+  if (normDeviceId(a.deviceId) !== normDeviceId(b.deviceId)) diff.push("deviceId");
   return diff;
 }
 function describePlanFingerprint(f) {
-  return `address=${f.address} verify=${f.verify} reset=${f.reset} eraseAll=${f.eraseAll} banks=${f.banks} firmware="${f.firmwarePath}" boardCfg="${f.boardCfgPath}" openocd="${f.openocdExe}" script=${f.scriptSha.slice(0, 12)}` + (f.powerOn ? ` powerOn=${f.powerOn}` : "");
+  return `address=${f.address} verify=${f.verify} reset=${f.reset} eraseAll=${f.eraseAll} banks=${f.banks} firmware="${f.firmwarePath}" boardCfg="${f.boardCfgPath}" openocd="${f.openocdExe}" script=${f.scriptSha.slice(0, 12)}` + (f.powerOn ? ` powerOn=${f.powerOn}` : "") + (f.deviceId ? ` device=${f.deviceId}` : "");
 }
 function writeFlashAck(root, plan) {
   try {
@@ -10206,7 +11717,7 @@ function writeFlashAck(root, plan) {
 function validFlashPlan(p) {
   if (!p || typeof p !== "object") return false;
   const f = p;
-  return typeof f.address === "string" && typeof f.verify === "boolean" && typeof f.reset === "boolean" && typeof f.eraseAll === "boolean" && typeof f.banks === "number" && typeof f.scriptSha === "string" && typeof f.firmwarePath === "string" && typeof f.boardCfgPath === "string" && typeof f.openocdExe === "string" && (f.powerOn === null || f.powerOn === "3v3" || f.powerOn === "5v");
+  return typeof f.address === "string" && typeof f.verify === "boolean" && typeof f.reset === "boolean" && typeof f.eraseAll === "boolean" && typeof f.banks === "number" && typeof f.scriptSha === "string" && typeof f.firmwarePath === "string" && typeof f.boardCfgPath === "string" && typeof f.openocdExe === "string" && (f.powerOn === null || f.powerOn === "3v3" || f.powerOn === "5v") && (f.deviceId === void 0 || f.deviceId === null || typeof f.deviceId === "string" && !/^idx:/i.test(f.deviceId.trim())) && (f.linkMode === void 0 || f.linkMode === "legacy" || f.linkMode === "multi");
 }
 function probeReceiptPresence(root, fileName) {
   const rawCandidate = path16.join(path16.resolve(root), ".vscode", "mrvc", fileName);
@@ -10288,24 +11799,27 @@ function powerAckPath(root) {
   return path16.join(root, ".vscode", "mrvc", "power-verified.json");
 }
 function fingerprintPowerPlan(o) {
+  const normDev = normDeviceId(o.deviceId);
   return {
     voltage: o.voltage,
     delayMs: o.delayMs,
     boardCfgPath: normPath(o.boardCfg),
     boardCfgSha: sha256File2(o.boardCfg),
-    openocdExe: normPath(o.openocdExe)
+    openocdExe: normPath(o.openocdExe),
+    ...normDev ? { deviceId: normDev } : {},
+    ...o.linkMode === "legacy" || o.linkMode === "multi" ? { linkMode: o.linkMode } : {}
   };
 }
 function samePowerFingerprint(a, b) {
-  return a.voltage === b.voltage && a.delayMs === b.delayMs && normPath(a.boardCfgPath) === normPath(b.boardCfgPath) && a.boardCfgSha === b.boardCfgSha && normPath(a.openocdExe) === normPath(b.openocdExe);
+  return a.voltage === b.voltage && a.delayMs === b.delayMs && normPath(a.boardCfgPath) === normPath(b.boardCfgPath) && a.boardCfgSha === b.boardCfgSha && normPath(a.openocdExe) === normPath(b.openocdExe) && normDeviceId(a.deviceId) === normDeviceId(b.deviceId);
 }
 function describePowerFingerprint(f) {
-  return `voltage=${f.voltage} delayMs=${f.delayMs} boardCfg="${f.boardCfgPath}" openocd="${f.openocdExe}"`;
+  return `voltage=${f.voltage} delayMs=${f.delayMs} boardCfg="${f.boardCfgPath}" openocd="${f.openocdExe}"` + (f.deviceId ? ` device=${f.deviceId}` : "");
 }
 function validPowerPlan(p) {
   if (!p || typeof p !== "object") return false;
   const f = p;
-  return (f.voltage === "3v3" || f.voltage === "5v") && typeof f.delayMs === "number" && typeof f.boardCfgPath === "string" && typeof f.openocdExe === "string";
+  return (f.voltage === "3v3" || f.voltage === "5v") && typeof f.delayMs === "number" && typeof f.boardCfgPath === "string" && typeof f.openocdExe === "string" && (f.deviceId === void 0 || f.deviceId === null || typeof f.deviceId === "string" && !/^idx:/i.test(f.deviceId.trim())) && (f.linkMode === void 0 || f.linkMode === "legacy" || f.linkMode === "multi");
 }
 function readPowerAck(root) {
   let presence = probeReceiptPresence(root, "power-verified.json");
@@ -10353,9 +11867,798 @@ function checkPowerAck(root) {
   return { ok: true, ack };
 }
 
+// src/core/wlinkDevices.ts
+var WCH_LINK_VID = "1a86";
+var WCH_LINK_PID = "8010";
+var WCH_LINK_PID_DAP = "8012";
+var WCHLINK_BINDING_FILE = "wchlink-target.json";
+function isMultiLinkEffective(multiDeviceEnabled, install) {
+  if (!multiDeviceEnabled) return { enabled: false, reason: "disabled" };
+  if (!install || install.kind !== "ide") return { enabled: false, reason: "requires-ide" };
+  return { enabled: true };
+}
+var VID_PID_SERIAL_RE = /^([0-9a-fA-F]{4}):([0-9a-fA-F]{4}):(.+)$/;
+function isTransientIndexDeviceId(raw) {
+  return /^idx:/i.test(String(raw ?? "").trim());
+}
+function normalizeDeviceId(raw) {
+  const t = String(raw ?? "").trim();
+  if (!t) return "";
+  if (/^sn:/i.test(t)) return "sn:" + t.slice(3).trim().toUpperCase();
+  if (/^loc:/i.test(t)) return "loc:" + t.slice(4).trim().toLowerCase();
+  if (/^idx:/i.test(t)) return "idx:" + t.slice(4).trim();
+  const vps = VID_PID_SERIAL_RE.exec(t);
+  if (vps) {
+    const vid = vps[1].toLowerCase();
+    const pid = vps[2].toLowerCase();
+    const sn = vps[3].trim();
+    if (sn && vid === WCH_LINK_VID && (pid === WCH_LINK_PID || pid === WCH_LINK_PID_DAP)) {
+      return "sn:" + sn.toUpperCase();
+    }
+  }
+  return t.toLowerCase();
+}
+function matchesDeviceId(device, requested) {
+  const req = requested.trim();
+  if (!req) return false;
+  const reqNorm = normalizeDeviceId(req);
+  if (normalizeDeviceId(device.deviceId) === reqNorm) return true;
+  if (device.deviceId.startsWith("sn:") && device.serial && device.serial.toUpperCase() === req.toUpperCase()) return true;
+  if (device.location && normalizeDeviceId("loc:" + device.location) === reqNorm) return true;
+  return false;
+}
+function matchesWchLinkBinding(device, binding) {
+  var _a, _b, _c, _d;
+  if (!((_a = binding == null ? void 0 : binding.deviceId) == null ? void 0 : _a.trim())) return false;
+  if (matchesDeviceId(device, binding.deviceId)) return true;
+  const boundLoc = (_b = binding.location) == null ? void 0 : _b.trim();
+  const devLoc = (_c = device.location) == null ? void 0 : _c.trim();
+  if (boundLoc && devLoc && normalizeDeviceId("loc:" + devLoc) === normalizeDeviceId("loc:" + boundLoc)) {
+    const expectedSerial = ((_d = binding.serial) == null ? void 0 : _d.trim().toUpperCase()) || (/^sn:/i.test(binding.deviceId.trim()) ? binding.deviceId.trim().slice(3).trim().toUpperCase() : "");
+    if (!expectedSerial) return true;
+    if (device.serial && device.serial.trim().toUpperCase() === expectedSerial) return true;
+  }
+  return false;
+}
+function extractUsbSerialFromParentId(parentId) {
+  const parts = parentId.trim().split("\\");
+  if (parts.length < 3) return void 0;
+  const tail = parts[2].trim();
+  if (!tail || tail.includes("&")) return void 0;
+  return tail.toUpperCase();
+}
+function parseWindowsVidPid(text) {
+  const m = /VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})/i.exec(text);
+  if (!m) return null;
+  return { vid: m[1].toLowerCase(), pid: m[2].toLowerCase() };
+}
+function samePhysicalDeviceId(receiptDeviceId, targetDevice, targetDeviceId, binding) {
+  const rec = normalizeDeviceId(receiptDeviceId ?? "");
+  const cur = normalizeDeviceId((targetDevice == null ? void 0 : targetDevice.deviceId) ?? targetDeviceId ?? "");
+  if (!rec || !cur) return rec === cur;
+  if (isTransientIndexDeviceId(rec) || isTransientIndexDeviceId(cur)) return false;
+  if (rec === cur) return true;
+  if (!targetDevice || !binding) return false;
+  if (!matchesWchLinkBinding(targetDevice, binding)) return false;
+  const recMatchesBinding = normalizeDeviceId(binding.deviceId) === rec || Boolean(binding.serial && normalizeDeviceId(`sn:${binding.serial}`) === rec) || Boolean(binding.location && normalizeDeviceId(`loc:${binding.location}`) === rec);
+  const recMatchesTarget = Boolean(targetDevice.serial && normalizeDeviceId(`sn:${targetDevice.serial}`) === rec) || Boolean(targetDevice.location && normalizeDeviceId(`loc:${targetDevice.location}`) === rec);
+  return recMatchesBinding && recMatchesTarget;
+}
+function assignDeviceIds(rawDevices, sharedSerialCounts) {
+  const serialCounts = sharedSerialCounts ?? (() => {
+    const counts = /* @__PURE__ */ new Map();
+    for (const d of rawDevices) {
+      const sn = (d.serial ?? "").trim().toUpperCase();
+      if (sn) counts.set(sn, (counts.get(sn) ?? 0) + 1);
+    }
+    return counts;
+  })();
+  const locationCounts = /* @__PURE__ */ new Map();
+  for (const d of rawDevices) {
+    const loc = (d.location ?? "").trim().toLowerCase();
+    if (loc) locationCounts.set(loc, (locationCounts.get(loc) ?? 0) + 1);
+  }
+  return rawDevices.map((d) => {
+    const serial = (d.serial ?? "").trim() || void 0;
+    const serialKey = serial == null ? void 0 : serial.toUpperCase();
+    const uniqueSerial = serialKey && serialCounts.get(serialKey) === 1 ? serialKey : void 0;
+    const locationRaw = (d.location ?? "").trim() || void 0;
+    const locationKey = locationRaw == null ? void 0 : locationRaw.toLowerCase();
+    const location = locationKey && locationCounts.get(locationKey) === 1 ? locationRaw : void 0;
+    const locationInfoRaw = (d.locationInfo ?? "").trim();
+    const locationInfo = location && locationInfoRaw ? locationInfoRaw : void 0;
+    const serialPort = (d.serialPort ?? "").trim() || void 0;
+    const serialLabel = (d.serialLabel ?? "").trim() || void 0;
+    const deviceId = uniqueSerial ? `sn:${uniqueSerial}` : location ? `loc:${locationKey}` : `idx:${d.index}`;
+    const idTag = uniqueSerial ? `SN:${uniqueSerial}` : locationInfo || location || `idx:${d.index}`;
+    const portSuffix = serialPort ? ` (${serialPort})` : "";
+    const modeTag = d.mode === "dap" ? " (DAP mode)" : "";
+    const label = `#${d.index} WCH-Link${modeTag} [${idTag}]${portSuffix}`;
+    return {
+      index: d.index,
+      deviceId,
+      ...d.mode ? { mode: d.mode } : {},
+      ...serial ? { serial } : {},
+      ...location ? { location } : {},
+      ...locationInfo ? { locationInfo } : {},
+      ...d.deviceName ? { deviceName: d.deviceName } : {},
+      ...serialPort ? { serialPort } : {},
+      ...serialLabel ? { serialLabel } : {},
+      label
+    };
+  });
+}
+function assignSplitDeviceIds(rvRaw, dapRaw) {
+  const serialCounts = /* @__PURE__ */ new Map();
+  for (const d of rvRaw) {
+    const sn = (d.serial ?? "").trim().toUpperCase();
+    if (sn) serialCounts.set(sn, (serialCounts.get(sn) ?? 0) + 1);
+  }
+  for (const d of dapRaw) {
+    const sn = (d.serial ?? "").trim().toUpperCase();
+    if (sn) serialCounts.set(sn, (serialCounts.get(sn) ?? 0) + 1);
+  }
+  return {
+    devices: assignDeviceIds(rvRaw, serialCounts),
+    dapDevices: assignDeviceIds(dapRaw, serialCounts)
+  };
+}
+function resolvePosixAdapterSerial(device, connectedCount, platform = process.platform) {
+  if (platform === "win32") return { ok: true, adapterSerial: void 0 };
+  const hasUniqueSerial = device.deviceId.startsWith("sn:") && Boolean(device.serial);
+  const serialValid = hasUniqueSerial && ADAPTER_SERIAL_RE.test(device.serial);
+  if (connectedCount >= 2) {
+    if (!hasUniqueSerial) {
+      return {
+        ok: false,
+        reason: "no-unique-serial",
+        message: `WCH-Link "${device.label}" has no unique USB serial number (${device.deviceId}) and cannot be uniquely targeted by OpenOCD on ${platform} when ${connectedCount} probes are connected`
+      };
+    }
+    if (!serialValid) {
+      return {
+        ok: false,
+        reason: "invalid-serial",
+        message: `WCH-Link "${device.label}" reports an unsafe USB serial number "${device.serial ?? ""}" for OpenOCD adapter serial on ${platform}`
+      };
+    }
+    return { ok: true, adapterSerial: device.serial };
+  }
+  return { ok: true, adapterSerial: serialValid ? device.serial : void 0 };
+}
+function resolveReceiptPolicy(opts) {
+  var _a, _b, _c;
+  const opId = ((_a = opts.targetDevice) == null ? void 0 : _a.deviceId) ?? opts.targetDeviceId;
+  const boundRaw = (_c = ((_b = opts.boundBinding) == null ? void 0 : _b.deviceId) ?? opts.boundDeviceId) == null ? void 0 : _c.trim();
+  const bound = boundRaw && !isTransientIndexDeviceId(boundRaw) ? boundRaw : void 0;
+  const effectiveBinding = opts.boundBinding && !isTransientIndexDeviceId(opts.boundBinding.deviceId) ? opts.boundBinding : void 0;
+  if (!opId) {
+    if (bound && !opts.allowLegacyOverwrite) return { write: false };
+    return { write: true, deviceId: void 0 };
+  }
+  if (isTransientIndexDeviceId(opId)) {
+    if (!bound) return { write: true, deviceId: void 0 };
+    return opts.allowUnboundFallback ? { write: true, deviceId: void 0 } : { write: false };
+  }
+  if (!bound) return { write: true, deviceId: void 0 };
+  const matched = opts.targetDevice ? effectiveBinding ? matchesWchLinkBinding(opts.targetDevice, effectiveBinding) : matchesDeviceId(opts.targetDevice, bound) : normalizeDeviceId(opId) === normalizeDeviceId(bound);
+  if (!matched) {
+    return opts.allowUnboundFallback ? { write: true, deviceId: void 0 } : { write: false };
+  }
+  return { write: true, deviceId: opts.multiEnabled === false ? void 0 : normalizeDeviceId(opId) };
+}
+function resolveTargetWchLink(devices, opts) {
+  var _a, _b, _c, _d, _e;
+  const list = [...devices];
+  const explicit = ((_a = opts == null ? void 0 : opts.explicitDeviceId) == null ? void 0 : _a.trim()) || "";
+  if (explicit) {
+    const hit = list.find((d) => matchesDeviceId(d, explicit));
+    if (hit) return { ok: true, device: hit, source: "explicit" };
+    return { ok: false, reason: "not-found", requestedId: explicit, devices: list };
+  }
+  if (list.length === 0) return { ok: false, reason: "none", devices: list };
+  if (list.length === 1) return { ok: true, device: list[0], source: "single" };
+  const projBinding = ((_c = (_b = opts == null ? void 0 : opts.projectBinding) == null ? void 0 : _b.deviceId) == null ? void 0 : _c.trim()) && !isTransientIndexDeviceId(opts.projectBinding.deviceId) ? opts.projectBinding : void 0;
+  const rawProj = (projBinding == null ? void 0 : projBinding.deviceId.trim()) || ((_d = opts == null ? void 0 : opts.projectDeviceId) == null ? void 0 : _d.trim()) || "";
+  const proj = rawProj && !isTransientIndexDeviceId(rawProj) ? rawProj : "";
+  const rawDflt = ((_e = opts == null ? void 0 : opts.defaultDeviceId) == null ? void 0 : _e.trim()) || "";
+  const dflt = rawDflt && !isTransientIndexDeviceId(rawDflt) ? rawDflt : "";
+  const wanted = proj || dflt;
+  const source = proj ? "project" : "default";
+  if (wanted) {
+    const hit = projBinding ? list.find((d) => matchesWchLinkBinding(d, projBinding)) : list.find((d) => matchesDeviceId(d, wanted));
+    if (hit) return { ok: true, device: hit, source };
+    return { ok: false, reason: "not-found", requestedId: wanted, devices: list };
+  }
+  return { ok: false, reason: "ambiguous", devices: list };
+}
+var PS_CURLY_QUOTES2 = /[\u2018\u2019\u201A\u201B]/;
+function resolveWchLinkDll(install) {
+  const commLib = resolveCommLib(install, "win32");
+  if (commLib && fs16.existsSync(commLib.mcuDll)) {
+    const is64 = peMachine(commLib.mcuDll) === 34404;
+    const preferred = is64 ? "WCHLinkDll64.dll" : "WCHLinkDll.dll";
+    if (fs16.existsSync(path17.join(commLib.dir, preferred))) {
+      return { dir: commLib.dir, dllName: preferred, is64 };
+    }
+    const fallback = is64 ? "WCHLinkDll.dll" : "WCHLinkDll64.dll";
+    if (fs16.existsSync(path17.join(commLib.dir, fallback))) {
+      const fb64 = peMachine(path17.join(commLib.dir, fallback)) === 34404;
+      return { dir: commLib.dir, dllName: fallback, is64: fb64 };
+    }
+  }
+  const drvDirs = [
+    path17.join(install.resourcesDir, "others", "LinkDrv", "WCHLink"),
+    path17.join(install.resourcesDir, "others", "LinkDrv", "WCHLink", "WIN 1X"),
+    path17.dirname(install.openocdExe)
+  ];
+  for (const dir of drvDirs) {
+    for (const dllName of ["WCHLinkDll64.dll", "WCHLinkDll.dll"]) {
+      const full = path17.join(dir, dllName);
+      if (fs16.existsSync(full)) {
+        const is64 = peMachine(full) === 34404;
+        return { dir, dllName, is64 };
+      }
+    }
+  }
+  return null;
+}
+function buildPsEnumWchLinksScript(dllDir, dllName) {
+  if (PS_CURLY_QUOTES2.test(dllDir) || PS_CURLY_QUOTES2.test(dllName)) {
+    throw new Error("WCHLinkDll path contains unsafe PowerShell quote characters");
+  }
+  if (!/^[A-Za-z0-9_.-]+\.dll$/i.test(dllName)) {
+    throw new Error(`Invalid WCHLink DLL name: ${dllName}`);
+  }
+  const safeDir = dllDir.replace(/'/g, "''");
+  return `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);
+Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetDllDirectory(string path);';
+[void][Win32.Native]::SetDllDirectory('${safeDir}');
+$code = @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class WchEnum {
+  [DllImport("${dllName}", CallingConvention = CallingConvention.StdCall, EntryPoint = "CH375GetDeviceName")]
+  public static extern IntPtr CH375GetDeviceName(uint iIndex);
+  [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+  public static extern uint CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
+  [DllImport("cfgmgr32.dll")]
+  public static extern uint CM_Get_Parent(out uint pdnDevInst, uint dnDevInst, uint ulFlags);
+  [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+  public static extern uint CM_Get_Device_IDW(uint dnDevInst, StringBuilder Buffer, uint BufferLen, uint ulFlags);
+  [DllImport("cfgmgr32.dll")]
+  public static extern uint CM_Get_Child(out uint pdnDevInst, uint dnDevInst, uint ulFlags);
+  [DllImport("cfgmgr32.dll")]
+  public static extern uint CM_Get_Sibling(out uint pdnDevInst, uint dnDevInst, uint ulFlags);
+  [StructLayout(LayoutKind.Sequential)]
+  public struct DEVPROPKEY { public Guid fmtid; public uint pid; }
+  [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+  public static extern uint CM_Get_DevNode_PropertyW(uint dnDevInst, ref DEVPROPKEY PropertyKey, out uint PropertyType, byte[] PropertyBuffer, ref uint PropertyBufferSize, uint ulFlags);
+  [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+  public static extern uint CM_Get_Device_ID_List_SizeW(out uint pulLen, string pszFilter, uint ulFlags);
+  [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+  public static extern uint CM_Get_Device_ID_ListW(string pszFilter, char[] Buffer, uint BufferLen, uint ulFlags);
+  public static string[] ListUsbDapParents() {
+    uint len = 0;
+    if (CM_Get_Device_ID_List_SizeW(out len, "USB", 0x101) != 0 || len < 2 || len > 1048576) return new string[0];
+    var buf = new char[len];
+    if (CM_Get_Device_ID_ListW("USB", buf, len, 0x101) != 0) return new string[0];
+    var raw = new string(buf).Split(new[] { '\\0' }, StringSplitOptions.RemoveEmptyEntries);
+    var res = new System.Collections.Generic.List<string>();
+    foreach (var id in raw) {
+      if (id.StartsWith("USB\\\\VID_1A86&PID_8012\\\\", StringComparison.OrdinalIgnoreCase) && id.IndexOf("&MI_", StringComparison.OrdinalIgnoreCase) < 0) res.Add(id);
+    }
+    return res.ToArray();
+  }
+  public static string GetId(uint dn) {
+    var sb = new StringBuilder(512);
+    return CM_Get_Device_IDW(dn, sb, (uint)sb.Capacity, 0) == 0 ? sb.ToString() : "";
+  }
+  public static string GetPropStr(uint dn, Guid fmtid, uint pid) {
+    var k = new DEVPROPKEY { fmtid = fmtid, pid = pid };
+    uint t = 0, sz = 1024;
+    var buf = new byte[sz];
+    uint r = CM_Get_DevNode_PropertyW(dn, ref k, out t, buf, ref sz, 0);
+    if (r == 0x1A && sz > (uint)buf.Length && sz <= 65536) {
+      buf = new byte[sz];
+      r = CM_Get_DevNode_PropertyW(dn, ref k, out t, buf, ref sz, 0);
+    }
+    if (r != 0 || sz < 2) return "";
+    return Encoding.Unicode.GetString(buf, 0, (int)sz).Split('\\0')[0];
+  }
+}
+'@;
+Add-Type -TypeDefinition $code;
+$out = @();
+for ($i = 0; $i -lt 16; $i++) {
+  $ptr = [WchEnum]::CH375GetDeviceName([uint32]$i);
+  if ($ptr -eq [IntPtr]::Zero) { continue }
+  $devName = [System.Runtime.InteropServices.Marshal]::PtrToStringAnsi($ptr);
+  if (-not $devName) { continue }
+  $inst = '';
+  if ($devName -match '^\\\\\\\\\\?\\\\([^#]+#[^#]+#[^#]+)#\\{') { $inst = ($Matches[1] -replace '#', '\\').ToUpperInvariant() }
+  $parentId = ''; $locPath = ''; $locInfo = ''; $comPort = ''; $friendly = '';
+  if ($inst) {
+    $dn = [uint32]0;
+    if ([WchEnum]::CM_Locate_DevNodeW([ref]$dn, $inst, 0) -eq 0) {
+      $parent = [uint32]0;
+      if ($inst -notmatch '&MI_') { $parent = $dn }
+      elseif ([WchEnum]::CM_Get_Parent([ref]$parent, $dn, 0) -ne 0) { $parent = [uint32]0 }
+      if ($parent -ne [uint32]0) {
+        $parentId = [WchEnum]::GetId($parent);
+        $locPath = [WchEnum]::GetPropStr($parent, [Guid]'a45c254e-df1c-4efd-8020-67d146a850e0', 37);
+        $locInfo = [WchEnum]::GetPropStr($parent, [Guid]'a45c254e-df1c-4efd-8020-67d146a850e0', 15);
+        $child = [uint32]0;
+        if ([WchEnum]::CM_Get_Child([ref]$child, $parent, 0) -eq 0) {
+          while ($true) {
+            $fn = [WchEnum]::GetPropStr($child, [Guid]'a45c254e-df1c-4efd-8020-67d146a850e0', 14);
+            if ($fn -match '\\((COM\\d+)\\)') { $comPort = $Matches[1]; $friendly = $fn }
+            $next = [uint32]0;
+            if ([WchEnum]::CM_Get_Sibling([ref]$next, $child, 0) -ne 0) { break }
+            $child = $next;
+          }
+        }
+      }
+    }
+  }
+  $out += [ordered]@{ index = $i; deviceName = $devName; parentId = $parentId; locPath = $locPath; locInfo = $locInfo; comPort = $comPort; friendlyName = $friendly };
+}
+$dapOut = @();
+try {
+  $dapIdx = 0;
+  foreach ($dapParent in [WchEnum]::ListUsbDapParents()) {
+    $dn = [uint32]0; $locPath = ''; $locInfo = '';
+    if ([WchEnum]::CM_Locate_DevNodeW([ref]$dn, $dapParent, 0) -eq 0) {
+      $locPath = [WchEnum]::GetPropStr($dn, [Guid]'a45c254e-df1c-4efd-8020-67d146a850e0', 37);
+      $locInfo = [WchEnum]::GetPropStr($dn, [Guid]'a45c254e-df1c-4efd-8020-67d146a850e0', 15);
+    }
+    $dapOut += [ordered]@{ index = $dapIdx; parentId = $dapParent; locPath = $locPath; locInfo = $locInfo };
+    $dapIdx++;
+  }
+} catch {}
+[ordered]@{ devices = $out; dapDevices = $dapOut } | ConvertTo-Json -Depth 4 -Compress | Write-Output;
+`;
+}
+function parseWindowsEnumWithDap(jsonText) {
+  const parsed = JSON.parse(jsonText);
+  const arr = !(parsed == null ? void 0 : parsed.devices) ? [] : Array.isArray(parsed.devices) ? parsed.devices : [parsed.devices];
+  const dapArr = !(parsed == null ? void 0 : parsed.dapDevices) ? [] : Array.isArray(parsed.dapDevices) ? parsed.dapDevices : [parsed.dapDevices];
+  const rvRaw = [];
+  const mergedDap = [];
+  const addDapCandidate = (item) => {
+    var _a, _b, _c, _d;
+    const parentKey = ((_a = item.parentId) == null ? void 0 : _a.trim().toUpperCase()) || void 0;
+    const locTrim = ((_b = item.locPath) == null ? void 0 : _b.trim()) || void 0;
+    const locKey = locTrim ? locTrim.toUpperCase() : void 0;
+    const locInfo = ((_c = item.locInfo) == null ? void 0 : _c.trim()) || void 0;
+    const devName = ((_d = item.deviceName) == null ? void 0 : _d.trim()) || void 0;
+    const serial = item.parentId ? extractUsbSerialFromParentId(item.parentId) : void 0;
+    const hit = mergedDap.find((existing) => {
+      if (parentKey && existing.parentKey && existing.parentKey === parentKey) return true;
+      if (locKey && existing.locKey && locKey === existing.locKey) return true;
+      if (serial && existing.serial && existing.serial === serial && locKey && existing.locKey && locKey === existing.locKey) {
+        return true;
+      }
+      return false;
+    });
+    if (hit) {
+      if (!hit.parentKey && parentKey) hit.parentKey = parentKey;
+      if (!hit.locKey && locKey) {
+        hit.locKey = locKey;
+        hit.location = locTrim;
+      }
+      if (!hit.serial && serial) hit.serial = serial;
+      if (!hit.locationInfo && locInfo) hit.locationInfo = locInfo;
+      if (!hit.deviceName && devName) hit.deviceName = devName;
+      return;
+    }
+    mergedDap.push({
+      parentKey,
+      locKey,
+      serial,
+      location: locTrim,
+      locationInfo: locInfo,
+      deviceName: devName
+    });
+  };
+  for (const item of arr) {
+    if (typeof item.index !== "number" || !Number.isInteger(item.index) || item.index < 0) continue;
+    const selfVidPid = item.deviceName ? parseWindowsVidPid(item.deviceName) : null;
+    const parentVidPid = item.parentId ? parseWindowsVidPid(item.parentId) : null;
+    const parentIsWchLink = Boolean(
+      parentVidPid && parentVidPid.vid === WCH_LINK_VID && (parentVidPid.pid === WCH_LINK_PID || parentVidPid.pid === WCH_LINK_PID_DAP)
+    );
+    const vidPid = (parentIsWchLink ? parentVidPid : null) ?? selfVidPid;
+    if (!vidPid || vidPid.vid !== WCH_LINK_VID) continue;
+    if (vidPid.pid !== WCH_LINK_PID && vidPid.pid !== WCH_LINK_PID_DAP) continue;
+    const usbParentId = parentIsWchLink ? item.parentId : void 0;
+    const locTrusted = Boolean(usbParentId) || !item.parentId;
+    const locPath = locTrusted ? item.locPath || void 0 : void 0;
+    const locInfo = locTrusted ? item.locInfo || void 0 : void 0;
+    if (vidPid.pid === WCH_LINK_PID_DAP) {
+      addDapCandidate({ ...item, parentId: usbParentId, locPath, locInfo });
+      continue;
+    }
+    const serial = usbParentId ? extractUsbSerialFromParentId(usbParentId) : void 0;
+    rvRaw.push({
+      index: item.index,
+      mode: "rv",
+      serial,
+      location: locPath,
+      locationInfo: locInfo,
+      deviceName: item.deviceName || void 0,
+      serialPort: item.comPort || void 0,
+      serialLabel: item.friendlyName || void 0
+    });
+  }
+  for (const item of dapArr) {
+    const vidPid = (item.parentId ? parseWindowsVidPid(item.parentId) : null) ?? (item.deviceName ? parseWindowsVidPid(item.deviceName) : null);
+    if (!vidPid || vidPid.vid !== WCH_LINK_VID || vidPid.pid !== WCH_LINK_PID_DAP) continue;
+    addDapCandidate(item);
+  }
+  rvRaw.sort((a, b) => a.index - b.index);
+  mergedDap.sort(
+    (a, b) => (a.parentKey ?? a.locKey ?? a.deviceName ?? "").localeCompare(b.parentKey ?? b.locKey ?? b.deviceName ?? "")
+  );
+  const dapRaw = mergedDap.map((d, i) => ({
+    index: i,
+    mode: "dap",
+    serial: d.serial,
+    location: d.location,
+    locationInfo: d.locationInfo,
+    deviceName: d.deviceName
+  }));
+  return assignSplitDeviceIds(rvRaw, dapRaw);
+}
+function enumerateWindowsWchLinks(install, signal) {
+  if (signal == null ? void 0 : signal.aborted) return Promise.resolve({ devices: [], error: "operation cancelled" });
+  const dll = resolveWchLinkDll(install);
+  if (!dll) {
+    return Promise.resolve({
+      devices: [],
+      error: "WCHLinkDll.dll / WCHLinkDll64.dll not found under the MounRiver installation"
+    });
+  }
+  const psExe = bridgePowerShell(path17.join(dll.dir, dll.dllName));
+  if (!fs16.existsSync(psExe)) {
+    return Promise.resolve({ devices: [], error: `Windows PowerShell not found (${psExe})` });
+  }
+  let script;
+  let ps1;
+  try {
+    script = buildPsEnumWchLinksScript(dll.dir, dll.dllName);
+    ps1 = path17.join(fs16.mkdtempSync(path17.join(os5.tmpdir(), "mrvc-wlink-enum-")), "enum.ps1");
+    fs16.writeFileSync(ps1, "\uFEFF" + script, "utf-8");
+  } catch (e) {
+    return Promise.resolve({ devices: [], error: e instanceof Error ? e.message : String(e) });
+  }
+  return execFileCancellable(
+    psExe,
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps1],
+    { timeout: 15e3, signal }
+  ).then((res) => {
+    try {
+      fs16.rmSync(path17.dirname(ps1), { recursive: true, force: true });
+    } catch {
+    }
+    if (res.cancelled) return { devices: [], error: "operation cancelled" };
+    const line = res.stdout.split(/\r?\n/).filter((l) => l.startsWith("{")).pop();
+    if (!line) {
+      return { devices: [], error: res.error ?? "no output from WCH-Link enumeration bridge" };
+    }
+    try {
+      const parsed = parseWindowsEnumWithDap(line);
+      return { devices: parsed.devices, ...parsed.dapDevices.length ? { dapDevices: parsed.dapDevices } : {} };
+    } catch (e) {
+      return { devices: [], error: `unparsable WCH-Link enumeration output: ${e instanceof Error ? e.message : String(e)}` };
+    }
+  });
+}
+function parseLinuxSysfsWithDap(entries) {
+  const toRaw = (list, mode) => list.map((e, i) => {
+    var _a;
+    const loc = e.busnum && e.devpath ? `${e.busnum.trim()}-${e.devpath.trim()}` : e.dirName;
+    const port = e.ttyName ? `/dev/${e.ttyName.trim()}` : void 0;
+    return {
+      index: i,
+      mode,
+      serial: ((_a = e.serial) == null ? void 0 : _a.trim()) || void 0,
+      location: loc,
+      locationInfo: `usb:${loc}`,
+      serialPort: mode === "rv" ? port : void 0,
+      serialLabel: mode === "rv" && port ? `WCH-Link SERIAL (${port})` : void 0
+    };
+  });
+  const rvMatched = entries.filter((e) => e.idVendor.trim().toLowerCase() === WCH_LINK_VID && e.idProduct.trim().toLowerCase() === WCH_LINK_PID).sort((a, b) => a.dirName.localeCompare(b.dirName));
+  const dapMatched = entries.filter((e) => e.idVendor.trim().toLowerCase() === WCH_LINK_VID && e.idProduct.trim().toLowerCase() === WCH_LINK_PID_DAP).sort((a, b) => a.dirName.localeCompare(b.dirName));
+  return assignSplitDeviceIds(toRaw(rvMatched, "rv"), toRaw(dapMatched, "dap"));
+}
+function readTrimmed(filePath) {
+  try {
+    return fs16.readFileSync(filePath, "utf-8").trim();
+  } catch {
+    return "";
+  }
+}
+function enumerateLinuxWchLinks(sysRoot = "/sys/bus/usb/devices") {
+  try {
+    if (!fs16.existsSync(sysRoot)) return { devices: [] };
+    const entries = [];
+    for (const dirName of fs16.readdirSync(sysRoot)) {
+      if (dirName.includes(":")) continue;
+      const devDir = path17.join(sysRoot, dirName);
+      const idVendor = readTrimmed(path17.join(devDir, "idVendor"));
+      const idProduct = readTrimmed(path17.join(devDir, "idProduct"));
+      const pidLow = idProduct.toLowerCase();
+      if (idVendor.toLowerCase() !== WCH_LINK_VID || pidLow !== WCH_LINK_PID && pidLow !== WCH_LINK_PID_DAP) continue;
+      const serial = readTrimmed(path17.join(devDir, "serial")) || void 0;
+      const busnum = readTrimmed(path17.join(devDir, "busnum")) || void 0;
+      const devpath = readTrimmed(path17.join(devDir, "devpath")) || void 0;
+      let ttyName;
+      try {
+        for (const child of fs16.readdirSync(devDir)) {
+          if (!child.startsWith(dirName + ":")) continue;
+          const ttyDir = path17.join(devDir, child, "tty");
+          if (fs16.existsSync(ttyDir)) {
+            const ttys = fs16.readdirSync(ttyDir).filter((n) => /^tty(ACM|USB)\d+/.test(n));
+            if (ttys.length) {
+              ttyName = ttys[0];
+              break;
+            }
+          }
+        }
+      } catch {
+      }
+      entries.push({ dirName, idVendor, idProduct, serial, busnum, devpath, ttyName });
+    }
+    const parsed = parseLinuxSysfsWithDap(entries);
+    return { devices: parsed.devices, ...parsed.dapDevices.length ? { dapDevices: parsed.dapDevices } : {} };
+  } catch (e) {
+    return { devices: [], error: e instanceof Error ? e.message : String(e) };
+  }
+}
+function parseMacIoregWithDap(text) {
+  const lines = text.split(/\r?\n/);
+  const nodeRe = /^([|\s]*)\+-o\s+/;
+  const usbDeviceRe = /^([|\s]*)\+-o\s+.*<class\s+IOUSBHostDevice\b/;
+  const rvRaw = [];
+  const dapRaw = [];
+  for (let i = 0; i < lines.length; i++) {
+    const devMatch = usbDeviceRe.exec(lines[i]);
+    if (!devMatch) continue;
+    const baseDepth = devMatch[1].length;
+    const ownLines = [];
+    const subtreeLines = [];
+    let inOwnProps = true;
+    let skipChildUsbDepth = -1;
+    for (let j = i + 1; j < lines.length; j++) {
+      const line = lines[j];
+      const nm = nodeRe.exec(line);
+      if (nm) {
+        const d = nm[1].length;
+        if (d <= baseDepth) break;
+        inOwnProps = false;
+        if (skipChildUsbDepth >= 0 && d <= skipChildUsbDepth) {
+          skipChildUsbDepth = -1;
+        }
+        if (skipChildUsbDepth < 0 && usbDeviceRe.test(line)) {
+          skipChildUsbDepth = d;
+          continue;
+        }
+      }
+      if (skipChildUsbDepth >= 0) continue;
+      if (inOwnProps) ownLines.push(line);
+      subtreeLines.push(line);
+    }
+    const ownBlock = ownLines.join("\n");
+    const vidM = /"idVendor"\s*=\s*(\d+)/.exec(ownBlock);
+    const pidM = /"idProduct"\s*=\s*(\d+)/.exec(ownBlock);
+    if (!vidM || !pidM) continue;
+    const vid = Number(vidM[1]);
+    const pid = Number(pidM[1]);
+    if (vid !== 6790 || pid !== 32784 && pid !== 32786) continue;
+    const snM = /"USB Serial Number"\s*=\s*"([^"]+)"/.exec(ownBlock) ?? /"kUSBSerialNumberString"\s*=\s*"([^"]+)"/.exec(ownBlock);
+    const locM = /"locationID"\s*=\s*(\d+)/.exec(ownBlock);
+    const calloutM = /"IOCalloutDevice"\s*=\s*"([^"]+)"/.exec(subtreeLines.join("\n"));
+    const locHex = locM ? "0x" + Number(locM[1]).toString(16) : void 0;
+    const port = calloutM ? calloutM[1] : void 0;
+    if (pid === 32786) {
+      dapRaw.push({
+        index: dapRaw.length,
+        mode: "dap",
+        serial: snM ? snM[1].trim() : void 0,
+        location: locHex,
+        locationInfo: locHex ? `usb:${locHex}` : void 0
+      });
+    } else {
+      rvRaw.push({
+        index: rvRaw.length,
+        mode: "rv",
+        serial: snM ? snM[1].trim() : void 0,
+        location: locHex,
+        locationInfo: locHex ? `usb:${locHex}` : void 0,
+        serialPort: port,
+        serialLabel: port ? `WCH-Link SERIAL (${path17.basename(port)})` : void 0
+      });
+    }
+  }
+  return assignSplitDeviceIds(rvRaw, dapRaw);
+}
+function enumerateMacWchLinks(signal) {
+  if (signal == null ? void 0 : signal.aborted) return Promise.resolve({ devices: [], error: "operation cancelled" });
+  return execFileCancellable("ioreg", ["-r", "-c", "IOUSBHostDevice", "-l", "-w", "0"], {
+    timeout: 1e4,
+    signal,
+    maxBytes: 8 * 1024 * 1024
+  }).then((res) => {
+    if (res.cancelled) return { devices: [], error: "operation cancelled" };
+    if (res.timedOut || res.exitCode !== 0 || res.error && !res.stdout) {
+      return {
+        devices: [],
+        error: (res.error ?? res.stderr.trim()) || `ioreg exited with code ${res.exitCode ?? "unknown"}`
+      };
+    }
+    const parsed = parseMacIoregWithDap(res.stdout);
+    return { devices: parsed.devices, ...parsed.dapDevices.length ? { dapDevices: parsed.dapDevices } : {} };
+  });
+}
+async function enumerateWchLinks(install, platform = process.platform, signal) {
+  if (signal == null ? void 0 : signal.aborted) return { devices: [], error: "operation cancelled" };
+  if (platform === "win32") return enumerateWindowsWchLinks(install, signal);
+  if (platform === "darwin") return enumerateMacWchLinks(signal);
+  return enumerateLinuxWchLinks();
+}
+function stableWchLinkLabel(label) {
+  if (!label) return void 0;
+  const trimmed = label.trim().replace(/^#\d+\s+/, "").trim();
+  return trimmed || void 0;
+}
+function readWchLinkBinding(projectRoot) {
+  try {
+    const realMrvcDir = resolveContainedMetaDir(projectRoot, [".vscode", "mrvc"], false);
+    if (!realMrvcDir) return null;
+    const info = assertContainedMetaFile(realMrvcDir, WCHLINK_BINDING_FILE, true);
+    if (!info.exists) return null;
+    const parsed = JSON.parse(fs16.readFileSync(info.path, "utf-8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (typeof parsed.deviceId !== "string" || !parsed.deviceId.trim()) return null;
+    if (/^idx:/i.test(parsed.deviceId.trim())) return null;
+    if (typeof parsed.machine !== "string" || parsed.machine !== machineId()) return null;
+    return {
+      version: 1,
+      deviceId: parsed.deviceId.trim(),
+      label: typeof parsed.label === "string" ? stableWchLinkLabel(parsed.label) : void 0,
+      serial: typeof parsed.serial === "string" ? parsed.serial : void 0,
+      location: typeof parsed.location === "string" ? parsed.location : void 0,
+      machine: parsed.machine,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : ""
+    };
+  } catch {
+    return null;
+  }
+}
+
+// src/core/chipdb.ts
+var fs17 = __toESM(require("fs"));
+var path18 = __toESM(require("path"));
+function chipDbRoot(resourcesDir) {
+  return path18.join(resourcesDir, "components", "WCH", "SDK", "default");
+}
+function seriesForTemplate(db, values) {
+  const get = (k) => (values[k] ?? "").trim();
+  const series = get("Series");
+  const mcuType = get("Mcu Type");
+  const mcu = get("MCU");
+  const mcuShort = mcu.length > 1 ? mcu.slice(0, -1) : mcu;
+  return db.series.find((s) => s.name === series) ?? db.series.find((s) => s.mcuType === mcuType) ?? db.series.find((s) => s.chips.includes(mcu)) ?? db.series.find((s) => s.chips.includes(mcuShort));
+}
+function chipForTemplate(db, values) {
+  const series = seriesForTemplate(db, values);
+  if (!series) return void 0;
+  const mcu = (values["MCU"] ?? "").trim();
+  const sp = series.special;
+  if (sp && mcu && (sp.mcu === mcu || sp.mcu === mcu.slice(0, -1))) {
+    return { series, id: sp.id, mcuType: sp.mcuType, support: sp.support };
+  }
+  return { series, id: series.id, mcuType: series.mcuType, support: series.support };
+}
+function chipTargetMismatch(db, values, linkedId, linkedTrusted) {
+  if (!db.available || !linkedTrusted) return void 0;
+  const expected = chipForTemplate(db, values);
+  if (!expected || expected.id <= 0) return void 0;
+  if (linkedId === void 0 || linkedId <= 0) return void 0;
+  if (expected.id === linkedId) return void 0;
+  const matches = db.series.filter((s) => s.id === linkedId);
+  if (!matches.length) return void 0;
+  const connected = [...new Set(matches.map((s) => s.mcuType || s.name))].join(" / ");
+  const expectedLabel = (values["MCU"] ?? "").trim() || expected.mcuType || expected.series.name;
+  return { connected, expected: expectedLabel };
+}
+async function guardLinkedChip(db, values, query) {
+  const expected = chipForTemplate(db, values);
+  if (!expected || expected.id <= 0) return void 0;
+  const r = await query();
+  return chipTargetMismatch(db, values, r.result, r.initState === "ok");
+}
+function scanChipDb(sdkDir) {
+  const db = { available: false, series: [] };
+  let archDirs;
+  try {
+    archDirs = fs17.readdirSync(sdkDir, { withFileTypes: true });
+  } catch {
+    return db;
+  }
+  for (const archDir of archDirs.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!archDir.isDirectory()) continue;
+    const archPath = path18.join(sdkDir, archDir.name);
+    let seriesDirs;
+    try {
+      seriesDirs = fs17.readdirSync(archPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const seriesDir of seriesDirs.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!seriesDir.isDirectory()) continue;
+      const name = seriesDir.name;
+      const noneOs = path18.join(archPath, name, "NoneOS");
+      let entries;
+      try {
+        entries = fs17.readdirSync(noneOs, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const chips = entries.filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".zip")).map((e) => e.name.slice(0, -4)).sort((a, b) => a.localeCompare(b));
+      if (!chips.length) continue;
+      let mcuType = name;
+      let flashAddress = "";
+      let id = 0;
+      let special;
+      const support = {
+        readProtectOpts: false,
+        eraseCodeFlash: false,
+        memoryAssign: false,
+        eraseAll: false,
+        program: false,
+        verify: false,
+        resetRun: false,
+        spiPrintf: false,
+        debugInterfaceMode: false
+      };
+      try {
+        const flash = JSON.parse(fs17.readFileSync(path18.join(noneOs, `${name}-flash.json`), "utf-8"));
+        if (typeof flash.type === "string" && flash.type) mcuType = flash.type;
+        if (typeof flash.flash_address === "string") flashAddress = flash.flash_address;
+        if (typeof flash.id === "number") id = flash.id;
+        for (const key of Object.keys(support)) {
+          if (typeof flash[`support_${key}`] === "boolean") support[key] = flash[`support_${key}`];
+        }
+        const sp = flash.special;
+        const cor = sp == null ? void 0 : sp.corresponding;
+        if (sp && typeof sp.mcu === "string" && sp.mcu && cor && typeof cor.id === "number") {
+          const spSupport = { ...support };
+          for (const key of Object.keys(spSupport)) {
+            if (typeof cor[`support_${key}`] === "boolean") spSupport[key] = cor[`support_${key}`];
+          }
+          special = {
+            mcu: sp.mcu,
+            mcuType: typeof cor.type === "string" && cor.type ? cor.type : mcuType,
+            id: cor.id,
+            support: spSupport
+          };
+        }
+      } catch {
+      }
+      db.series.push({ name, arch: archDir.name, mcuType, flashAddress, chips, id, support, special });
+    }
+  }
+  db.available = db.series.length > 0;
+  return db;
+}
+
 // src/core/audit.ts
-var fs16 = __toESM(require("fs"));
-var path17 = __toESM(require("path"));
+var fs18 = __toESM(require("fs"));
+var path19 = __toESM(require("path"));
 var XML_DECL_RE = /^<\?xml\s+version\s*=\s*(?:"1\.[0-9]+"|'1\.[0-9]+')(?:\s+encoding\s*=\s*(?:"[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?(?:\s+standalone\s*=\s*(?:"(?:yes|no)"|'(?:yes|no)'))?\s*\?>$/;
 function strictXmlStructureError(src, expectRoot) {
   var _a;
@@ -10478,7 +12781,7 @@ function strictXmlStructureError(src, expectRoot) {
 function strictXmlFileError(file, expectRoot) {
   let src;
   try {
-    src = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fs16.readFileSync(file));
+    src = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fs18.readFileSync(file));
   } catch {
     return "file is not valid UTF-8";
   }
@@ -10488,21 +12791,21 @@ function parseFile(file, findings, code, expectRoot) {
   var _a;
   const structure = strictXmlFileError(file, expectRoot);
   if (structure) {
-    findings.push({ code, file: path17.basename(file), detail: structure, fixable: false });
+    findings.push({ code, file: path19.basename(file), detail: structure, fixable: false });
     return void 0;
   }
   let doc;
   try {
-    doc = parseXml(fs16.readFileSync(file, "utf-8"));
+    doc = parseXml(fs18.readFileSync(file, "utf-8"));
   } catch (e) {
-    findings.push({ code, file: path17.basename(file), detail: e instanceof Error ? e.message : String(e), fixable: false });
+    findings.push({ code, file: path19.basename(file), detail: e instanceof Error ? e.message : String(e), fixable: false });
     return void 0;
   }
   const px = doc == null ? void 0 : doc.child(expectRoot);
   if (!px) {
     findings.push({
       code,
-      file: path17.basename(file),
+      file: path19.basename(file),
       detail: `root element is "${((_a = doc == null ? void 0 : doc.children[0]) == null ? void 0 : _a.name) || (doc == null ? void 0 : doc.name) || "(none)"}", expected <${expectRoot}>`,
       fixable: false
     });
@@ -10516,12 +12819,12 @@ function rvGccFormOk(value) {
 function auditProjectConfig(root) {
   var _a, _b;
   const findings = [];
-  const projectFile = path17.join(root, ".project");
-  if (fs16.existsSync(projectFile)) {
+  const projectFile = path19.join(root, ".project");
+  if (fs18.existsSync(projectFile)) {
     const px = parseFile(projectFile, findings, "project-xml", "projectDescription");
     if (px) {
       const name = (_b = (_a = px.child("name")) == null ? void 0 : _a.text) == null ? void 0 : _b.trim();
-      if (name && name !== path17.basename(root)) {
+      if (name && name !== path19.basename(root)) {
         findings.push({
           code: "project-name",
           file: ".project",
@@ -10531,8 +12834,8 @@ function auditProjectConfig(root) {
       }
     }
   }
-  const cprojectFile = path17.join(root, ".cproject");
-  if (fs16.existsSync(cprojectFile)) {
+  const cprojectFile = path19.join(root, ".cproject");
+  if (fs18.existsSync(cprojectFile)) {
     let cp2;
     try {
       const px = parseFile(cprojectFile, findings, "project-xml", "cproject");
@@ -10609,11 +12912,11 @@ function auditProjectConfig(root) {
   }
   return { findings };
 }
-function backup(root, backupDir, basename12) {
-  const src = path17.join(root, basename12);
-  if (!fs16.existsSync(src)) return;
-  fs16.mkdirSync(backupDir, { recursive: true });
-  fs16.copyFileSync(src, path17.join(backupDir, basename12));
+function backup(root, backupDir, basename13) {
+  const src = path19.join(root, basename13);
+  if (!fs18.existsSync(src)) return;
+  fs18.mkdirSync(backupDir, { recursive: true });
+  fs18.copyFileSync(src, path19.join(backupDir, basename13));
 }
 var repairBackupSeq = 0;
 function repairBackupStamp() {
@@ -10623,9 +12926,9 @@ function repairBackupStamp() {
   return `${ms}-${String(process.pid % 1e4).padStart(4, "0")}-${String(repairBackupSeq).padStart(5, "0")}`;
 }
 function repairProjectConfig(root, findings) {
-  let backupDir = path17.join(root, ".vscode", "mrvc", "repair-backup", repairBackupStamp());
-  for (let n = 1; fs16.existsSync(backupDir); n++) {
-    backupDir = path17.join(root, ".vscode", "mrvc", "repair-backup", `${repairBackupStamp()}-${n}`);
+  let backupDir = path19.join(root, ".vscode", "mrvc", "repair-backup", repairBackupStamp());
+  for (let n = 1; fs18.existsSync(backupDir); n++) {
+    backupDir = path19.join(root, ".vscode", "mrvc", "repair-backup", `${repairBackupStamp()}-${n}`);
   }
   const repairedFiles = [];
   const cprojectFindings = findings.filter((f) => f.file === ".cproject" && f.fixable);
@@ -10658,34 +12961,34 @@ function repairProjectConfig(root, findings) {
 }
 
 // src/core/cmake.ts
-var fs17 = __toESM(require("fs"));
-var path18 = __toESM(require("path"));
+var fs19 = __toESM(require("fs"));
+var path20 = __toESM(require("path"));
 var setLine = (name, value) => `set(${name} ${value})\r
 `;
-var toPosix3 = (p) => p.split(path18.sep).join("/");
+var toPosix3 = (p) => p.split(path20.sep).join("/");
 function linkOf(cp2, p) {
-  const key = foldPathOnPlatform(path18.resolve(p));
+  const key = foldPathOnPlatform(path20.resolve(p));
   for (const [name, target] of cp2.linkedFolders) {
-    const root = foldPathOnPlatform(path18.resolve(target));
+    const root = foldPathOnPlatform(path20.resolve(target));
     if (key === root) return [name, ""];
-    if (key.startsWith(root + path18.sep)) return [name, path18.relative(path18.resolve(target), path18.resolve(p))];
+    if (key.startsWith(root + path20.sep)) return [name, path20.relative(path20.resolve(target), path20.resolve(p))];
   }
   return void 0;
 }
 var SOURCE_ANCHOR = "";
 function linkInputRelPath(cp2, p) {
-  if (!path18.isAbsolute(p)) return p;
-  const rel = path18.relative(cp2.projectRoot, p);
+  if (!path20.isAbsolute(p)) return p;
+  const rel = path20.relative(cp2.projectRoot, p);
   if (!isOutsideRelPath(rel)) return toPosix3(rel);
   const link = linkOf(cp2, p);
-  if (link) return toPosix3(link[1] ? path18.join(link[0], link[1]) : link[0]);
+  if (link) return toPosix3(link[1] ? path20.join(link[0], link[1]) : link[0]);
   return toPosix3(p);
 }
 function mapLinkerInputPaths(cp2, opts, anchor) {
   const mapOne = (p) => {
-    if (!path18.isAbsolute(p)) return p;
+    if (!path20.isAbsolute(p)) return p;
     const mapped = linkInputRelPath(cp2, p);
-    return path18.isAbsolute(mapped) ? mapped : anchor + mapped;
+    return path20.isAbsolute(mapped) ? mapped : anchor + mapped;
   };
   return opts.replace(/(-T\s*)"([^"]*)"/g, (_m, head, p) => `${head}"${mapOne(p)}"`).replace(/(-L)"([^"]*)"/g, (_m, head, p) => `${head}"${mapOne(p)}"`).replace(/(-Wl,-Map,)(?:"([^"]*)"|([^,\s]+))/g, (_m, head, quoted, bare) => {
     const p = quoted ?? bare ?? "";
@@ -10778,7 +13081,7 @@ function buildCMakeContent(cp2, tc, file, opts = {}) {
   const sources = [];
   for (const files of scanSources(cp2).values()) {
     for (const f of files) {
-      const rel = path18.relative(cp2.projectRoot, f.fullpath);
+      const rel = path20.relative(cp2.projectRoot, f.fullpath);
       if (!isOutsideRelPath(rel)) {
         sources.push('"' + esc(toPosix3(rel)) + '"');
         continue;
@@ -10786,7 +13089,7 @@ function buildCMakeContent(cp2, tc, file, opts = {}) {
       const link = linkOf(cp2, f.fullpath);
       if (!link) continue;
       if (forExport) {
-        sources.push('"' + esc(toPosix3(link[1] ? path18.join(link[0], link[1]) : link[0])) + '"');
+        sources.push('"' + esc(toPosix3(link[1] ? path20.join(link[0], link[1]) : link[0])) + '"');
       } else {
         sources.push('"' + esc(toPosix3(rel)) + '"');
       }
@@ -10794,17 +13097,17 @@ function buildCMakeContent(cp2, tc, file, opts = {}) {
   }
   sources.sort((a, b) => a.localeCompare(b));
   const toCmakeInc = (incPath) => {
-    const rel = path18.relative(cp2.projectRoot, incPath);
+    const rel = path20.relative(cp2.projectRoot, incPath);
     if (!isOutsideRelPath(rel)) return toPosix3(rel);
     const link = linkOf(cp2, incPath);
-    if (forExport) return link ? link[1] ? toPosix3(path18.join(link[0], link[1])) : link[0] : toPosix3(incPath);
+    if (forExport) return link ? link[1] ? toPosix3(path20.join(link[0], link[1])) : link[0] : toPosix3(incPath);
     return toPosix3(rel);
   };
   const includes = [];
   const forced = { c: [], cpp: [], asm: [] };
   const forcedInclude = (incPath) => {
     const mapped = toCmakeInc(incPath);
-    const value = path18.isAbsolute(mapped) ? esc(mapped) : "${CMAKE_CURRENT_SOURCE_DIR}/" + esc(mapped);
+    const value = path20.isAbsolute(mapped) ? esc(mapped) : "${CMAKE_CURRENT_SOURCE_DIR}/" + esc(mapped);
     return `-include\\"${value}\\"`;
   };
   const collectIncludes = (opts2, lang) => {
@@ -10833,9 +13136,9 @@ function buildCMakeContent(cp2, tc, file, opts = {}) {
   body += "# Use MRS toolchain to compile\r\n";
   body += setLine("TOOLCHAIN_FOLDER", `"${esc(toPosix3(tc.dir))}"`);
   body += setLine("TOOLCHAIN_PREFIX", `"${prefix}"`);
-  body += setLine("CMAKE_C_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path18.basename(tc.compilerC)}${exe}"`);
-  body += setLine("CMAKE_CXX_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path18.basename(tc.compilerCpp)}${exe}"`);
-  body += setLine("CMAKE_ASM_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path18.basename(tc.compilerC)}${exe}"`);
+  body += setLine("CMAKE_C_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path20.basename(tc.compilerC)}${exe}"`);
+  body += setLine("CMAKE_CXX_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path20.basename(tc.compilerCpp)}${exe}"`);
+  body += setLine("CMAKE_ASM_COMPILER", `"${"${TOOLCHAIN_FOLDER}/bin/"}${path20.basename(tc.compilerC)}${exe}"`);
   body += setLine("CMAKE_OBJCOPY", `"${"${TOOLCHAIN_FOLDER}/bin/"}${prefix}objcopy${exe}"`);
   body += setLine("CMAKE_OBJDUMP", `"${"${TOOLCHAIN_FOLDER}/bin/"}${prefix}objdump${exe}"`);
   body += setLine("CMAKE_SIZE", `"${"${TOOLCHAIN_FOLDER}/bin/"}${prefix}size${exe}"`);
@@ -10868,15 +13171,15 @@ ${sources.join("\r\n")}\r
 `;
   const exportInputs = [];
   const userObjs = userObjects(cp2).map((o) => {
-    const abs = path18.resolve(o);
-    const rel = path18.relative(cp2.projectRoot, abs);
+    const abs = path20.resolve(o);
+    const rel = path20.relative(cp2.projectRoot, abs);
     if (!isOutsideRelPath(rel)) {
       if (forExport) exportInputs.push({ src: abs, rel: toPosix3(rel) });
       return SOURCE_ANCHOR + toPosix3(rel);
     }
     const link = linkOf(cp2, abs);
     if (forExport && link) {
-      const mapped = toPosix3(link[1] ? path18.join(link[0], link[1]) : link[0]);
+      const mapped = toPosix3(link[1] ? path20.join(link[0], link[1]) : link[0]);
       exportInputs.push({ src: abs, rel: mapped });
       return SOURCE_ANCHOR + mapped;
     }
@@ -10906,15 +13209,15 @@ ${userObjItems.join("\r\n")}\r
     if (forExport) {
       for (const m of linkRaw.matchAll(/-T\s+"([^"]+)"/g)) {
         const p = m[1];
-        if (!path18.isAbsolute(p)) continue;
+        if (!path20.isAbsolute(p)) continue;
         const rel = linkInputRelPath(cp2, p);
-        if (!path18.isAbsolute(rel)) exportInputs.push({ src: path18.resolve(p), rel });
+        if (!path20.isAbsolute(rel)) exportInputs.push({ src: path20.resolve(p), rel });
       }
       for (const m of linkRaw.matchAll(/-L"([^"]+)"/g)) {
         const p = m[1];
-        if (!path18.isAbsolute(p)) continue;
+        if (!path20.isAbsolute(p)) continue;
         const rel = linkInputRelPath(cp2, p);
-        if (!path18.isAbsolute(rel)) exportInputs.push({ src: path18.resolve(p), rel, dir: true });
+        if (!path20.isAbsolute(rel)) exportInputs.push({ src: path20.resolve(p), rel, dir: true });
       }
     }
     const link = forExport ? mapLinkerInputPaths(cp2, linkRaw, SOURCE_ANCHOR) : linkRaw;
@@ -10970,7 +13273,7 @@ ${quoted.join("\r\n")}\r
       "generated CMakeLists.txt would contain a backtick \u2014 the generated tree is built through sh, which command-substitutes backticks inside quotes. Rename the offending file, folder or option."
     );
   }
-  fs17.writeFileSync(file, body, "utf-8");
+  fs19.writeFileSync(file, body, "utf-8");
   return {
     file,
     sourceCount: sources.length,
@@ -10981,14 +13284,14 @@ ${quoted.join("\r\n")}\r
 }
 
 // src/core/intellisense.ts
-var path19 = __toESM(require("path"));
-var fs18 = __toESM(require("fs"));
+var path21 = __toESM(require("path"));
+var fs20 = __toESM(require("fs"));
 function picolibcIncludeDir(tc) {
   const candidates = [
-    path19.join(tc.dir, "riscv-wch-elf", "picolibc", "riscv-wch-elf", "include"),
-    path19.join(tc.dir, "picolibc", "riscv-wch-elf", "include")
+    path21.join(tc.dir, "riscv-wch-elf", "picolibc", "riscv-wch-elf", "include"),
+    path21.join(tc.dir, "picolibc", "riscv-wch-elf", "include")
   ];
-  for (const p of candidates) if (fs18.existsSync(p)) return p;
+  for (const p of candidates) if (fs20.existsSync(p)) return p;
   return void 0;
 }
 function baseArgsFor(cp2, tc, kind) {
@@ -11006,8 +13309,8 @@ function makeEntry(cp2, tc, kind, file, baseArgs) {
   const compiler = kind === "cpp" ? tc.compilerCpp : tc.compilerC;
   return {
     directory: cp2.projectRoot,
-    file: path19.resolve(file),
-    arguments: [path19.resolve(compiler), ...baseArgs, path19.resolve(file)]
+    file: path21.resolve(file),
+    arguments: [path21.resolve(compiler), ...baseArgs, path21.resolve(file)]
   };
 }
 function kindOf(logicName) {
@@ -11036,22 +13339,26 @@ function buildCompileEntries(cp2, tc) {
   out.sort((a, b) => a.file.localeCompare(b.file));
   return out;
 }
+function serializeCompileDb(entries) {
+  if (entries.length === 0) return "[]\n";
+  return "[\n" + entries.map((e) => "  " + JSON.stringify(e)).join(",\n") + "\n]\n";
+}
 
 // src/core/buildLog.ts
-var fs19 = __toESM(require("fs"));
-var path20 = __toESM(require("path"));
+var fs21 = __toESM(require("fs"));
+var path22 = __toESM(require("path"));
 var crypto2 = __toESM(require("crypto"));
-var os5 = __toESM(require("os"));
+var os6 = __toESM(require("os"));
 function buildWorkDir(projectRoot) {
-  const tmp = path20.join(os5.tmpdir(), "mrs-cache");
-  fs19.mkdirSync(tmp, { recursive: true });
+  const tmp = path22.join(os6.tmpdir(), "mrs-cache");
+  fs21.mkdirSync(tmp, { recursive: true });
   const hash = crypto2.createHash("md5").update(projectRoot).digest("hex");
-  const dir = path20.join(tmp, `${path20.basename(projectRoot)}-${hash}`);
-  fs19.mkdirSync(dir, { recursive: true });
+  const dir = path22.join(tmp, `${path22.basename(projectRoot)}-${hash}`);
+  fs21.mkdirSync(dir, { recursive: true });
   return dir;
 }
 function buildRecordFile(projectRoot) {
-  return path20.join(buildWorkDir(projectRoot), "buildContentRecord.txt");
+  return path22.join(buildWorkDir(projectRoot), "buildContentRecord.txt");
 }
 
 // src/core/ppConsistency.ts
@@ -11097,30 +13404,30 @@ function ppDivergences(cp2) {
 }
 
 // src/core/configSwitch.ts
-var fs20 = __toESM(require("fs"));
-var path21 = __toESM(require("path"));
+var fs22 = __toESM(require("fs"));
+var path23 = __toESM(require("path"));
 var import_crypto6 = require("crypto");
 var CONFIG_NAME_RE = /^[\w\u4e00-\u9fa5-]+$/u;
 var MAX_CONFIGURATIONS = 10;
 function entryPath(root, name) {
-  if (!name || path21.basename(name) !== name || path21.isAbsolute(name)) return null;
-  const base = path21.resolve(root);
-  const full = path21.resolve(base, name);
-  return full.startsWith(base + path21.sep) ? full : null;
+  if (!name || path23.basename(name) !== name || path23.isAbsolute(name)) return null;
+  const base = path23.resolve(root);
+  const full = path23.resolve(base, name);
+  return full.startsWith(base + path23.sep) ? full : null;
 }
 function findWvproj(root) {
   try {
-    const name = fs20.readdirSync(root).find((n) => n.toLowerCase().endsWith(".wvproj")) ?? "";
+    const name = fs22.readdirSync(root).find((n) => n.toLowerCase().endsWith(".wvproj")) ?? "";
     return name ? entryPath(root, name) : null;
   } catch {
     return null;
   }
 }
 function readWv(file) {
-  return JSON.parse(fs20.readFileSync(file, "utf-8"));
+  return JSON.parse(fs22.readFileSync(file, "utf-8"));
 }
 function writeWv(file, doc) {
-  fs20.writeFileSync(file, JSON.stringify(doc, null, "	"), "utf-8");
+  fs22.writeFileSync(file, JSON.stringify(doc, null, "	"), "utf-8");
 }
 function configIdSuffix(name) {
   return String(parseInt((0, import_crypto6.createHash)("sha1").update(name).digest("hex").slice(0, 8), 16));
@@ -11177,8 +13484,8 @@ function assertValidName(name) {
   }
 }
 function assertFreeOutputName(projectRoot, name) {
-  const dir = path21.join(projectRoot, name);
-  if (fs20.existsSync(dir)) {
+  const dir = path23.join(projectRoot, name);
+  if (fs22.existsSync(dir)) {
     throw new Error(
       `a directory named "${name}" already exists in the project (${dir}) \u2014 a configuration's name becomes its build output directory, so reusing it would put real files at risk of deletion. If it is an old output folder from a renamed/deleted configuration, remove or move it manually first.`
     );
@@ -11210,7 +13517,7 @@ function resolveConfigIndex(names, name, index) {
   return first;
 }
 function writeTemplateTarget(projectRoot, cp2, name) {
-  if (!fs20.existsSync(path21.join(projectRoot, ".template"))) return void 0;
+  if (!fs22.existsSync(path23.join(projectRoot, ".template"))) return void 0;
   const tpl = readTemplate(projectRoot);
   const old = (tpl.values["Target Path"] ?? "").trim();
   const file = old ? old.split(/[\\/]/).pop() ?? "" : "";
@@ -11419,13 +13726,13 @@ function deleteConfiguration(projectRoot, name, index) {
 }
 
 // src/core/projectType.ts
-var fs21 = __toESM(require("fs"));
-var path22 = __toESM(require("path"));
+var fs23 = __toESM(require("fs"));
+var path24 = __toESM(require("path"));
 function setProjectCpp(projectRoot, on) {
-  const projectFile = path22.join(projectRoot, ".project");
-  const cprojectFile = path22.join(projectRoot, ".cproject");
-  const origProject = fs21.existsSync(projectFile) ? fs21.readFileSync(projectFile, "utf-8") : void 0;
-  const origCproject = fs21.existsSync(cprojectFile) ? fs21.readFileSync(cprojectFile, "utf-8") : void 0;
+  const projectFile = path24.join(projectRoot, ".project");
+  const cprojectFile = path24.join(projectRoot, ".cproject");
+  const origProject = fs23.existsSync(projectFile) ? fs23.readFileSync(projectFile, "utf-8") : void 0;
+  const origCproject = fs23.existsSync(cprojectFile) ? fs23.readFileSync(cprojectFile, "utf-8") : void 0;
   try {
     const cp2 = Cproject.load(projectRoot, { repairProject: false });
     const laterConfigs = cp2.configurationNames.length - 1;
@@ -11452,14 +13759,14 @@ function setProjectCpp(projectRoot, on) {
     return { mirrored };
   } catch (err) {
     try {
-      if (origCproject !== void 0 && fs21.existsSync(cprojectFile) && fs21.readFileSync(cprojectFile, "utf-8") !== origCproject) {
-        fs21.writeFileSync(cprojectFile, origCproject, "utf-8");
+      if (origCproject !== void 0 && fs23.existsSync(cprojectFile) && fs23.readFileSync(cprojectFile, "utf-8") !== origCproject) {
+        fs23.writeFileSync(cprojectFile, origCproject, "utf-8");
       }
     } catch {
     }
     try {
-      if (origProject !== void 0 && fs21.existsSync(projectFile) && fs21.readFileSync(projectFile, "utf-8") !== origProject) {
-        fs21.writeFileSync(projectFile, origProject, "utf-8");
+      if (origProject !== void 0 && fs23.existsSync(projectFile) && fs23.readFileSync(projectFile, "utf-8") !== origProject) {
+        fs23.writeFileSync(projectFile, origProject, "utf-8");
       }
     } catch {
     }
@@ -11468,22 +13775,22 @@ function setProjectCpp(projectRoot, on) {
 }
 
 // src/core/output.ts
-var fs22 = __toESM(require("fs"));
-var path23 = __toESM(require("path"));
+var fs24 = __toESM(require("fs"));
+var path25 = __toESM(require("path"));
 var import_crypto7 = require("crypto");
 var CASE_FOLD3 = process.platform === "win32";
 var fold3 = (s) => CASE_FOLD3 ? s.toLowerCase() : s;
 function contained(projectRoot, dir) {
-  const root = path23.resolve(projectRoot);
-  const d = path23.resolve(root, dir);
-  const prefix = root.endsWith(path23.sep) ? root : root + path23.sep;
+  const root = path25.resolve(projectRoot);
+  const d = path25.resolve(root, dir);
+  const prefix = root.endsWith(path25.sep) ? root : root + path25.sep;
   if (fold3(d) === fold3(root) || !fold3(d).startsWith(fold3(prefix))) {
     throw new Error(`refusing to touch a directory outside the project root: ${d}`);
   }
   try {
-    const realD = fs22.realpathSync.native(d);
-    const realR = fs22.realpathSync.native(root);
-    const realPrefix = realR.endsWith(path23.sep) ? realR : realR + path23.sep;
+    const realD = fs24.realpathSync.native(d);
+    const realR = fs24.realpathSync.native(root);
+    const realPrefix = realR.endsWith(path25.sep) ? realR : realR + path25.sep;
     if (fold3(realD) === fold3(realR) || !fold3(realD).startsWith(fold3(realPrefix))) {
       throw new Error(`refusing to touch a directory that resolves outside the project root through a link: ${d} -> ${realD}`);
     }
@@ -11496,9 +13803,9 @@ function contained(projectRoot, dir) {
   return d;
 }
 function assertInsideDir(d, rel) {
-  const joined = path23.resolve(d, rel);
-  const base = path23.resolve(d);
-  if (joined !== base && !joined.startsWith(base + path23.sep)) {
+  const joined = path25.resolve(d, rel);
+  const base = path25.resolve(d);
+  if (joined !== base && !joined.startsWith(base + path25.sep)) {
     throw new Error(`refusing to operate outside the output directory: ${joined}`);
   }
   return joined;
@@ -11506,7 +13813,7 @@ function assertInsideDir(d, rel) {
 function refuseLinkedDir(d) {
   let st;
   try {
-    st = fs22.lstatSync(d);
+    st = fs24.lstatSync(d);
   } catch {
     return;
   }
@@ -11520,7 +13827,7 @@ function inspectTree(d) {
   const visit = (rel) => {
     let entries;
     try {
-      entries = fs22.readdirSync(path23.join(d, rel), { withFileTypes: true });
+      entries = fs24.readdirSync(path25.join(d, rel), { withFileTypes: true });
     } catch (e) {
       throw new Error(`cannot inspect the directory (${e instanceof Error ? e.message : String(e)}) \u2014 refusing to treat it as a build output directory`);
     }
@@ -11556,12 +13863,13 @@ var NOT_PROVEN = "not proven to be THIS build's output directory";
 function isMrvcAuxiliaryOutput(rel) {
   if (rel.includes("/")) return false;
   if (/\.\d+r\.expand$/i.test(rel)) return true;
+  if (/^mrvc_flash\.[A-Za-z0-9_-]{1,48}\.cfg$/i.test(rel)) return true;
   return /^mrvc_(?:power|rail)_(?:off|on)(?:\..+)?\.log$/i.test(rel);
 }
 function makefileOwnershipProblem(d, targets, encoding) {
   let bytes;
   try {
-    bytes = fs22.readFileSync(path23.join(d, "makefile"));
+    bytes = fs24.readFileSync(path25.join(d, "makefile"));
   } catch {
     return `it holds files this build writes, but there is no generated makefile in it \u2014 ${NOT_PROVEN}`;
   }
@@ -11584,8 +13892,8 @@ function planGroup(root, g) {
   let st;
   let realD = d;
   try {
-    st = fs22.statSync(d);
-    if (st.isDirectory()) realD = fs22.realpathSync.native(d);
+    st = fs24.statSync(d);
+    if (st.isDirectory()) realD = fs24.realpathSync.native(d);
   } catch {
     st = void 0;
   }
@@ -11602,16 +13910,16 @@ function planGroup(root, g) {
     let owned;
     let fileSha;
     if (hist.files.has(k)) {
-      fileSha = sha256File(path23.join(d, rel));
+      fileSha = sha256File(path25.join(d, rel));
       owned = fileSha !== void 0 && mayReclaim(k, fileSha, hist.files);
     } else if (g.claimed.has(k)) {
-      fileSha = sha256File(path23.join(d, rel));
+      fileSha = sha256File(path25.join(d, rel));
       if (fileSha === void 0) {
         throw new Error(`refusing to ${g.clear ? "clear" : "delete"} "${d}": cannot read planned output file "${rel}"`);
       }
       owned = true;
     } else if (isMrvcAuxiliaryOutput(rel)) {
-      fileSha = sha256File(path23.join(d, rel));
+      fileSha = sha256File(path25.join(d, rel));
       if (fileSha === void 0) {
         throw new Error(`refusing to ${g.clear ? "clear" : "delete"} "${d}": cannot read planned auxiliary file "${rel}"`);
       }
@@ -11647,7 +13955,7 @@ function planGroup(root, g) {
     if (own) {
       let makefileMissing = false;
       try {
-        fs22.lstatSync(path23.join(d, "makefile"));
+        fs24.lstatSync(path25.join(d, "makefile"));
       } catch (e) {
         makefileMissing = (e == null ? void 0 : e.code) === "ENOENT";
       }
@@ -11668,7 +13976,7 @@ function planGroup(root, g) {
 }
 function removePlannedRoot(dir) {
   try {
-    fs22.rmdirSync(dir);
+    fs24.rmdirSync(dir);
     return 1;
   } catch (e) {
     const code = e == null ? void 0 : e.code;
@@ -11681,16 +13989,16 @@ function removePlannedRoot(dir) {
 function assertContainedExecutionPath(plan, rel, abs, kind) {
   const segs = rel.split("/").filter(Boolean);
   const dirSegCount = kind === "dir" ? segs.length : Math.max(0, segs.length - 1);
-  let cur = path23.resolve(plan.d);
+  let cur = path25.resolve(plan.d);
   for (let i = 0; i < dirSegCount; i++) {
-    cur = path23.join(cur, segs[i]);
-    const st = fs22.lstatSync(cur);
+    cur = path25.join(cur, segs[i]);
+    const st = fs24.lstatSync(cur);
     if (st.isSymbolicLink() || !st.isDirectory()) {
       throw new Error(`refusing to traverse linked or non-directory path inside the output directory: ${segs.slice(0, i + 1).join("/")}`);
     }
   }
-  const realTarget = fs22.realpathSync.native(abs);
-  const realPrefix = plan.realD.endsWith(path23.sep) ? plan.realD : plan.realD + path23.sep;
+  const realTarget = fs24.realpathSync.native(abs);
+  const realPrefix = plan.realD.endsWith(path25.sep) ? plan.realD : plan.realD + path25.sep;
   if (fold3(realTarget) === fold3(plan.realD) || !fold3(realTarget).startsWith(fold3(realPrefix))) {
     throw new Error(`refusing to touch path escaping the output directory through a link: ${abs} -> ${realTarget}`);
   }
@@ -11701,7 +14009,7 @@ function executePlan(root, plan) {
   }
   refuseLinkedDir(plan.d);
   try {
-    const currentRealD = fs22.realpathSync.native(plan.d);
+    const currentRealD = fs24.realpathSync.native(plan.d);
     if (fold3(currentRealD) !== fold3(plan.realD)) {
       throw new Error(`refusing to operate on output directory whose real path changed after validation: ${plan.d} -> ${currentRealD}`);
     }
@@ -11717,7 +14025,7 @@ function executePlan(root, plan) {
       const abs = assertInsideDir(plan.d, item.rel);
       let st;
       try {
-        st = fs22.lstatSync(abs);
+        st = fs24.lstatSync(abs);
       } catch (e) {
         if ((e == null ? void 0 : e.code) === "ENOENT") continue;
         throw e;
@@ -11728,7 +14036,7 @@ function executePlan(root, plan) {
       assertContainedExecutionPath(plan, item.rel, abs, "file");
       let bytes;
       try {
-        bytes = fs22.readFileSync(abs);
+        bytes = fs24.readFileSync(abs);
       } catch (e) {
         if ((e == null ? void 0 : e.code) === "ENOENT") continue;
         throw e;
@@ -11739,7 +14047,7 @@ function executePlan(root, plan) {
       }
       let stPreUnlink;
       try {
-        stPreUnlink = fs22.lstatSync(abs);
+        stPreUnlink = fs24.lstatSync(abs);
       } catch (e) {
         if ((e == null ? void 0 : e.code) === "ENOENT") continue;
         throw e;
@@ -11748,7 +14056,7 @@ function executePlan(root, plan) {
         throw new Error(`refusing to delete non-regular entry or link inside the output directory: ${item.rel}`);
       }
       assertContainedExecutionPath(plan, item.rel, abs, "file");
-      fs22.unlinkSync(abs);
+      fs24.unlinkSync(abs);
       deletedRels.push(item.rel);
     }
   } finally {
@@ -11760,7 +14068,7 @@ function executePlan(root, plan) {
     const absDir = assertInsideDir(plan.d, rel);
     let stDir;
     try {
-      stDir = fs22.lstatSync(absDir);
+      stDir = fs24.lstatSync(absDir);
     } catch (e) {
       if ((e == null ? void 0 : e.code) === "ENOENT") continue;
       throw e;
@@ -11770,7 +14078,7 @@ function executePlan(root, plan) {
     }
     assertContainedExecutionPath(plan, rel, absDir, "dir");
     try {
-      fs22.rmdirSync(absDir);
+      fs24.rmdirSync(absDir);
     } catch (e) {
       const code = e == null ? void 0 : e.code;
       if (plan.removeRoot && code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "ENOENT") {
@@ -11804,14 +14112,14 @@ function removeOutputDir(projectRoot, dir, target, claimed, encoding) {
   return { removed: r.dirs > 0, files: r.files };
 }
 function deleteConfigOutputs(projectRoot, specs) {
-  const root = path23.resolve(projectRoot);
+  const root = path25.resolve(projectRoot);
   const groups = /* @__PURE__ */ new Map();
   for (const spec of specs) {
     const d = contained(root, spec.dir);
     refuseLinkedDir(d);
     let realD;
     try {
-      realD = fs22.realpathSync.native(d);
+      realD = fs24.realpathSync.native(d);
     } catch (e) {
       if ((e == null ? void 0 : e.code) === "ENOENT") continue;
       throw e;
@@ -11861,41 +14169,41 @@ ${problems.join("\n")}`);
 }
 
 // src/core/newProject.ts
-var fs23 = __toESM(require("fs"));
-var path24 = __toESM(require("path"));
+var fs25 = __toESM(require("fs"));
+var path26 = __toESM(require("path"));
 var import_child_process3 = require("child_process");
 function sdkRoot(resourcesDir) {
-  return path24.join(resourcesDir, "components", "WCH", "SDK", "default");
+  return path26.join(resourcesDir, "components", "WCH", "SDK", "default");
 }
 function scanTemplates(resourcesDir) {
   const root = sdkRoot(resourcesDir);
   const out = { arch: "RISC-V", series: /* @__PURE__ */ new Map() };
   for (const arch of ["RISC-V", "ARM"]) {
-    const archDir = path24.join(root, arch);
-    if (!fs23.existsSync(archDir)) continue;
+    const archDir = path26.join(root, arch);
+    if (!fs25.existsSync(archDir)) continue;
     if (arch === "ARM") out.arch = "ARM";
     let seriesDirs;
     try {
-      seriesDirs = fs23.readdirSync(archDir, { withFileTypes: true });
+      seriesDirs = fs25.readdirSync(archDir, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const series of seriesDirs) {
       if (!series.isDirectory()) continue;
-      const seriesDir = path24.join(archDir, series.name);
+      const seriesDir = path26.join(archDir, series.name);
       const osMap = out.series.get(series.name) ?? /* @__PURE__ */ new Map();
       let osDirs;
       try {
-        osDirs = fs23.readdirSync(seriesDir, { withFileTypes: true });
+        osDirs = fs25.readdirSync(seriesDir, { withFileTypes: true });
       } catch {
         continue;
       }
-      for (const os6 of osDirs) {
-        if (!os6.isDirectory()) continue;
+      for (const os7 of osDirs) {
+        if (!os7.isDirectory()) continue;
         const chips = [];
         let files;
         try {
-          files = fs23.readdirSync(path24.join(seriesDir, os6.name), { withFileTypes: true });
+          files = fs25.readdirSync(path26.join(seriesDir, os7.name), { withFileTypes: true });
         } catch {
           continue;
         }
@@ -11904,14 +14212,14 @@ function scanTemplates(resourcesDir) {
           if (/-flash\.json$|-targetProcessor\.json$/i.test(f.name)) continue;
           chips.push({
             series: series.name,
-            os: os6.name,
+            os: os7.name,
             chip: f.name.replace(/\.zip$/i, ""),
-            zipPath: path24.join(seriesDir, os6.name, f.name)
+            zipPath: path26.join(seriesDir, os7.name, f.name)
           });
         }
         if (chips.length) {
-          const list = osMap.get(os6.name) ?? [];
-          osMap.set(os6.name, list.concat(chips));
+          const list = osMap.get(os7.name) ?? [];
+          osMap.set(os7.name, list.concat(chips));
         }
       }
       if (osMap.size) out.series.set(series.name, osMap);
@@ -11967,23 +14275,23 @@ function createProjectFromTemplate(template, opts) {
       throw new Error(`Invalid parent directory "${opts.parentDir}" (unsafe Windows path segment "${badSeg}")`);
     }
   }
-  const parent = path24.resolve(rawParent);
-  const projectRoot = path24.resolve(parent, name);
+  const parent = path26.resolve(rawParent);
+  const projectRoot = path26.resolve(parent, name);
   if (!isInsideParent(parent, projectRoot)) {
     throw new Error(`Invalid project name "${opts.projectName}"`);
   }
-  if (fs23.existsSync(projectRoot)) {
+  if (fs25.existsSync(projectRoot)) {
     throw new Error(`"${projectRoot}" already exists`);
   }
-  const zip = path24.resolve(template.zipPath);
-  if (!fs23.existsSync(zip)) throw new Error(`Template zip not found: ${zip}`);
-  fs23.mkdirSync(projectRoot, { recursive: true });
+  const zip = path26.resolve(template.zipPath);
+  if (!fs25.existsSync(zip)) throw new Error(`Template zip not found: ${zip}`);
+  fs25.mkdirSync(projectRoot, { recursive: true });
   if (process.platform !== "win32") {
     try {
       extractZipArchivePosix(zip, projectRoot);
     } catch (e) {
       try {
-        fs23.rmSync(projectRoot, { recursive: true, force: true });
+        fs25.rmSync(projectRoot, { recursive: true, force: true });
       } catch {
       }
       throw new Error(`Template extraction failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -11996,18 +14304,29 @@ function createProjectFromTemplate(template, opts) {
       return `'${s.replace(/'/g, "''")}'`;
     };
     try {
+      const sysRoot = process.env["SystemRoot"] || process.env["SYSTEMROOT"] || "C:\\Windows";
+      const psExeCandidate = path26.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const psExe = fs25.existsSync(psExeCandidate) ? psExeCandidate : "powershell.exe";
+      const ps51Modules = path26.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "Modules");
+      const cleanEnv = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (k.toLowerCase() === "psmodulepath") continue;
+        cleanEnv[k] = v;
+      }
+      cleanEnv["PSModulePath"] = ps51Modules;
       (0, import_child_process3.execFileSync)(
-        "powershell.exe",
+        psExe,
         [
           "-NoProfile",
+          "-NonInteractive",
           "-Command",
-          `try { Expand-Archive -LiteralPath ${psLit(zip)} -DestinationPath ${psLit(projectRoot)} -Force -ErrorAction Stop } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`
+          `try { Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop; [System.IO.Compression.ZipFile]::ExtractToDirectory(${psLit(zip)}, ${psLit(projectRoot)}) } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`
         ],
-        { stdio: "pipe", timeout: 12e4 }
+        { stdio: "pipe", timeout: 12e4, env: cleanEnv }
       );
     } catch (e) {
       try {
-        fs23.rmSync(projectRoot, { recursive: true, force: true });
+        fs25.rmSync(projectRoot, { recursive: true, force: true });
       } catch {
       }
       throw new Error(`Template extraction failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -12021,7 +14340,7 @@ function createProjectFromTemplate(template, opts) {
       cp2 = Cproject.load(projectRoot);
     } catch (e) {
       try {
-        fs23.rmSync(projectRoot, { recursive: true, force: true });
+        fs25.rmSync(projectRoot, { recursive: true, force: true });
       } catch {
       }
       throw new Error(`Template is not a valid MRS project (.cproject unreadable: ${e instanceof Error ? e.message : String(e)})`);
@@ -12037,14 +14356,14 @@ function createProjectFromTemplate(template, opts) {
   let snapshot;
   try {
     snapshot = {
-      launches: fs23.readdirSync(projectRoot).filter((f) => f.toLowerCase().endsWith(".launch")).map((f) => ({ name: f, data: fs23.readFileSync(path24.join(projectRoot, f)) })),
-      project: fs23.readFileSync(path24.join(projectRoot, ".project")),
-      wvprojs: fs23.readdirSync(projectRoot).filter((f) => f.toLowerCase().endsWith(".wvproj")).map((f) => ({ name: f, data: fs23.readFileSync(path24.join(projectRoot, f)) })),
-      template: fs23.existsSync(path24.join(projectRoot, ".template")) ? fs23.readFileSync(path24.join(projectRoot, ".template")) : void 0
+      launches: fs25.readdirSync(projectRoot).filter((f) => f.toLowerCase().endsWith(".launch")).map((f) => ({ name: f, data: fs25.readFileSync(path26.join(projectRoot, f)) })),
+      project: fs25.readFileSync(path26.join(projectRoot, ".project")),
+      wvprojs: fs25.readdirSync(projectRoot).filter((f) => f.toLowerCase().endsWith(".wvproj")).map((f) => ({ name: f, data: fs25.readFileSync(path26.join(projectRoot, f)) })),
+      template: fs25.existsSync(path26.join(projectRoot, ".template")) ? fs25.readFileSync(path26.join(projectRoot, ".template")) : void 0
     };
   } catch (e) {
     try {
-      fs23.rmSync(projectRoot, { recursive: true, force: true });
+      fs25.rmSync(projectRoot, { recursive: true, force: true });
     } catch {
     }
     throw new Error(`Template is not a valid MRS project (${e instanceof Error ? e.message : String(e)})`);
@@ -12052,21 +14371,21 @@ function createProjectFromTemplate(template, opts) {
   const restoreSnapshot = () => {
     const keepL = new Set(snapshot.launches.map((l) => l.name.toLowerCase()));
     const keepW = new Set(snapshot.wvprojs.map((w) => w.name.toLowerCase()));
-    for (const f of fs23.readdirSync(projectRoot)) {
+    for (const f of fs25.readdirSync(projectRoot)) {
       const low = f.toLowerCase();
       const added = low.endsWith(".launch") && !keepL.has(low) || low.endsWith(".wvproj") && !keepW.has(low);
-      if (added) fs23.rmSync(path24.join(projectRoot, f), { force: true });
+      if (added) fs25.rmSync(path26.join(projectRoot, f), { force: true });
     }
-    for (const l of snapshot.launches) fs23.writeFileSync(path24.join(projectRoot, l.name), l.data);
-    fs23.writeFileSync(path24.join(projectRoot, ".project"), snapshot.project);
-    for (const w of snapshot.wvprojs) fs23.writeFileSync(path24.join(projectRoot, w.name), w.data);
-    if (snapshot.template !== void 0) fs23.writeFileSync(path24.join(projectRoot, ".template"), snapshot.template);
+    for (const l of snapshot.launches) fs25.writeFileSync(path26.join(projectRoot, l.name), l.data);
+    fs25.writeFileSync(path26.join(projectRoot, ".project"), snapshot.project);
+    for (const w of snapshot.wvprojs) fs25.writeFileSync(path26.join(projectRoot, w.name), w.data);
+    if (snapshot.template !== void 0) fs25.writeFileSync(path26.join(projectRoot, ".template"), snapshot.template);
   };
   let oldName;
   try {
-    fs23.writeFileSync(path24.join(projectRoot, `${name}.wvproj`), "", "utf-8");
+    fs25.writeFileSync(path26.join(projectRoot, `${name}.wvproj`), "", "utf-8");
     oldName = readProjectDisplayName(projectRoot);
-    const launches = fs23.readdirSync(projectRoot).filter((f) => f.toLowerCase().endsWith(".launch"));
+    const launches = fs25.readdirSync(projectRoot).filter((f) => f.toLowerCase().endsWith(".launch"));
     const namedLaunch = oldName ? launches.find((f) => f.toLowerCase() === `${oldName.toLowerCase()}.launch`) : void 0;
     const bareLaunch = launches.find((f) => f.toLowerCase() === ".launch");
     const singleLaunch = launches.length === 1 ? launches[0] : void 0;
@@ -12080,13 +14399,13 @@ function createProjectFromTemplate(template, opts) {
           k++;
         } while (launches.some((f) => f.toLowerCase() === preTarget.toLowerCase()));
       }
-      fs23.renameSync(path24.join(projectRoot, preRename), path24.join(projectRoot, preTarget));
+      fs25.renameSync(path26.join(projectRoot, preRename), path26.join(projectRoot, preTarget));
     }
   } catch (e) {
     let cleaned = false;
     try {
       restoreSnapshot();
-      fs23.rmSync(projectRoot, { recursive: true, force: true });
+      fs25.rmSync(projectRoot, { recursive: true, force: true });
       cleaned = true;
     } catch {
     }
@@ -12105,7 +14424,7 @@ function createProjectFromTemplate(template, opts) {
       const actual = readProjectDisplayName(projectRoot) ?? oldName ?? name;
       if (snapshot.wvprojs.length === 0) {
         try {
-          fs23.writeFileSync(path24.join(projectRoot, `${actual}.wvproj`), "", "utf-8");
+          fs25.writeFileSync(path26.join(projectRoot, `${actual}.wvproj`), "", "utf-8");
         } catch {
         }
       }
@@ -12122,17 +14441,17 @@ function createProjectFromTemplate(template, opts) {
 }
 function readProjectDisplayName(projectRoot) {
   try {
-    const raw = fs23.readFileSync(path24.join(projectRoot, ".project"), "utf-8");
+    const raw = fs25.readFileSync(path26.join(projectRoot, ".project"), "utf-8");
     return (raw.match(/<name>([^<]*)<\/name>/) || [])[1];
   } catch {
     return void 0;
   }
 }
 function isInsideParent(parent, child) {
-  const rel = path24.relative(parent, child);
+  const rel = path26.relative(parent, child);
   if (rel === "") return false;
-  if (path24.isAbsolute(rel)) return false;
-  if (rel === ".." || rel.startsWith(`..${path24.sep}`) || rel.startsWith(`../`)) return false;
+  if (path26.isAbsolute(rel)) return false;
+  if (rel === ".." || rel.startsWith(`..${path26.sep}`) || rel.startsWith(`../`)) return false;
   return true;
 }
 
@@ -12438,7 +14757,28 @@ function listTools() {
     },
     {
       name: "mrvc_flash",
-      description: "Download the built firmware to the attached WCH chip via OpenOCD (headless: no chip-mismatch dialog, no SDI printf pass, no firmware-upgrade prompt \u2014 the user\u2019s verified manual download covers the hardware setup). HARD GATE: refuses until the user has run Download in the MRVC extension at least once with the CURRENT .template parameters (MRVC records a receipt after a successful manual download; changing the parameters afterwards invalidates it), AND the plan to run must fingerprint-match the verified plan (address / firmware path / board cfg / verify / reset / openocd binary \u2014 deviations are refused naming the differing fields, with the recorded plan quoted). On Windows letter case in paths is not a deviation: the same project may be spelled with a different drive-letter or folder case than the manual download used. UNVERIFIED plans (receipt missing, stale, legacy, or not matching this plan): the tool refuses with needsUserConfirmation and the plan that awaits a decision \u2014 ask the user which way: run Download in the MRVC extension (writes the receipt) or allow this flash; only the user\u2019s explicit choice may send force: true. A successful forced flash records the receipt, so later silent flashes of the same plan need no confirmation; a failed one records nothing. force has no effect when the receipt already verifies the plan. The firmware target follows .template Target Path (missing files fall back to the project\u2019s own artifact) and the build must exist first.",
+      description: "Download the built firmware to the attached WCH chip via OpenOCD (on Windows a probe at CH375 index >= 1 goes through the native McuCompilerDll channel instead) (headless: no chip-mismatch dialog, no SDI printf pass, no firmware-upgrade prompt \u2014 the user\u2019s verified manual download covers the hardware setup). HARD GATE: refuses until the user has run Download in the MRVC extension at least once with the CURRENT .template parameters (MRVC records a receipt after a successful manual download; changing the parameters afterwards invalidates it), AND the plan to run must fingerprint-match the verified plan (address / firmware path / board cfg / verify / reset / openocd binary \u2014 deviations are refused naming the differing fields, with the recorded plan quoted). On Windows letter case in paths is not a deviation: the same project may be spelled with a different drive-letter or folder case than the manual download used. UNVERIFIED plans (receipt missing, stale, legacy, or not matching this plan): the tool refuses with needsUserConfirmation and the plan that awaits a decision \u2014 ask the user which way: run Download in the MRVC extension (writes the receipt) or allow this flash; only the user\u2019s explicit choice may send force: true. A successful forced flash records the receipt (an existing deviceId-bound receipt is preserved instead, noted in the response), so later silent flashes of the same plan need no confirmation; a failed one records nothing. force has no effect when the receipt already verifies the plan. The firmware target follows .template Target Path (missing files fall back to the project\u2019s own artifact) and the build must exist first.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          root: { type: "string", description: PROJECT_ROOT_DESC },
+          targetFile: { type: "string", description: "Firmware file to flash (absolute, or relative to the project root). Default: .template Target Path, else the project\u2019s own hex/bin. Must match the verified plan." },
+          address: { type: "string", description: "Flash address 0x00000000-form (default: .template Address, else inferred). Must match the verified plan." },
+          verify: { type: "boolean", description: "Verify after write (default true). Must match the verified plan." },
+          reset: { type: "boolean", description: "Reset run after the download (default true). Must match the verified plan." },
+          openocdPath: { type: "string", description: "OpenOCD binary override (the extension\u2019s mrvc.openocd.path setting equivalent). Must match the verified plan." },
+          openocdCfg: { type: "string", description: "Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install). Must match the verified plan." },
+          force: { type: "boolean", description: "Flash WITHOUT a verified receipt. Set only after the user explicitly chose to force (the refusal asked them to decide between forcing and a manual download)." },
+          deviceId: { type: "string", description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or wlink/probe-rs "1a86:8010:<SERIAL>"; DAP-mode 1a86:8012 probes must be switched to RV mode first). Requires a full MounRiver Studio IDE installation; omitted uses legacy single-link behavior (or Windows sole RV index >= 1 native routing) unless the project has a saved binding (without a legacy-mode receipt), a multi-mode receipt, or multiDevice is true. Must match the verified receipt\u2019s deviceId when the receipt records one (exempt when the receipt has no deviceId).' },
+          multiDevice: { type: "boolean", description: "Set true to enable multi-WCH-Link resolution (uses project binding or sole attached probe, refusing if multiple probes are attached); set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL while keeping legacy receipt semantics; if flash-verified.json is bound to a specific deviceId, multiDevice: false is refused unless the same physical probe is resolved; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled." },
+          mrsInstallPath: { type: "string", description: "Explicit MRS install root (overrides the environment variable)." }
+        },
+        required: ["root"]
+      }
+    },
+    {
+      name: "mrvc_flash_all_wchlinks",
+      description: 'Batch-download the built firmware sequentially to ALL currently connected RV-mode (1a86:8010) WCH-Link probes (continues to the next probe if one fails; stops remaining probes only on client cancellation; DAP-mode 1a86:8012 probes are skipped and reported via dapSkipped / dapDevices after completion). Requires a full MounRiver Studio IDE installation (standalone toolchain packages are refused with reason "requires-ide"). HARD GATE: same verified-receipt gate as mrvc_flash (address / firmware path / board cfg / verify / reset / openocd binary must match the verified receipt, except deviceId is exempted because batch flashing intentionally targets all connected RV probes). UNVERIFIED plans refuse with needsUserConfirmation \u2014 only the user\u2019s explicit choice may send force: true. Never modifies wchlink-target.json.',
       inputSchema: {
         type: "object",
         properties: {
@@ -12466,6 +14806,8 @@ function listTools() {
           delayMs: { type: "number", description: "De-energised duration in ms, 0\u201310000 (default 100). Must match the verified power receipt." },
           openocdPath: { type: "string", description: "OpenOCD binary override. Must match the verified power receipt." },
           openocdCfg: { type: "string", description: "Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install). Must match the verified power receipt." },
+          deviceId: { type: "string", description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or "1a86:8010:<SERIAL>"; DAP-mode probes must switch to RV mode first). Requires a full MounRiver Studio IDE installation. Must match the verified power receipt\u2019s deviceId when the receipt records one (exempt when the receipt has no deviceId).' },
+          multiDevice: { type: "boolean", description: "Set true to enable multi-WCH-Link resolution; set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL; if power-verified.json is bound to a specific deviceId, multiDevice: false is refused unless the same physical probe is resolved; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled." },
           mrsInstallPath: { type: "string", description: "Explicit MRS install root (overrides the environment variable)." }
         },
         required: ["root"]
@@ -12478,10 +14820,12 @@ function listTools() {
         type: "object",
         properties: {
           root: { type: "string", description: PROJECT_ROOT_DESC },
-          rail: { type: "string", enum: ["3v3", "5v"], description: "The rail to apply (default 3v3)." },
+          rail: { type: "string", enum: ["3v3", "5v"], description: 'The rail to apply ("3v3" or "5v"). Required \u2014 validated strictly against the verified Power-Off Reset receipt.' },
           delayMs: { type: "number", description: "De-energised duration in ms, 0\u201310000 (default 100)." },
           openocdPath: { type: "string", description: "OpenOCD binary override." },
           openocdCfg: { type: "string", description: "Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install)." },
+          deviceId: { type: "string", description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or "1a86:8010:<SERIAL>"; DAP-mode probes must switch to RV mode first). Requires a full MounRiver Studio IDE installation. Must match the verified power receipt\u2019s deviceId when the receipt records one (exempt when the receipt has no deviceId).' },
+          multiDevice: { type: "boolean", description: "Set true to enable multi-WCH-Link resolution; set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL; if power-verified.json is bound to a specific deviceId, multiDevice: false is refused unless the same physical probe is resolved; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled." },
           mrsInstallPath: { type: "string", description: "Explicit MRS install root (overrides the environment variable)." }
         },
         required: ["root", "rail"]
@@ -12493,6 +14837,20 @@ function listTools() {
       inputSchema: {
         type: "object",
         properties: {
+          root: { type: "string", description: "Optional MRS project directory \u2014 when supplied and multi-device is active, uses its saved WCH-Link binding if deviceId is omitted." },
+          deviceId: { type: "string", description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or "1a86:8010:<SERIAL>"; DAP-mode probes must switch to RV mode first). Requires a full MounRiver Studio IDE installation.' },
+          multiDevice: { type: "boolean", description: "Set true to enable multi-WCH-Link resolution; set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled." },
+          mrsInstallPath: { type: "string", description: "Explicit MRS install root (overrides the environment variable)." }
+        }
+      }
+    },
+    {
+      name: "mrvc_list_wchlinks",
+      description: 'List connected WCH-Link debug probes: count/devices contain usable RV-mode (1a86:8010) probes with deviceIds (stable sn:<USB_SERIAL> or loc:<USB_LOCATION>, or transient non-persistable idx:<n> fallback when neither serial nor USB location is available), runtime index, paired serial port (COM / ttyACM / cu.usbmodem) and optional project binding; dapCount/dapDevices/hint report any probes currently in CMSIS-DAP mode (1a86:8012, must switch to RV mode first). Read-only: never opens debug sessions or modifies flash. Requires a full MounRiver Studio IDE installation (standalone toolchain packages refuse enumeration and return ok: false, multiLinkSupported: false, reason: "requires-ide", count: 0, devices: []).',
+      inputSchema: {
+        type: "object",
+        properties: {
+          root: { type: "string", description: "Optional MRS project directory to also return its saved .vscode/mrvc/wchlink-target.json binding." },
           mrsInstallPath: { type: "string", description: "Explicit MRS install root (overrides the environment variable)." }
         }
       }
@@ -12538,13 +14896,13 @@ var ToolError = class extends Error {
 function toolRoot(args) {
   const raw = typeof args["root"] === "string" ? args["root"].trim() : "";
   if (!raw) throw new ToolError("root is required (the MRS project directory)");
-  return path25.resolve(raw);
+  return path27.resolve(raw);
 }
 function requireProjectContract(root) {
   if (typeof root !== "string" || !root.trim()) {
     throw new ToolError("root is required (the MRS project directory)");
   }
-  const abs = path25.resolve(root.trim());
+  const abs = path27.resolve(root.trim());
   if (!isLegalProjectRoot(abs)) {
     throw new ToolError(
       `${abs} is not a legal MRS project \u2014 the directory must contain a *.wvproj marker, .project and .cproject (the three-file contract)`
@@ -12578,24 +14936,28 @@ function requireLinkedTargets(root) {
   );
 }
 function sameInstallPath(requested, installRoot) {
-  const req = path25.resolve(requested);
-  const root = path25.resolve(installRoot);
+  const req = path27.resolve(requested);
+  const root = path27.resolve(installRoot);
   const reqF = foldPathOnPlatform(req);
   const rootF = foldPathOnPlatform(root);
   if (reqF === rootF) return true;
-  const sep13 = rootF.endsWith(path25.sep) ? "" : path25.sep;
+  const sep13 = rootF.endsWith(path27.sep) ? "" : path27.sep;
   if (!reqF.startsWith(rootF + sep13)) return false;
   try {
-    if (!fs24.existsSync(path25.join(req, "components", "WCH", "manifest.json"))) return false;
+    if (!fs26.existsSync(path27.join(req, "components", "WCH", "manifest.json"))) return false;
   } catch {
     return false;
   }
-  const up = path25.dirname(path25.dirname(path25.dirname(path25.dirname(req))));
-  return foldPathOnPlatform(up) === rootF || foldPathOnPlatform(path25.dirname(up)) === rootF;
+  const up = path27.dirname(path27.dirname(path27.dirname(path27.dirname(req))));
+  return foldPathOnPlatform(up) === rootF || foldPathOnPlatform(path27.dirname(up)) === rootF;
 }
 function resolveInstall(explicit) {
   var _a;
   const requested = (explicit == null ? void 0 : explicit.trim()) || ((_a = process.env["MRVC_MRS_INSTALL_PATH"]) == null ? void 0 : _a.trim()) || "";
+  if (requested) {
+    const tc = checkToolchainPath(requested);
+    if (tc.ok && tc.install) return tc.install;
+  }
   const install = locateInstall(requested || void 0);
   if (!install) {
     if (!requested) {
@@ -12651,19 +15013,21 @@ function matchProjectTemplate(catalog, series, rtos, chip) {
 function flashPlanInputs(args, root, cp2) {
   const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
   if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
-  const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path25.resolve(args["openocdPath"].trim()) : install.openocdExe;
-  if (!fs24.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
+  const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path27.resolve(args["openocdPath"].trim()) : install.openocdExe;
+  if (!fs26.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
   const boardCfg = selectBoardCfgHeadless(install, root, cp2, typeof args["openocdCfg"] === "string" ? args["openocdCfg"] : void 0);
-  if (!fs24.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
+  if (!fs26.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
   const tpl = readTemplate(root);
   const fw = resolveFirmware(root, cp2, tpl, typeof args["targetFile"] === "string" ? args["targetFile"] : void 0);
   const sourcePaths = [...scanSources(cp2).values()].flat().map((f) => f.fullpath);
   const address = typeof args["address"] === "string" && args["address"].trim() || (tpl.values["Address"] ?? "").trim() || inferFlashAddress(sourcePaths) || "0x00000000";
   return {
+    install,
+    tpl,
     openocd,
     boardCfg,
     fw,
-    buildDir: path25.join(root, cp2.configName),
+    buildDir: path27.join(root, cp2.configName),
     address,
     verify: args["verify"] !== false,
     reset: args["reset"] !== false,
@@ -12671,7 +15035,7 @@ function flashPlanInputs(args, root, cp2) {
     banks: isDualCoreProject(root) ? 2 : 1
   };
 }
-function describeFlashPlanInputs(i) {
+function describeFlashPlanInputs(i, deviceId) {
   return {
     firmware: i.fw.file,
     address: i.address,
@@ -12680,39 +15044,275 @@ function describeFlashPlanInputs(i) {
     eraseAll: i.eraseAll,
     banks: i.banks,
     boardCfg: i.boardCfg,
-    openocd: i.openocd
+    openocd: i.openocd,
+    ...deviceId ? { deviceId } : {}
   };
 }
-function unverifiedFlashError(message, unverified, plan) {
-  const decision = " The user has two ways forward \u2014 ask which one they want and do nothing else until they answer: (1) run Download in the MRVC extension once with the current parameters (project right-click \u2192 Download) \u2014 a successful download writes the receipt; then call mrvc_flash again; (2) allow this flash without a verified receipt \u2014 call mrvc_flash again with force: true, ONLY after the user explicitly chose to force (a successful forced flash records the receipt for these parameters, so later silent flashes of the same plan need no confirmation).";
+function assertNoMultiDeviceArgConflict(args) {
+  const multiRaw = args["multiDevice"];
+  if (multiRaw !== void 0 && multiRaw !== null && typeof multiRaw !== "boolean") {
+    throw new ToolError(
+      `multiDevice must be a boolean (got ${JSON.stringify(multiRaw)}); pass true to enable multi-WCH-Link resolution or false for legacy single-link mode`,
+      { reason: "invalid-args", parameter: "multiDevice" }
+    );
+  }
+  const deviceRaw = args["deviceId"];
+  if (deviceRaw !== void 0 && deviceRaw !== null && typeof deviceRaw !== "string") {
+    throw new ToolError(
+      `deviceId must be a string such as "sn:<SERIAL>", "loc:<LOCATION>" or "1a86:8010:<SERIAL>" (got ${JSON.stringify(deviceRaw)}); call mrvc_list_wchlinks for the ids`,
+      { reason: "invalid-args", parameter: "deviceId" }
+    );
+  }
+  const explicitDeviceId = typeof deviceRaw === "string" ? deviceRaw.trim() : "";
+  if (args["multiDevice"] === false && explicitDeviceId) {
+    throw new ToolError(
+      "conflicting parameters: cannot pass both deviceId and multiDevice: false \u2014 omit multiDevice (or set multiDevice: true) to target a specific WCH-Link, or omit deviceId to force legacy single-link mode",
+      { reason: "conflicting-args", deviceId: explicitDeviceId }
+    );
+  }
+}
+function wantsMultiLinkInArgs(name, args) {
+  if (args["multiDevice"] === false) return false;
+  if (typeof args["deviceId"] === "string" && args["deviceId"].trim()) return true;
+  if (args["multiDevice"] === true) return true;
+  if (typeof args["root"] === "string" && args["root"].trim()) {
+    try {
+      const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? args["mrsInstallPath"] : void 0);
+      if (!isMultiLinkEffective(true, install).enabled) return false;
+      const root = path27.resolve(args["root"].trim());
+      const receiptCtx = name === "mrvc_flash" ? readRoutingFlashReceiptCtx(root) : name === "mrvc_power_off_reset" || name === "mrvc_set_power_output" ? readRoutingPowerReceiptCtx(root) : void 0;
+      if ((receiptCtx == null ? void 0 : receiptCtx.hasPlan) && receiptCtx.linkMode === "legacy" && !receiptCtx.deviceId) {
+        return false;
+      }
+      if ((receiptCtx == null ? void 0 : receiptCtx.hasPlan) && (Boolean(receiptCtx.deviceId) || receiptCtx.linkMode === "multi")) {
+        return true;
+      }
+      return readWchLinkBinding(root) !== null;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+var globalLockHeldStore = new import_async_hooks.AsyncLocalStorage();
+async function resolveMcpWchLink(install, args, projectRoot, receiptCtx, requireOpenOcdSerial = true) {
+  const explicitDeviceId = typeof args["deviceId"] === "string" ? args["deviceId"].trim() : "";
+  assertNoMultiDeviceArgConflict(args);
+  const resolveLegacyOrSoleWinIndexGt0 = async () => {
+    if (process.platform === "win32" && isMultiLinkEffective(true, install).enabled) {
+      const sig = currentCall.getStore();
+      if (sig == null ? void 0 : sig.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      try {
+        const probeEnum = await enumerateWchLinks(install, "win32", sig);
+        if (sig == null ? void 0 : sig.aborted) throw new ToolError(CANCELLED_MESSAGE);
+        if (!probeEnum.error && probeEnum.devices.length === 1 && probeEnum.devices[0].index >= 1) {
+          const sole = probeEnum.devices[0];
+          return {
+            multi: true,
+            device: sole,
+            deviceId: sole.deviceId,
+            linkIndex: sole.index,
+            useNativeDll: true,
+            deviceCount: 1
+          };
+        }
+      } catch (e) {
+        if (e instanceof ToolError) throw e;
+      }
+    }
+    return { multi: false, useNativeDll: false, deviceCount: 0 };
+  };
+  if (args["multiDevice"] === false) {
+    return resolveLegacyOrSoleWinIndexGt0();
+  }
+  const multiFlag = args["multiDevice"] === true;
+  const binding = projectRoot ? readWchLinkBinding(projectRoot) : null;
+  if (!explicitDeviceId && !multiFlag && (receiptCtx == null ? void 0 : receiptCtx.hasPlan) && receiptCtx.linkMode === "legacy" && !receiptCtx.deviceId) {
+    return resolveLegacyOrSoleWinIndexGt0();
+  }
+  const receiptDeviceId = (receiptCtx == null ? void 0 : receiptCtx.hasPlan) && receiptCtx.deviceId ? receiptCtx.deviceId : "";
+  const receiptMulti = Boolean((receiptCtx == null ? void 0 : receiptCtx.hasPlan) && receiptCtx.linkMode === "multi");
+  if (!explicitDeviceId && !multiFlag && !binding && !receiptDeviceId && !receiptMulti) {
+    return resolveLegacyOrSoleWinIndexGt0();
+  }
+  const explicitMulti = Boolean(explicitDeviceId) || multiFlag;
+  if (!isMultiLinkEffective(true, install).enabled) {
+    if (!explicitMulti) {
+      return { multi: false, useNativeDll: false, deviceCount: 0 };
+    }
+    throw new ToolError(
+      "multi-WCH-Link support requires a full MounRiver Studio IDE installation (standalone toolchain packages only support default single-link mode)",
+      { reason: "requires-ide", installKind: install.kind }
+    );
+  }
+  const signal = currentCall.getStore();
+  if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+  const enumRes = await enumerateWchLinks(install, process.platform, signal);
+  if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+  if (enumRes.error && enumRes.devices.length === 0) {
+    throw new ToolError(`failed to enumerate WCH-Link probes: ${enumRes.error}`, {
+      reason: "enum-failed"
+    });
+  }
+  const devices = enumRes.devices;
+  const dapDevices = enumRes.dapDevices ?? [];
+  const res = resolveTargetWchLink(devices, {
+    explicitDeviceId: explicitDeviceId || void 0,
+    projectBinding: binding,
+    projectDeviceId: !binding ? receiptDeviceId || void 0 : void 0
+  });
+  if (!res.ok) {
+    const summary = devices.map((d) => ({
+      deviceId: d.deviceId,
+      index: d.index,
+      label: d.label,
+      serialPort: d.serialPort ?? null
+    }));
+    const includeDap = devices.length === 0 && dapDevices.length > 0;
+    const dapSummary = includeDap ? dapDevices.map((d) => ({
+      deviceId: d.deviceId,
+      index: d.index,
+      label: d.label,
+      mode: "dap"
+    })) : [];
+    const dapHint = !includeDap ? "" : formatDapSwitchGuidance(dapDevices, "inline");
+    if (res.reason === "none") {
+      throw new ToolError(`no RV-mode WCH-Link probe is connected${dapHint} \u2014 connect one and retry (or call mrvc_list_wchlinks)`, {
+        reason: "no-link",
+        devices: summary,
+        ...dapSummary.length ? { dapDevices: dapSummary } : {}
+      });
+    }
+    if (res.reason === "not-found") {
+      const legacyHint = !explicitDeviceId && binding ? ", or pass multiDevice: false for legacy single-link mode" : "";
+      throw new ToolError(
+        `bound/requested WCH-Link "${res.requestedId ?? ""}" is not currently connected${dapHint} \u2014 call mrvc_list_wchlinks to see available devices${legacyHint}`,
+        {
+          reason: "not-found",
+          requestedDeviceId: res.requestedId ?? null,
+          devices: summary,
+          ...dapSummary.length ? { dapDevices: dapSummary } : {}
+        }
+      );
+    }
+    throw new ToolError(
+      `multiple WCH-Link probes (${devices.length}) are connected \u2014 pass deviceId explicitly (from mrvc_list_wchlinks) or bind the project first`,
+      { reason: "ambiguous", devices: summary }
+    );
+  }
+  const dev = res.device;
+  const isWin = process.platform === "win32";
+  const useNativeDll = isWin && dev.index >= 1;
+  const posixSer = resolvePosixAdapterSerial(dev, devices.length);
+  if (!isWin && requireOpenOcdSerial && !posixSer.ok) {
+    throw new ToolError(posixSer.message, { reason: posixSer.reason });
+  }
+  const adapterSerial = posixSer.ok ? posixSer.adapterSerial : void 0;
+  return {
+    multi: true,
+    device: dev,
+    deviceId: dev.deviceId,
+    linkIndex: dev.index,
+    adapterSerial,
+    useNativeDll,
+    deviceCount: devices.length
+  };
+}
+function readRoutingFlashReceiptCtx(root) {
+  const ack = readFlashAck(root);
+  if (!ack || ack.corrupt || !ack.plan || ack.machine !== machineId()) return void 0;
+  const deviceId = ack.plan.deviceId && !isTransientIndexDeviceId(ack.plan.deviceId) ? ack.plan.deviceId : void 0;
+  return { hasPlan: true, deviceId, linkMode: ack.plan.linkMode };
+}
+function readRoutingPowerReceiptCtx(root) {
+  const ack = readPowerAck(root);
+  if (!ack || ack.corrupt || !ack.plan || ack.machine !== machineId()) return void 0;
+  const deviceId = ack.plan.deviceId && !isTransientIndexDeviceId(ack.plan.deviceId) ? ack.plan.deviceId : void 0;
+  return { hasPlan: true, deviceId, linkMode: ack.plan.linkMode };
+}
+function formatDapSwitchGuidance(dapDevices, style, hasRvProbes = false) {
+  if (dapDevices.length === 0) return "";
+  const ids = dapDevices.map((d) => d.deviceId).join(", ");
+  if (style === "inline") {
+    return dapDevices.length === 1 ? ` (the only connected WCH-Link [${dapDevices[0].deviceId}] is in DAP mode [1a86:8012] \u2014 ask the user whether to switch it to RV mode [1a86:8010] first; one-click native switch in MRVC "Select WCH-Link Debugger" / Download requires exactly 1 non-CH549 DAP probe with CommunicationLib available, or use MounRiver Studio)` : ` (${dapDevices.length} probes detected in DAP mode [1a86:8012]: ${ids} \u2014 leave only the single target non-CH549 DAP probe connected to switch in MRVC [requires CommunicationLib], or switch to RV mode [1a86:8010] in MounRiver Studio first)`;
+  }
+  if (style === "standalone") {
+    return dapDevices.length === 1 ? `No RV-mode WCH-Link found, but the only connected WCH-Link (${dapDevices[0].deviceId}) is in DAP mode (1a86:8012) \u2014 ask the user whether to switch it to RV mode (1a86:8010) first (one-click native switch in MRVC "Select WCH-Link Debugger" / Download requires exactly 1 non-CH549 DAP probe with CommunicationLib available; legacy CH549 probes require MounRiver Studio).` : `No RV-mode WCH-Link found, but ${dapDevices.length} WCH-Link probes are in DAP mode (1a86:8012: ${ids}) \u2014 leave only the single target non-CH549 DAP probe connected to switch in MRVC ("Select WCH-Link Debugger" / Download, requires CommunicationLib), or switch them to RV mode (1a86:8010) in MounRiver Studio first.`;
+  }
+  if (style === "list") {
+    if (dapDevices.length === 1) {
+      const entryPoint = hasRvProbes ? `MRVC's "Select WCH-Link Debugger"` : `MRVC's "Select WCH-Link Debugger" / Download prompt`;
+      return `1 WCH-Link probe (${dapDevices[0].deviceId}) is currently in DAP mode (1a86:8012) and cannot flash RISC-V chips until switched to RV mode (1a86:8010) \u2014 one-click native switch in ${entryPoint} requires exactly 1 non-CH549 DAP probe with CommunicationLib available (legacy CH549 probes require MounRiver Studio).`;
+    }
+    return `${dapDevices.length} WCH-Link probes are currently in DAP mode (1a86:8012: ${ids}) and cannot flash RISC-V chips until switched to RV mode (1a86:8010) \u2014 leave only the single target non-CH549 DAP probe connected to switch in MRVC (requires CommunicationLib), or switch in MounRiver Studio.`;
+  }
+  return dapDevices.length === 1 ? `Skipped 1 WCH-Link probe in DAP mode (${dapDevices[0].deviceId}) \u2014 to include it, switch it to RV mode (1a86:8010) first (one-click native switch in MRVC "Select WCH-Link Debugger" requires exactly 1 non-CH549 DAP probe with CommunicationLib available; legacy CH549 probes require MounRiver Studio).` : `Skipped ${dapDevices.length} WCH-Link probes in DAP mode (${ids}) \u2014 to include them, leave only one target non-CH549 DAP probe connected to switch in MRVC (requires CommunicationLib), or switch to RV mode (1a86:8010) in MounRiver Studio.`;
+}
+async function bestEffortDapOnlyHint(install, signal) {
+  if (!isMultiLinkEffective(true, install).enabled || (signal == null ? void 0 : signal.aborted)) return null;
+  try {
+    const enumRes = await enumerateWchLinks(install, process.platform, signal);
+    const dapDevices = enumRes.dapDevices ?? [];
+    if (enumRes.devices.length > 0 || dapDevices.length === 0) return null;
+    const summary = dapDevices.map((d) => ({
+      deviceId: d.deviceId,
+      index: d.index,
+      label: d.label,
+      mode: "dap"
+    }));
+    const hint = formatDapSwitchGuidance(dapDevices, "standalone");
+    return { dapDevices: summary, hint };
+  } catch {
+    return null;
+  }
+}
+async function withMcpDeviceLock(toolName, target, projectRoot, fn) {
+  if (globalLockHeldStore.getStore() === true) return fn();
+  const deviceId = target.multi ? target.deviceId : void 0;
+  const lock = tryAcquireLinkLock({ owner: `mcp:${toolName}`, deviceId, projectRoot });
+  if (!lock.acquired) {
+    const holder = lock.owner ? ` (${lock.owner}${lock.pid ? `, pid ${lock.pid}` : ""})` : "";
+    const msg = lock.reason === "held" ? `another WCH-Link operation is already in progress${holder}; retry after it finishes (lock: ${lock.lockPath})` : `cannot acquire WCH-Link lock (${lock.lockPath}): ${lock.error ?? lock.reason}`;
+    throw new ToolError(msg);
+  }
+  try {
+    return await fn();
+  } finally {
+    lock.handle.release();
+  }
+}
+function unverifiedFlashError(message, unverified, plan, toolName = "mrvc_flash", opts) {
+  const mode = (opts == null ? void 0 : opts.forcePreserveMode) ?? "legacy";
+  const forceReceiptNote = (opts == null ? void 0 : opts.forcePreservesBoundReceipt) ? mode === "standalone" ? "(a forced flash on a standalone toolchain preserves the existing deviceId-bound receipt and does not overwrite it, so repeated identical calls will still require confirmation \u2014 re-run Download in the MRVC extension in legacy mode or use a full MounRiver Studio IDE to avoid re-confirming)." : mode === "non-bound-multi" ? "(a forced flash to a non-bound probe while multiple probes are attached preserves the existing deviceId-bound receipt and does not overwrite it, so repeated identical calls will still require confirmation \u2014 target the bound probe or re-run Download in the MRVC extension to update the receipt)." : mode === "batch-bound" ? "(a forced batch flash preserves the existing bound receipt whenever the bound probe does not succeed among multiple attached probes, so repeated identical calls will still require confirmation while the bound probe is offline \u2014 reconnect the bound probe or re-run Download in the MRVC extension to update the receipt)." : "(a forced legacy flash preserves the existing deviceId-bound receipt and does not overwrite it, so repeated identical multiDevice: false calls will still require confirmation \u2014 drop multiDevice: false with deviceId or re-run Download in legacy mode to avoid re-confirming)." : "(a successful forced flash records the receipt for these parameters, so later silent flashes of the same plan need no confirmation).";
+  const decision = ` The user has two ways forward \u2014 ask which one they want and do nothing else until they answer: (1) run Download in the MRVC extension once with the current parameters (project right-click \u2192 Download) \u2014 a successful download writes the receipt; then call ${toolName} again; (2) allow this flash without a verified receipt \u2014 call ${toolName} again with force: true, ONLY after the user explicitly chose to force ` + forceReceiptNote;
   const shown = plan ? " Plan awaiting the user\u2019s decision: " + Object.entries(plan).map(([k, v]) => k + "=" + String(v)).join(", ") + "." : "";
   return new ToolError(message + decision + shown, {
     needsUserConfirmation: true,
     unverified,
     options: [
-      { id: "manual-download", how: "the user runs Download in the MRVC extension once (writes the receipt); mrvc_flash is then called again without force" },
-      { id: "force", how: "mrvc_flash is called again with force: true \u2014 only after the user explicitly chose to force" }
+      { id: "manual-download", how: `the user runs Download in the MRVC extension once (writes the receipt); ${toolName} is then called again without force` },
+      { id: "force", how: `${toolName} is called again with force: true \u2014 only after the user explicitly chose to force` }
     ],
     ...plan ? { plan } : {}
   });
 }
 function selectBoardCfgHeadless(install, root, cp2, override) {
-  if (typeof override === "string" && override.trim()) return path25.resolve(root, override.trim());
-  const binDir = path25.dirname(install.openocdCfg);
-  if (isDualCoreProject(root)) return path25.join(binDir, "wch-dual-core.cfg");
+  if (typeof override === "string" && override.trim()) return path27.resolve(root, override.trim());
+  const binDir = path27.dirname(install.openocdCfg);
+  if (isDualCoreProject(root)) return path27.join(binDir, "wch-dual-core.cfg");
   return install.openocdCfg;
 }
 function isDualCoreProject(root) {
   var _a;
   try {
-    const kernelFile = JSON.parse(fs24.readFileSync(path25.join(root, ".kernel"), "utf-8"));
+    const kernelFile = JSON.parse(fs26.readFileSync(path27.join(root, ".kernel"), "utf-8"));
     if (typeof kernelFile.kernelName === "string") return true;
   } catch {
   }
   try {
-    const wvprojName = fs24.readdirSync(root).find((f) => f.toLowerCase().endsWith(".wvproj"));
+    const wvprojName = fs26.readdirSync(root).find((f) => f.toLowerCase().endsWith(".wvproj"));
     if (wvprojName) {
-      const wvproj = JSON.parse(fs24.readFileSync(path25.join(root, wvprojName), "utf-8"));
+      const wvproj = JSON.parse(fs26.readFileSync(path27.join(root, wvprojName), "utf-8"));
       if (((_a = wvproj.basic) == null ? void 0 : _a.kernel) && typeof wvproj.basic.kernel.kernelName === "string") return true;
     }
   } catch {
@@ -12721,12 +15321,12 @@ function isDualCoreProject(root) {
 }
 function resolveFirmware(root, cp2, tpl, targetFile) {
   const ext = cp2.flashFormat === "binary" ? "bin" : "hex";
-  const ownCandidates = imageCandidates(cp2.targetName, cp2.outputPrefix, cp2.flashFormat).map((f) => path25.join(root, cp2.configName, f));
+  const ownCandidates = imageCandidates(cp2.targetName, cp2.outputPrefix, cp2.flashFormat).map((f) => path27.join(root, cp2.configName, f));
   const own = ownCandidates[0];
   const requireImage = (file) => {
     let st;
     try {
-      st = fs24.statSync(file);
+      st = fs26.statSync(file);
     } catch {
       throw new ToolError(`firmware image not found: ${file} \u2014 run mrvc_build first (or pass targetFile)`);
     }
@@ -12735,34 +15335,34 @@ function resolveFirmware(root, cp2, tpl, targetFile) {
     }
     let fd;
     try {
-      fd = fs24.openSync(file, "r");
-      fs24.readSync(fd, Buffer.alloc(1), 0, 1, 0);
+      fd = fs26.openSync(file, "r");
+      fs26.readSync(fd, Buffer.alloc(1), 0, 1, 0);
     } catch (e) {
       throw new ToolError(`firmware image is not readable: ${file} (${e instanceof Error ? e.message : String(e)}) \u2014 fix access to the file, then retry`);
     } finally {
-      if (fd !== void 0) fs24.closeSync(fd);
+      if (fd !== void 0) fs26.closeSync(fd);
     }
   };
   if (typeof targetFile === "string" && targetFile.trim()) {
-    const abs = path25.resolve(root, targetFile.trim());
+    const abs = path27.resolve(root, targetFile.trim());
     requireImage(abs);
     return { file: abs, note: "" };
   }
   const targetRaw = (tpl.values["Target Path"] ?? "").trim();
   if (targetRaw) {
-    const cand = path25.resolve(root, targetRaw);
-    if (fs24.existsSync(cand)) {
+    const cand = path27.resolve(root, targetRaw);
+    if (fs26.existsSync(cand)) {
       requireImage(cand);
       return {
         file: cand,
-        note: ownCandidates.some((o) => path25.resolve(o) === path25.resolve(cand)) ? "" : `using .template Target Path (${targetRaw}) instead of the project artifact`
+        note: ownCandidates.some((o) => path27.resolve(o) === path27.resolve(cand)) ? "" : `using .template Target Path (${targetRaw}) instead of the project artifact`
       };
     }
-    const existing2 = ownCandidates.find((o) => fs24.existsSync(o)) ?? own;
+    const existing2 = ownCandidates.find((o) => fs26.existsSync(o)) ?? own;
     requireImage(existing2);
     return { file: existing2, note: `.template Target Path (${targetRaw}) does not exist on this machine \u2014 using the project's own artifact` };
   }
-  const existing = ownCandidates.find((o) => fs24.existsSync(o)) ?? own;
+  const existing = ownCandidates.find((o) => fs26.existsSync(o)) ?? own;
   requireImage(existing);
   return { file: existing, note: "" };
 }
@@ -12811,7 +15411,7 @@ function killProcessTree(proc) {
       let killer;
       try {
         killer = (0, import_child_process4.spawn)(
-          path25.join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "taskkill.exe"),
+          path27.join(process.env["SystemRoot"] ?? "C:\\Windows", "System32", "taskkill.exe"),
           ["/PID", String(pid), "/T", "/F"],
           { windowsHide: true, stdio: "ignore" }
         );
@@ -12850,14 +15450,28 @@ function killProcessTree(proc) {
   } catch {
   }
 }
-async function terminateChildren() {
-  const running = [...activeChildren.entries()];
-  if (!running.length) return;
-  for (const [proc] of running) killProcessTree(proc);
-  await Promise.race([
-    Promise.allSettled(running.map(([, closed]) => closed)),
-    new Promise((r) => setTimeout(r, 2e3))
-  ]);
+var serverShuttingDown = false;
+function setServerShuttingDown(shuttingDown) {
+  serverShuttingDown = shuttingDown;
+  setBridgeShuttingDown(shuttingDown);
+}
+async function terminateChildren(opts) {
+  if (opts == null ? void 0 : opts.shutdown) setServerShuttingDown(true);
+  const deadline = Date.now() + 2500;
+  for (; ; ) {
+    const running = [...activeChildren.entries()];
+    for (const [proc] of running) killProcessTree(proc);
+    const remainingMs = Math.max(50, deadline - Date.now());
+    await Promise.all([
+      terminateBridgeChildren(),
+      running.length > 0 ? Promise.race([
+        Promise.allSettled(running.map(([, closed]) => closed)),
+        new Promise((r) => setTimeout(r, remainingMs))
+      ]) : Promise.resolve()
+    ]);
+    if (activeChildren.size === 0 || Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
   activeChildren.clear();
 }
 function runProcess(cmd, args, cwd, envPathDirs, timeoutMs, maxChars) {
@@ -12865,7 +15479,7 @@ function runProcess(cmd, args, cwd, envPathDirs, timeoutMs, maxChars) {
   return new Promise((resolve19, reject) => {
     var _a, _b;
     const signal = currentCall.getStore();
-    if (signal == null ? void 0 : signal.aborted) {
+    if (serverShuttingDown || (signal == null ? void 0 : signal.aborted)) {
       reject(new Error(CANCELLED_MESSAGE));
       return;
     }
@@ -12877,7 +15491,7 @@ function runProcess(cmd, args, cwd, envPathDirs, timeoutMs, maxChars) {
       detached: process.platform !== "win32",
       env: {
         ...process.env,
-        PATH: [...envPathDirs, process.env.PATH ?? ""].filter(Boolean).join(path25.delimiter)
+        PATH: [...envPathDirs, process.env.PATH ?? ""].filter(Boolean).join(path27.delimiter)
       },
       stdio: ["ignore", "pipe", "pipe"]
     });
@@ -12933,6 +15547,7 @@ function runProcess(cmd, args, cwd, envPathDirs, timeoutMs, maxChars) {
       settleAfterGrace();
     };
     signal == null ? void 0 : signal.addEventListener("abort", onAbort, { once: true });
+    if (signal == null ? void 0 : signal.aborted) onAbort();
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         if (settled) return;
@@ -12958,8 +15573,22 @@ function serializeHardware(fn) {
   hardwareChain = run.catch(() => void 0);
   return run;
 }
+var projectChains = /* @__PURE__ */ new Map();
+function serializeProject(projectRoot, fn) {
+  if (!projectRoot) return fn();
+  const key = normalizeLockProjectRoot(projectRoot) ?? foldPathOnPlatform(path27.resolve(projectRoot));
+  const prev = projectChains.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => void 0);
+  projectChains.set(key, tail);
+  void tail.finally(() => {
+    if (projectChains.get(key) === tail) projectChains.delete(key);
+  });
+  return run;
+}
 var LINK_LOCK_TOOLS = /* @__PURE__ */ new Set([
   "mrvc_flash",
+  "mrvc_flash_all_wchlinks",
   "mrvc_power_off_reset",
   "mrvc_set_power_output",
   "mrvc_check_wchlink_firmware"
@@ -12995,7 +15624,7 @@ function diskSpelling(base, segsIn, raw) {
   for (const seg of segs) {
     let entries;
     try {
-      entries = fs24.readdirSync(dir, { withFileTypes: true });
+      entries = fs26.readdirSync(dir, { withFileTypes: true });
     } catch {
       throw new ToolError(`cannot read ${dir} to resolve the on-disk spelling of "${raw}"`);
     }
@@ -13007,7 +15636,7 @@ function diskSpelling(base, segsIn, raw) {
       );
     }
     out.push(hit.name);
-    dir = path25.join(dir, hit.name);
+    dir = path27.join(dir, hit.name);
   }
   return out;
 }
@@ -13020,21 +15649,21 @@ function resolveLogicPath(root, cp2, raw) {
   const segs = norm.split("/");
   for (const [name, target] of cp2.linkedFolders) {
     if (foldPathOnPlatform(segs[0]) !== foldPathOnPlatform(name)) continue;
-    const base = path25.resolve(target);
+    const base = path27.resolve(target);
     const rest = diskSpelling(base, segs.slice(1), raw.trim());
     return {
       logic: [name, ...rest].join("/"),
-      abs: rest.length ? path25.join(base, ...rest) : base
+      abs: rest.length ? path27.join(base, ...rest) : base
     };
   }
-  const full = path25.resolve(root, ...segs);
+  const full = path27.resolve(root, ...segs);
   const rootF = foldPathOnPlatform(root);
   const fullF = foldPathOnPlatform(full);
   if (fullF === rootF) throw new ToolError("path must be INSIDE the project \u2014 the root itself cannot be named");
-  const sep13 = rootF.endsWith(path25.sep) ? "" : path25.sep;
+  const sep13 = rootF.endsWith(path27.sep) ? "" : path27.sep;
   if (!fullF.startsWith(rootF + sep13)) throw new ToolError(`path resolves outside the project root: ${norm}`);
   const canon = diskSpelling(root, segs, raw.trim());
-  return { logic: canon.join("/"), abs: path25.resolve(root, ...canon) };
+  return { logic: canon.join("/"), abs: path27.resolve(root, ...canon) };
 }
 function logicallyRemoved(root, logic) {
   const f = foldPathOnPlatform(logic.replace(/\\/g, "/"));
@@ -13051,9 +15680,9 @@ function buildTimeoutSec(v) {
   return Math.min(3600, Math.max(5, Math.round(raw)));
 }
 function containedJoin(root, ...segments) {
-  const target = path25.resolve(root, ...segments);
-  const r = path25.resolve(root);
-  const sep13 = r.endsWith(path25.sep) ? "" : path25.sep;
+  const target = path27.resolve(root, ...segments);
+  const r = path27.resolve(root);
+  const sep13 = r.endsWith(path27.sep) ? "" : path27.sep;
   if (target !== r && !target.startsWith(r + sep13)) {
     throw new ToolError(`configuration path escapes the project root: ${segments.join("/")}`);
   }
@@ -13065,16 +15694,16 @@ function collectAnalysisFiles(buildDir, test) {
   const walk2 = (dir) => {
     let entries;
     try {
-      entries = fs24.readdirSync(dir, { withFileTypes: true });
+      entries = fs26.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const e of entries) {
-      const p = path25.join(dir, e.name);
+      const p = path27.join(dir, e.name);
       if (e.isDirectory()) walk2(p);
       else if (test(e.name)) {
         try {
-          out.push(fs24.readFileSync(p, "utf-8"));
+          out.push(fs26.readFileSync(p, "utf-8"));
         } catch {
         }
       }
@@ -13103,13 +15732,13 @@ async function buildAllConfigs(opts) {
     });
   };
   if (target === "clean") {
-    if (!names.some((n) => fs24.existsSync(containedJoin(root, n, "makefile")))) {
+    if (!names.some((n) => fs26.existsSync(containedJoin(root, n, "makefile")))) {
       return { ok: true, mode: "all", target, configCount: names.length, configs: [], note: "no configuration has been built yet \u2014 nothing to clean" };
     }
     const makeExe2 = requireMake(install);
     for (const name of names) {
       const dir = containedJoin(root, name);
-      if (!fs24.existsSync(containedJoin(dir, "makefile"))) {
+      if (!fs26.existsSync(containedJoin(dir, "makefile"))) {
         configs.push({ config: name, phase: "clean", skipped: true, note: "never built (no makefile)" });
         continue;
       }
@@ -13122,7 +15751,7 @@ async function buildAllConfigs(opts) {
   if (target === "rebuild") {
     for (const name of names) {
       const dir = containedJoin(root, name);
-      if (!fs24.existsSync(containedJoin(dir, "makefile"))) break;
+      if (!fs26.existsSync(containedJoin(dir, "makefile"))) break;
       const run = await runProcess(makeExe, ["clean", ...legacyPrintSizeCleanOverride(dir)], dir, [install.makeBin], timeoutSec * 1e3, 96 * 1024);
       pushRun(name, "clean", run);
       if (run.exitCode !== 0 || run.timedOut) break;
@@ -13147,7 +15776,7 @@ async function buildAllConfigs(opts) {
     const buildDir = containedJoin(root, cpConfig.configName);
     const candidateOutputs = (generated == null ? void 0 : generated.outputs) ?? buildOutputFiles(cpConfig);
     const preBuildSnap = snapshotExistingOutputs(buildDir, candidateOutputs);
-    const run = await runProcess(makeExe, [`-j${jobs}`, "all"], buildDir, [path25.join(tc.dir, "bin"), install.makeBin], timeoutSec * 1e3, 192 * 1024);
+    const run = await runProcess(makeExe, [`-j${jobs}`, "all"], buildDir, [path27.join(tc.dir, "bin"), install.makeBin], timeoutSec * 1e3, 192 * 1024);
     recordBuildOutputs(root, buildDir, candidateOutputs, preBuildSnap);
     const ok = run.exitCode === 0 && !run.timedOut;
     configs.push({
@@ -13225,13 +15854,13 @@ var EXTRA_OPTION_FIELDS = {
 function normalizeStoredPath(root, value) {
   const v = value.trim();
   if (!v || v.startsWith("$")) return v;
-  const abs = path25.resolve(root, v);
+  const abs = path27.resolve(root, v);
   const rootF = foldPathOnPlatform(root);
   const absF = foldPathOnPlatform(abs);
   if (absF === rootF) return "${workspace_loc:/${ProjName}}";
-  const sep13 = rootF.endsWith(path25.sep) ? "" : path25.sep;
+  const sep13 = rootF.endsWith(path27.sep) ? "" : path27.sep;
   if (absF.startsWith(rootF + sep13)) {
-    const rel = path25.relative(path25.resolve(root), abs).replace(/\\/g, "/");
+    const rel = path27.relative(path27.resolve(root), abs).replace(/\\/g, "/");
     return "${workspace_loc:/${ProjName}/" + rel + "}";
   }
   return v;
@@ -13239,40 +15868,40 @@ function normalizeStoredPath(root, value) {
 function projectWriteTargets(root) {
   const names = [".cproject", ".project"];
   try {
-    const entries = fs24.readdirSync(root);
+    const entries = fs26.readdirSync(root);
     for (const n of entries) {
       if (n.toLowerCase().endsWith(".wvproj") || n.toLowerCase().endsWith(".launch")) names.push(n);
     }
   } catch {
   }
-  if (fs24.existsSync(path25.join(root, ".template"))) names.push(".template");
+  if (fs26.existsSync(path27.join(root, ".template"))) names.push(".template");
   return names;
 }
-function reparseWritten(root, basename12, backupFile) {
-  if (basename12 === ".cproject") {
+function reparseWritten(root, basename13, backupFile) {
+  if (basename13 === ".cproject") {
     Cproject.load(root, { repairProject: false });
-  } else if (basename12 === ".project") {
+  } else if (basename13 === ".project") {
     readProjectFile(root, { repair: false });
-  } else if (basename12 === ".template") {
+  } else if (basename13 === ".template") {
     readTemplate(root);
-  } else if (basename12.toLowerCase().endsWith(".launch")) {
-    parseXml(fs24.readFileSync(path25.join(root, basename12), "utf-8"));
+  } else if (basename13.toLowerCase().endsWith(".launch")) {
+    parseXml(fs26.readFileSync(path27.join(root, basename13), "utf-8"));
   } else {
-    const now = fs24.readFileSync(path25.join(root, basename12));
-    const was = fs24.readFileSync(backupFile);
+    const now = fs26.readFileSync(path27.join(root, basename13));
+    const was = fs26.readFileSync(backupFile);
     if (!now.equals(was)) JSON.parse(now.toString("utf-8"));
   }
 }
 var backupSeq = 0;
 function newBackupDir(root) {
   const parent = containedJoin(root, ".vscode", "mrvc", "mcp-backup");
-  fs24.mkdirSync(parent, { recursive: true });
+  fs26.mkdirSync(parent, { recursive: true });
   const base = (/* @__PURE__ */ new Date()).toISOString().replace(/\D/g, "").slice(0, 17);
   for (; ; ) {
     const stamp = `${base}-${String(process.pid % 1e4).padStart(4, "0")}-${String(backupSeq++ % 1e5).padStart(5, "0")}`;
-    const dir = path25.join(parent, stamp);
+    const dir = path27.join(parent, stamp);
     try {
-      fs24.mkdirSync(dir);
+      fs26.mkdirSync(dir);
       return dir;
     } catch (e) {
       if (e.code === "EEXIST") continue;
@@ -13283,13 +15912,13 @@ function newBackupDir(root) {
 function withBackup(root, mutate) {
   const backupDir = newBackupDir(root);
   const targets = projectWriteTargets(root);
-  for (const b of targets) fs24.copyFileSync(path25.join(root, b), path25.join(backupDir, b));
+  for (const b of targets) fs26.copyFileSync(path27.join(root, b), path27.join(backupDir, b));
   try {
     const result = mutate();
-    for (const b of targets) reparseWritten(root, b, path25.join(backupDir, b));
+    for (const b of targets) reparseWritten(root, b, path27.join(backupDir, b));
     return { ...result, backupDir, backedUp: targets };
   } catch (e) {
-    for (const b of targets) fs24.copyFileSync(path25.join(backupDir, b), path25.join(root, b));
+    for (const b of targets) fs26.copyFileSync(path27.join(backupDir, b), path27.join(root, b));
     throw e;
   }
 }
@@ -13305,11 +15934,36 @@ function configIndexOrThrow(root, raw) {
   return { index: raw, names };
 }
 async function bestEffortPowerOn(opts) {
+  var _a, _b, _c, _d;
+  if (serverShuttingDown) return false;
+  if (((_a = opts.target) == null ? void 0 : _a.useNativeDll) && opts.target.linkIndex !== void 0 && opts.install) {
+    const res = await runWlinkPower(opts.install, {
+      voltage: opts.voltage,
+      state: "on",
+      linkIndex: opts.target.linkIndex,
+      expectedDeviceName: (_b = opts.target.device) == null ? void 0 : _b.deviceName,
+      wchLinkDll: resolveWchLinkDll(opts.install) ?? void 0
+    });
+    return res.ok;
+  }
+  const logTag = ((_c = opts.target) == null ? void 0 : _c.multi) ? freshFlashScriptTag() : void 0;
   for (let attempt = 0; attempt < 3; attempt++) {
-    const logPath = freshLogPath(opts.root, opts.buildDir, opts.logBase, attempt);
-    const passArgs = preparePowerPass({ boardCfg: opts.boardCfg, voltage: opts.voltage, state: "on", logPath });
-    const run = await runProcess(opts.openocd, passArgs, opts.root, [], 6e4, 64 * 1024);
-    const logText = fs24.existsSync(logPath) ? fs24.readFileSync(logPath, "utf-8") : "";
+    const logPath = freshLogPath(opts.root, opts.buildDir, opts.logBase, attempt, logTag);
+    const passArgs = preparePowerPass({
+      boardCfg: opts.boardCfg,
+      voltage: opts.voltage,
+      state: "on",
+      logPath,
+      adapterSerial: (_d = opts.target) == null ? void 0 : _d.adapterSerial
+    });
+    let run;
+    let logText = "";
+    try {
+      run = await currentCall.run(void 0, () => runProcess(opts.openocd, passArgs, opts.root, [], 6e4, 64 * 1024));
+      logText = fs26.existsSync(logPath) ? fs26.readFileSync(logPath, "utf-8") : "";
+    } finally {
+      if (logTag) cleanupFlashScript(logPath);
+    }
     const verdict = powerPassVerdict("on", run.exitCode ?? void 0, logText, attempt);
     if (verdict.action === "done") return true;
     if (verdict.action === "fail") return false;
@@ -13317,13 +15971,28 @@ async function bestEffortPowerOn(opts) {
   }
   return false;
 }
+async function restoreAfterPowerThrow(e, offAttempted, restoreOff) {
+  if (!offAttempted) return e;
+  let restored = false;
+  try {
+    restored = await restoreOff();
+  } catch {
+  }
+  if (e instanceof Error && e.message === CANCELLED_MESSAGE) {
+    return new ToolError(
+      CANCELLED_MESSAGE + (restored ? " \u2014 the power-off pass had started; an ON restore was executed, verify the target is powered" : " \u2014 the power-off pass had started and the ON restore did not complete; the target may remain unpowered"),
+      { cancelled: true, powerRestoreAttempted: true, powerRestored: restored }
+    );
+  }
+  return e;
+}
 var handlers = {
   async mrvc_discover_projects(args) {
     var _a;
-    const root = path25.resolve(
+    const root = path27.resolve(
       typeof args["root"] === "string" && args["root"].trim() ? args["root"].trim() : ((_a = process.env["MRVC_MCP_DEFAULT_ROOT"]) == null ? void 0 : _a.trim()) || process.cwd()
     );
-    if (!fs24.existsSync(root) || !fs24.statSync(root).isDirectory()) {
+    if (!fs26.existsSync(root) || !fs26.statSync(root).isDirectory()) {
       throw new ToolError(`not a directory: ${root}`);
     }
     const depth = typeof args["depth"] === "number" && args["depth"] > 0 ? Math.floor(args["depth"]) : DEFAULT_DISCOVERY_DEPTH;
@@ -13469,7 +16138,7 @@ var handlers = {
       return buildAllConfigs({ root, cp: cp2, target, jobs, analysis, install, timeoutSec });
     }
     const cwd = containedJoin(root, cp2.configName);
-    const hasMakefile = fs24.existsSync(containedJoin(cwd, "makefile"));
+    const hasMakefile = fs26.existsSync(containedJoin(cwd, "makefile"));
     const timeoutMs = timeoutSec * 1e3;
     const makeOnly = () => [install.makeBin];
     const runClean = () => runProcess(requireMake(install), ["clean", ...legacyPrintSizeCleanOverride(cwd)], cwd, makeOnly(), timeoutMs, 96 * 1024);
@@ -13511,7 +16180,7 @@ var handlers = {
     const gen = generateMakefiles(cp2, tc, { analysis });
     const candidateOutputs = gen.outputs ?? buildOutputFiles(cp2);
     const preBuildSnap = snapshotExistingOutputs(cwd, candidateOutputs);
-    const buildRun = await runProcess(makeExe, [`-j${jobs}`, "all"], cwd, [path25.join(tc.dir, "bin"), install.makeBin], timeoutMs, 192 * 1024);
+    const buildRun = await runProcess(makeExe, [`-j${jobs}`, "all"], cwd, [path27.join(tc.dir, "bin"), install.makeBin], timeoutMs, 192 * 1024);
     recordBuildOutputs(root, cwd, candidateOutputs, preBuildSnap);
     const result = {
       ok: buildRun.exitCode === 0 && !buildRun.timedOut,
@@ -13543,7 +16212,7 @@ var handlers = {
     const rawFile = typeof args["file"] === "string" ? args["file"] : "";
     if (!rawFile.trim()) throw new ToolError("file is required \u2014 the logic path of the source file");
     const { logic, abs } = resolveLogicPath(root, cp2, rawFile);
-    if (!fs24.statSync(abs).isFile()) {
+    if (!fs26.statSync(abs).isFile()) {
       throw new ToolError(`"${logic}" is a directory \u2014 compile_file takes a single source file`);
     }
     if (logicallyRemoved(root, logic)) {
@@ -13574,7 +16243,7 @@ var handlers = {
     if (arg.error || !arg.arg) throw new ToolError(`cannot hand the target to make safely: ${arg.error ?? "invalid target"}`);
     const candidateOutputs = [objTarget, objTarget.slice(0, -2) + ".d", objTarget.slice(0, -2) + ".su"];
     const preBuildSnap = snapshotExistingOutputs(buildDir, candidateOutputs);
-    const run = await runProcess(makeExe, [arg.arg], buildDir, [path25.join(tc.dir, "bin"), install.makeBin], buildTimeoutSec(args["timeoutSec"]) * 1e3, 192 * 1024);
+    const run = await runProcess(makeExe, [arg.arg], buildDir, [path27.join(tc.dir, "bin"), install.makeBin], buildTimeoutSec(args["timeoutSec"]) * 1e3, 192 * 1024);
     recordBuildOutputs(root, buildDir, candidateOutputs, preBuildSnap);
     return {
       ok: run.exitCode === 0 && !run.timedOut,
@@ -13598,7 +16267,7 @@ var handlers = {
     const keepImages = args["keepImages"] === true;
     if (scope === "active") {
       const dir = containedJoin(root, cp2.configName);
-      if (!fs24.existsSync(dir)) {
+      if (!fs26.existsSync(dir)) {
         return { ok: true, scope, skipped: true, note: "no output directory \u2014 the project has never been built" };
       }
       const shared = activeDirSharedOutput(root, cp2);
@@ -13913,21 +16582,21 @@ var handlers = {
         `newName contains a make/shell metacharacter ($ = \` ' & ;) that the generated makefiles cannot express: "${newName}"`
       );
     }
-    const oldName = readProjectFile(root, { repair: false }).name ?? path25.basename(root);
+    const oldName = readProjectFile(root, { repair: false }).name ?? path27.basename(root);
     if (newName === oldName) {
       return { ok: true, oldName, newName, changed: false, note: "same name \u2014 nothing written" };
     }
     const backupDir = newBackupDir(root);
     const targets = projectWriteTargets(root);
-    for (const b of targets) fs24.copyFileSync(containedJoin(root, b), path25.join(backupDir, b));
+    for (const b of targets) fs26.copyFileSync(containedJoin(root, b), path27.join(backupDir, b));
     try {
       renameProject(root, newName);
       readProjectFile(root, { repair: false });
       const newMarker = containedJoin(root, `${newName}.wvproj`);
-      if (!fs24.existsSync(newMarker)) {
+      if (!fs26.existsSync(newMarker)) {
         throw new ToolError(`rename did not produce the ${newName}.wvproj marker`);
       }
-      const launchesNow = fs24.readdirSync(root).filter((f) => f.toLowerCase().endsWith(".launch"));
+      const launchesNow = fs26.readdirSync(root).filter((f) => f.toLowerCase().endsWith(".launch"));
       for (const b of targets) {
         if (!b.toLowerCase().endsWith(".launch")) continue;
         const expected = b.toLowerCase() === `${oldName.toLowerCase()}.launch` ? `${newName.toLowerCase()}.launch` : b.toLowerCase();
@@ -13935,16 +16604,16 @@ var handlers = {
         if (!actual) {
           throw new ToolError(`rename lost the launch configuration ${b}`);
         }
-        parseXml(fs24.readFileSync(containedJoin(root, actual), "utf-8"));
+        parseXml(fs26.readFileSync(containedJoin(root, actual), "utf-8"));
       }
       return { ok: true, oldName, newName, backupDir, backedUp: targets };
     } catch (e) {
-      for (const b of targets) fs24.copyFileSync(path25.join(backupDir, b), containedJoin(root, b));
+      for (const b of targets) fs26.copyFileSync(path27.join(backupDir, b), containedJoin(root, b));
       for (const stale of [`${newName}.wvproj`, `${newName}.launch`]) {
         try {
           if (targets.some((b) => foldPathOnPlatform(b) === foldPathOnPlatform(stale))) continue;
           const p = containedJoin(root, stale);
-          if (fs24.existsSync(p)) fs24.rmSync(p, { force: true });
+          if (fs26.existsSync(p)) fs26.rmSync(p, { force: true });
         } catch {
         }
       }
@@ -13976,7 +16645,7 @@ var handlers = {
       type: l.type,
       locationUri: l.locationUri,
       location: l.location,
-      exists: fs24.existsSync(l.location) && fs24.statSync(l.location).isDirectory()
+      exists: fs26.existsSync(l.location) && fs26.statSync(l.location).isDirectory()
     }));
     return { ok: true, count: folders.length, folders };
   },
@@ -13996,11 +16665,11 @@ var handlers = {
     }
     const location = typeof args["location"] === "string" ? args["location"].trim() : "";
     if (!location) throw new ToolError("location is required \u2014 an absolute path to an existing directory");
-    if (!path25.isAbsolute(location)) {
+    if (!path27.isAbsolute(location)) {
       throw new ToolError(`location must be an ABSOLUTE path (got "${location}")`);
     }
-    const abs = path25.resolve(location);
-    if (!fs24.existsSync(abs) || !fs24.statSync(abs).isDirectory()) {
+    const abs = path27.resolve(location);
+    if (!fs26.existsSync(abs) || !fs26.statSync(abs).isDirectory()) {
       throw new ToolError(`location is not an existing directory: ${abs}`);
     }
     assertSafeLinkTarget(root, abs);
@@ -14050,8 +16719,8 @@ var handlers = {
     if (!rawName) throw new ToolError("name is required \u2014 the link name to re-target");
     const newTargetRaw = typeof args["newTarget"] === "string" ? args["newTarget"].trim() : "";
     if (!newTargetRaw) throw new ToolError("newTarget is required \u2014 an absolute directory path");
-    if (!path25.isAbsolute(newTargetRaw)) throw new ToolError(`newTarget must be an ABSOLUTE path (got "${newTargetRaw}")`);
-    const newTarget = path25.resolve(newTargetRaw);
+    if (!path27.isAbsolute(newTargetRaw)) throw new ToolError(`newTarget must be an ABSOLUTE path (got "${newTargetRaw}")`);
+    const newTarget = path27.resolve(newTargetRaw);
     const foldN = (s) => process.platform === "win32" ? s.toLowerCase() : s;
     const present = readProjectFile(root, { repair: false }).linkedResources;
     const link = present.find((l) => foldN(l.name) === foldN(rawName));
@@ -14173,10 +16842,10 @@ var handlers = {
     requireCproject(root);
     const record = buildRecordFile(root);
     const lines = typeof args["lines"] === "number" && args["lines"] > 0 ? Math.floor(args["lines"]) : 100;
-    if (!fs24.existsSync(record)) {
+    if (!fs26.existsSync(record)) {
       return { ok: true, exists: false, recordFile: record, tail: "" };
     }
-    const content = fs24.readFileSync(record, "utf-8");
+    const content = fs26.readFileSync(record, "utf-8");
     const all = content.split(/\r?\n/);
     return { ok: true, exists: true, recordFile: record, tail: all.slice(-lines).join("\n") };
   },
@@ -14187,9 +16856,9 @@ var handlers = {
     const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
     if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
     const tc = requireToolchain(install, cp2);
-    const file = path25.join(root, "CMakeLists.txt");
+    const file = path27.join(root, "CMakeLists.txt");
     const overwrite = args["overwrite"] === true;
-    if (fs24.existsSync(file) && !overwrite) {
+    if (fs26.existsSync(file) && !overwrite) {
       throw new ToolError(
         `${file} already exists \u2014 a hand-maintained CMakeLists.txt is not silently replaced; pass overwrite: true to replace it`
       );
@@ -14207,13 +16876,13 @@ var handlers = {
     const entries = buildCompileEntries(cp2, tc);
     const realVsDir = resolveContainedMetaDir(root, [".vscode"], true);
     const fileInfo = assertContainedMetaFile(realVsDir, "compile_commands.json", true);
-    const tmp = path25.join(realVsDir, `compile_commands.json.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
+    const tmp = path27.join(realVsDir, `compile_commands.json.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`);
     try {
-      fs24.writeFileSync(tmp, JSON.stringify(entries, null, 1), { encoding: "utf-8", flag: "wx" });
+      fs26.writeFileSync(tmp, serializeCompileDb(entries), { encoding: "utf-8", flag: "wx" });
       assertContainedMetaFile(realVsDir, "compile_commands.json", true);
       for (let attempt = 0; ; attempt++) {
         try {
-          fs24.renameSync(tmp, fileInfo.path);
+          fs26.renameSync(tmp, fileInfo.path);
           break;
         } catch (e) {
           const code = e == null ? void 0 : e.code;
@@ -14226,7 +16895,7 @@ var handlers = {
       }
     } catch (e) {
       try {
-        fs24.unlinkSync(tmp);
+        fs26.unlinkSync(tmp);
       } catch {
       }
       throw e;
@@ -14234,21 +16903,42 @@ var handlers = {
     return { ok: true, file: fileInfo.path, entryCount: entries.length };
   },
   async mrvc_flash(args) {
+    var _a;
+    assertNoMultiDeviceArgConflict(args);
     const root = toolRoot(args);
     const cp2 = requireCproject(root);
     const forced = args["force"] === true;
     const gate = checkFlashAck(root);
+    const routingReceiptCtx = gate.ok && gate.ack.plan ? { hasPlan: true, deviceId: gate.ack.plan.deviceId, linkMode: gate.ack.plan.linkMode } : readRoutingFlashReceiptCtx(root);
     if (!gate.ok && !forced) {
-      let plan2;
+      let plan;
+      let previewMultiEnabled = true;
       try {
-        plan2 = describeFlashPlanInputs(flashPlanInputs(args, root, cp2));
+        const previewInputs = flashPlanInputs(args, root, cp2);
+        previewMultiEnabled = isMultiLinkEffective(true, previewInputs.install).enabled;
+        let hintDeviceId;
+        if (args["multiDevice"] !== false && previewMultiEnabled) {
+          const explicit = typeof args["deviceId"] === "string" && args["deviceId"].trim() ? normalizeDeviceId(args["deviceId"]) : "";
+          const legacyOnly = !explicit && args["multiDevice"] !== true && (routingReceiptCtx == null ? void 0 : routingReceiptCtx.linkMode) === "legacy" && !routingReceiptCtx.deviceId;
+          if (!legacyOnly) {
+            const bound = (_a = readWchLinkBinding(root)) == null ? void 0 : _a.deviceId;
+            hintDeviceId = explicit || bound || (routingReceiptCtx == null ? void 0 : routingReceiptCtx.deviceId) || void 0;
+          }
+        }
+        plan = describeFlashPlanInputs(previewInputs, hintDeviceId);
       } catch {
-        plan2 = void 0;
+        plan = void 0;
       }
-      throw unverifiedFlashError(gate.message, gate.reason, plan2);
+      const legacyFlag = args["multiDevice"] === false;
+      const preservesOnEarlyForce = Boolean((legacyFlag || !previewMultiEnabled) && (routingReceiptCtx == null ? void 0 : routingReceiptCtx.hasPlan) && routingReceiptCtx.deviceId);
+      throw unverifiedFlashError(gate.message, gate.reason, plan, "mrvc_flash", {
+        forcePreservesBoundReceipt: preservesOnEarlyForce,
+        ...preservesOnEarlyForce ? { forcePreserveMode: legacyFlag ? "legacy" : "standalone" } : {}
+      });
     }
     const inputs = flashPlanInputs(args, root, cp2);
-    const plan = prepareFlash({
+    const target = await resolveMcpWchLink(inputs.install, args, root, routingReceiptCtx);
+    const flashOpts = {
       buildDir: inputs.buildDir,
       address: inputs.address,
       verify: inputs.verify,
@@ -14256,10 +16946,13 @@ var handlers = {
       boardCfg: inputs.boardCfg,
       firmware: inputs.fw.file,
       eraseAll: inputs.eraseAll,
-      banks: inputs.banks
-    });
+      banks: inputs.banks,
+      adapterSerial: target.adapterSerial
+    };
+    const builtPlan = buildFlashPlan(flashOpts);
+    const legacyRequested = args["multiDevice"] === false;
     const fp = fingerprintFlashPlan({
-      scriptPath: plan.scriptPath,
+      scriptText: builtPlan.scriptText,
       firmware: inputs.fw.file,
       boardCfg: inputs.boardCfg,
       openocdExe: inputs.openocd,
@@ -14268,7 +16961,9 @@ var handlers = {
       reset: inputs.reset,
       eraseAll: inputs.eraseAll,
       banks: inputs.banks,
-      powerOn: null
+      powerOn: null,
+      deviceId: legacyRequested ? void 0 : target.deviceId,
+      linkMode: legacyRequested ? "legacy" : target.multi ? "multi" : "legacy"
     });
     let unverifiedPlan = false;
     let unverified = "missing";
@@ -14283,7 +16978,10 @@ var handlers = {
       refusal = "the flash receipt lacks a plan fingerprint (legacy receipt) \u2014 ask the user to re-run Download in the MRVC extension once with the current build so the receipt records the verified plan";
     } else {
       const rec = gate.ack.plan;
-      const diff = diffPlanFingerprint(fp, rec);
+      const rawDiff = diffPlanFingerprint(fp, rec);
+      const bindingForMatch = readWchLinkBinding(root);
+      const samePhysDevice = !rec.deviceId || samePhysicalDeviceId(rec.deviceId, target.device, target.deviceId, bindingForMatch);
+      const diff = samePhysDevice ? rawDiff.filter((f) => f !== "deviceId") : rawDiff;
       if (diff.length > 0) {
         unverifiedPlan = true;
         unverified = "mismatch";
@@ -14298,38 +16996,612 @@ var handlers = {
             " Only the flash script differs while every recorded field matches. The script hash is taken over the lower-cased script text, so letter case is never the cause; common causes are a firmware HEX base address / bank offset change (e.g. linker script ORIGIN change), a receipt written before this rule (its hash was taken over the original text \u2014 one more manual Download records it anew), or an extension and MCP server build that generate different scripts \u2014 re-run Download in the MRVC extension and re-export the MCP server so both come from the same version."
           );
         }
-        refusal = "the requested flash plan differs from the verified one (differing: " + diff.join(", ") + ") \u2014 recorded plan: " + describePlanFingerprint(rec) + " [computed: " + describePlanFingerprint(fp) + "]. Re-run Download in the MRVC extension with the current parameters, or pass exactly the recorded parameters (they were captured from the extension settings, which this server does not read)." + hints.join("");
+        const effectiveLegacy = legacyRequested || !target.multi;
+        if (effectiveLegacy && rec.deviceId && !samePhysDevice) {
+          const otherDiffs = diff.filter((f) => f !== "deviceId");
+          const otherNote = otherDiffs.length ? ` (also differing: ${otherDiffs.join(", ")})` : "";
+          const mismatchDetail = target.deviceId ? " \u2014 the currently attached probe does not match the bound receipt" : "";
+          refusal = legacyRequested ? `the verified flash receipt is bound to WCH-Link "${rec.deviceId}", which cannot be satisfied in legacy single-link mode (multiDevice: false)${mismatchDetail}${otherNote}; deviceId cannot be passed together with multiDevice: false \u2014 drop multiDevice: false and pass deviceId: "${rec.deviceId}" (only if that verified probe is attached), re-run Download in the MRVC extension in legacy mode, or ask the user whether to proceed with force: true (which preserves the existing bound receipt).` + hints.join("") : `the verified flash receipt is bound to WCH-Link "${rec.deviceId}", which cannot be satisfied under a standalone toolchain install (multi-WCH-Link routing requires a full MounRiver Studio IDE)${otherNote}; re-run Download in the MRVC extension in legacy mode, switch to a full MounRiver Studio IDE installation, or ask the user whether to proceed with force: true (which preserves the existing bound receipt).` + hints.join("");
+        } else {
+          const recForDesc = effectiveLegacy && rec.deviceId ? { ...rec, deviceId: void 0 } : rec;
+          const legacyDeviceNote = effectiveLegacy && rec.deviceId ? legacyRequested ? " Note: deviceId cannot be passed together with multiDevice: false \u2014 align the differing fields while keeping multiDevice: false without deviceId, or drop multiDevice: false first." : " Note: standalone toolchain installs do not accept deviceId (requires a full MounRiver Studio IDE) \u2014 align the differing fields in legacy mode, or re-run Download in the MRVC extension." : "";
+          refusal = "the requested flash plan differs from the verified one (differing: " + diff.join(", ") + ") \u2014 recorded plan: " + describePlanFingerprint(recForDesc) + " [computed: " + describePlanFingerprint(fp) + "]. Re-run Download in the MRVC extension with the current parameters, or pass exactly the recorded parameters (they were captured from the extension settings, which this server does not read)." + legacyDeviceNote + hints.join("");
+        }
       }
     }
-    if (unverifiedPlan && !forced) throw unverifiedFlashError(refusal, unverified, describeFlashPlanInputs(inputs));
-    const run = await runProcess(inputs.openocd, plan.args, root, [], 3e5, 192 * 1024);
-    const succeeded = run.exitCode === 0 && !run.timedOut;
+    if (unverifiedPlan && !forced) {
+      const existingBoundReceipt = Boolean((routingReceiptCtx == null ? void 0 : routingReceiptCtx.hasPlan) && routingReceiptCtx.deviceId);
+      const projectBinding = readWchLinkBinding(root);
+      const previewDecision = resolveReceiptPolicy({
+        targetDevice: legacyRequested ? void 0 : target.device,
+        targetDeviceId: legacyRequested ? void 0 : target.deviceId,
+        boundBinding: projectBinding,
+        boundDeviceId: !projectBinding && existingBoundReceipt ? (routingReceiptCtx == null ? void 0 : routingReceiptCtx.deviceId) ?? void 0 : void 0,
+        multiEnabled: !legacyRequested && target.multi,
+        allowUnboundFallback: !legacyRequested && target.multi && target.deviceCount <= 1,
+        allowLegacyOverwrite: (legacyRequested || !target.multi) && !existingBoundReceipt
+      });
+      const forcePreserves = !previewDecision.write && Boolean(projectBinding || existingBoundReceipt);
+      const forcePreserveMode = legacyRequested ? "legacy" : !target.multi ? "standalone" : "non-bound-multi";
+      throw unverifiedFlashError(
+        refusal,
+        unverified,
+        describeFlashPlanInputs(inputs, legacyRequested || !target.multi ? void 0 : target.deviceId),
+        "mrvc_flash",
+        { forcePreservesBoundReceipt: forcePreserves, ...forcePreserves ? { forcePreserveMode } : {} }
+      );
+    }
+    const execOutcome = await withMcpDeviceLock("mrvc_flash", target, root, async () => {
+      var _a2;
+      const signal = currentCall.getStore();
+      if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      if (target.useNativeDll && target.linkIndex !== void 0) {
+        const db = scanChipDb(chipDbRoot(inputs.install.resourcesDir));
+        const control = db.available ? chipForTemplate(db, inputs.tpl.values) : void 0;
+        const chipId = control && control.id > 0 ? control.id : 0;
+        if (chipId <= 0) {
+          throw new ToolError(
+            `cannot flash via native WCH-Link DLL (index ${target.linkIndex}): target chip in .template is not recognized in the MRS chip database`
+          );
+        }
+        const clk = Number((inputs.tpl.values["CLKSpeed"] ?? "1").trim());
+        const clkSpeed = clk === 2 || clk === 3 ? clk : 1;
+        const dbgMode = (inputs.tpl.values["DebugInterfaceMode"] ?? "0").trim() === "1" ? 1 : 0;
+        const parsedAddr = /^0x/i.test(inputs.address) ? parseInt(inputs.address.slice(2), 16) : parseInt(inputs.address, 10);
+        const addrNum = Number.isFinite(parsedAddr) ? parsedAddr : 0;
+        const nativeRes = await runWlinkFlash(inputs.install, {
+          chipId,
+          clkSpeed,
+          dbgMode,
+          address: addrNum,
+          firmwarePath: inputs.fw.file,
+          erase: inputs.eraseAll,
+          program: true,
+          verify: inputs.verify,
+          reset: inputs.reset,
+          sdiPrint: false,
+          flashType: inputs.tpl.values["Flash Type"],
+          linkIndex: target.linkIndex,
+          expectedDeviceName: (_a2 = target.device) == null ? void 0 : _a2.deviceName,
+          wchLinkDll: resolveWchLinkDll(inputs.install) ?? void 0,
+          signal
+        });
+        if (nativeRes.cancelled || (signal == null ? void 0 : signal.aborted)) throw new ToolError(CANCELLED_MESSAGE);
+        return {
+          succeeded: nativeRes.ok,
+          exitCode: nativeRes.ok ? 0 : nativeRes.code ?? 1,
+          timedOut: nativeRes.timedOut === true,
+          tail: nativeRes.ok ? "McuCompilerDll flash succeeded" : nativeRes.error ?? `native flash failed (code ${nativeRes.code ?? "?"})`,
+          truncated: false,
+          transport: "native-dll"
+        };
+      }
+      const scriptTag = target.multi ? freshFlashScriptTag() : void 0;
+      const taggedScriptPath = scriptTag ? path27.join(inputs.buildDir, `mrvc_flash.${scriptTag}.cfg`) : void 0;
+      try {
+        const diskPlan = prepareFlash({ ...flashOpts, scriptTag });
+        const run = await runProcess(inputs.openocd, diskPlan.args, root, [], 3e5, 192 * 1024);
+        return {
+          succeeded: run.exitCode === 0 && !run.timedOut,
+          exitCode: run.exitCode,
+          timedOut: run.timedOut,
+          tail: run.tail,
+          truncated: run.truncated,
+          transport: "openocd"
+        };
+      } finally {
+        if (taggedScriptPath) cleanupFlashScript(taggedScriptPath);
+      }
+    });
+    const succeeded = execOutcome.succeeded;
     const result = {
       ok: succeeded,
-      exitCode: run.exitCode,
-      timedOut: run.timedOut,
+      exitCode: execOutcome.exitCode,
+      timedOut: execOutcome.timedOut,
       firmware: inputs.fw.file,
       address: inputs.address,
       boardCfg: inputs.boardCfg,
       verifiedBy: !unverifiedPlan && gate.ok ? gate.ack.time : "",
-      outputTail: run.tail,
-      outputTruncated: run.truncated
+      outputTail: execOutcome.tail,
+      outputTruncated: execOutcome.truncated
     };
+    if (target.multi) {
+      result["deviceId"] = target.deviceId;
+      result["linkIndex"] = target.linkIndex;
+      result["transport"] = execOutcome.transport;
+    }
     if (inputs.fw.note) result["note"] = inputs.fw.note;
     if (forced && unverifiedPlan) {
       result["forced"] = true;
-      const written = succeeded && writeFlashAck(root, fp) !== null;
+      const existingBoundReceipt = Boolean((routingReceiptCtx == null ? void 0 : routingReceiptCtx.hasPlan) && routingReceiptCtx.deviceId);
+      const projectBinding = readWchLinkBinding(root);
+      const receiptLinkMode = legacyRequested ? "legacy" : target.multi ? "multi" : "legacy";
+      const receiptDecision = resolveReceiptPolicy({
+        // R10-P3-2: when caller explicitly passed `multiDevice: false`, keep
+        // legacy receipt/force semantics (preserving any existing deviceId-bound
+        // receipt and tagging new receipts `linkMode: 'legacy'`) even when
+        // Windows routed a sole RV probe at index >= 1 over native DLL.
+        targetDevice: legacyRequested ? void 0 : target.device,
+        targetDeviceId: legacyRequested ? void 0 : target.deviceId,
+        boundBinding: projectBinding,
+        // a project with no binding file can still carry a deviceId-bound receipt
+        // (e.g. an earlier multi download); treat that receipt as the bound device
+        // so a legacy / non-bound forced flash preserves it instead of downgrading it
+        boundDeviceId: !projectBinding && existingBoundReceipt ? (routingReceiptCtx == null ? void 0 : routingReceiptCtx.deviceId) ?? void 0 : void 0,
+        multiEnabled: !legacyRequested && target.multi,
+        // R5-P3-1 + R6-P3-1 + R7-P3-2 + R10-P3-2:
+        // - multi-device: only fall back to a deviceId-less receipt when <=1 probe is attached.
+        // - legacy (`multiDevice: false` or !target.multi): allow writing a legacy receipt when
+        //   NO existing `deviceId`-bound receipt is present (preventing a repeated force loop on
+        //   bound projects with missing/legacy receipts), while preserving any existing
+        //   `deviceId`-bound receipt against downgrade.
+        allowUnboundFallback: !legacyRequested && target.multi && target.deviceCount <= 1,
+        allowLegacyOverwrite: (legacyRequested || !target.multi) && !existingBoundReceipt
+      });
+      const receiptFp = receiptDecision.deviceId === fp.deviceId && receiptLinkMode === fp.linkMode ? fp : fingerprintFlashPlan({
+        scriptText: builtPlan.scriptText,
+        firmware: inputs.fw.file,
+        boardCfg: inputs.boardCfg,
+        openocdExe: inputs.openocd,
+        address: inputs.address,
+        verify: inputs.verify,
+        reset: inputs.reset,
+        eraseAll: inputs.eraseAll,
+        banks: inputs.banks,
+        powerOn: null,
+        deviceId: receiptDecision.deviceId,
+        linkMode: receiptLinkMode
+      });
+      const written = succeeded && receiptDecision.write && writeFlashAck(root, receiptFp) !== null;
       result["receiptWritten"] = written;
-      if (succeeded && !written) {
+      if (succeeded && !receiptDecision.write) {
+        const preservedMsg = legacyRequested || !target.multi ? "existing deviceId-bound receipt was preserved \u2014 legacy forced flash did not downgrade it" : projectBinding ? "existing project binding receipt was preserved \u2014 forced flash to a non-bound probe while multiple probes are attached did not overwrite it" : "existing deviceId-bound receipt was preserved \u2014 forced flash to a non-bound probe while multiple probes are attached did not overwrite it";
+        result["note"] = result["note"] ? `${String(result["note"])} ${preservedMsg}` : preservedMsg;
+      } else if (succeeded && receiptDecision.write && !written) {
         result["note"] = (result["note"] ? String(result["note"]) + " " : "") + "the verification receipt could not be written (.vscode/mrvc not writable or its .gitignore could not be confirmed) \u2014 the next silent flash will ask again";
       }
     }
     if (!result["ok"]) {
-      result["hint"] = "openocd ended without success \u2014 see outputTail; common causes: no WCH-Link attached / another tool holds it, wrong board cfg, target not powered";
+      const baseHint = execOutcome.transport === "native-dll" ? "native WCH-Link DLL flash ended without success \u2014 see outputTail; common causes: target not powered, wrong chip in .template, or probe unplugged" : "openocd ended without success \u2014 see outputTail; common causes: no WCH-Link attached / another tool holds it, wrong board cfg, target not powered";
+      const dapDiag = !target.multi ? await bestEffortDapOnlyHint(inputs.install, currentCall.getStore()) : null;
+      if (dapDiag) {
+        result["dapDevices"] = dapDiag.dapDevices;
+        result["hint"] = `${dapDiag.hint} (${baseHint})`;
+      } else {
+        result["hint"] = baseHint;
+      }
     }
     return result;
   },
+  async mrvc_flash_all_wchlinks(args) {
+    const root = toolRoot(args);
+    const cp2 = requireCproject(root);
+    const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
+    if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
+    if (!isMultiLinkEffective(true, install).enabled) {
+      throw new ToolError(
+        "batch flashing to all WCH-Links requires a full MounRiver Studio IDE installation (standalone toolchain packages only support default single-link mode)",
+        { reason: "requires-ide", installKind: install.kind }
+      );
+    }
+    const forced = args["force"] === true;
+    const gate = checkFlashAck(root);
+    const batchBinding = readWchLinkBinding(root);
+    const batchRoutingReceiptCtx = readRoutingFlashReceiptCtx(root);
+    const batchReceiptBoundDeviceId = !batchBinding && (batchRoutingReceiptCtx == null ? void 0 : batchRoutingReceiptCtx.hasPlan) && batchRoutingReceiptCtx.deviceId ? batchRoutingReceiptCtx.deviceId : void 0;
+    const batchHasBoundTarget = Boolean(batchBinding || batchReceiptBoundDeviceId);
+    if (!gate.ok && !forced) {
+      let plan;
+      try {
+        const previewInputs = flashPlanInputs(args, root, cp2);
+        plan = describeFlashPlanInputs(previewInputs);
+      } catch {
+        plan = void 0;
+      }
+      throw unverifiedFlashError(gate.message, gate.reason, plan, "mrvc_flash_all_wchlinks", {
+        forcePreservesBoundReceipt: batchHasBoundTarget,
+        ...batchHasBoundTarget ? { forcePreserveMode: "batch-bound" } : {}
+      });
+    }
+    const inputs = flashPlanInputs(args, root, cp2);
+    const baseFlashOpts = {
+      buildDir: inputs.buildDir,
+      address: inputs.address,
+      verify: inputs.verify,
+      reset: inputs.reset,
+      boardCfg: inputs.boardCfg,
+      firmware: inputs.fw.file,
+      eraseAll: inputs.eraseAll,
+      banks: inputs.banks
+    };
+    const basePlan = buildFlashPlan(baseFlashOpts);
+    const baseFp = fingerprintFlashPlan({
+      scriptText: basePlan.scriptText,
+      firmware: inputs.fw.file,
+      boardCfg: inputs.boardCfg,
+      openocdExe: inputs.openocd,
+      address: inputs.address,
+      verify: inputs.verify,
+      reset: inputs.reset,
+      eraseAll: inputs.eraseAll,
+      banks: inputs.banks,
+      powerOn: null,
+      linkMode: "multi"
+    });
+    let unverifiedPlan = false;
+    let unverified = "missing";
+    let refusal = "";
+    if (!gate.ok) {
+      unverifiedPlan = true;
+      unverified = gate.reason;
+      refusal = gate.message;
+    } else if (!gate.ack.plan) {
+      unverifiedPlan = true;
+      unverified = "legacy";
+      refusal = "the flash receipt lacks a plan fingerprint (legacy receipt) \u2014 ask the user to re-run Download in the MRVC extension once with the current build so the receipt records the verified plan";
+    } else {
+      const rec = gate.ack.plan;
+      const diff = diffPlanFingerprint(baseFp, rec).filter((f) => f !== "deviceId");
+      if (diff.length > 0) {
+        unverifiedPlan = true;
+        unverified = "mismatch";
+        const hints = [];
+        if (rec.powerOn) {
+          hints.push(
+            " The verified download used the power-off-reset rail flow (powerOn=" + rec.powerOn + "), which this tool does not replicate \u2014 ask the user to download via the extension, or run mrvc_power_off_reset separately."
+          );
+        }
+        if (diff.length === 1 && diff[0] === "script") {
+          hints.push(
+            " Only the flash script differs while every recorded field matches. Re-run Download in the MRVC extension and re-export the MCP server so both come from the same version."
+          );
+        }
+        const recForDesc = rec.deviceId ? { ...rec, deviceId: void 0 } : rec;
+        refusal = "the requested flash plan differs from the verified one (differing: " + diff.join(", ") + ") \u2014 recorded plan: " + describePlanFingerprint(recForDesc) + " [computed: " + describePlanFingerprint(baseFp) + "]. Re-run Download in the MRVC extension with the current parameters, or pass exactly the recorded parameters." + hints.join("");
+      }
+    }
+    if (unverifiedPlan && !forced) {
+      throw unverifiedFlashError(refusal, unverified, describeFlashPlanInputs(inputs), "mrvc_flash_all_wchlinks", {
+        forcePreservesBoundReceipt: batchHasBoundTarget,
+        ...batchHasBoundTarget ? { forcePreserveMode: "batch-bound" } : {}
+      });
+    }
+    const signal = currentCall.getStore();
+    if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+    const enumRes = await enumerateWchLinks(inputs.install, process.platform, signal);
+    if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+    if (enumRes.error && enumRes.devices.length === 0) {
+      throw new ToolError(`failed to enumerate WCH-Link probes: ${enumRes.error}`, {
+        reason: "enum-failed"
+      });
+    }
+    const devices = enumRes.devices;
+    const dapDevices = enumRes.dapDevices ?? [];
+    if (devices.length === 0) {
+      const dapHint = formatDapSwitchGuidance(dapDevices, "inline");
+      throw new ToolError(
+        `no RV-mode WCH-Link probe is connected${dapHint} \u2014 connect at least one WCH-Link and retry (or call mrvc_list_wchlinks)`,
+        {
+          reason: "no-link",
+          devices: [],
+          ...dapDevices.length ? {
+            dapDevices: dapDevices.map((d) => ({
+              deviceId: d.deviceId,
+              index: d.index,
+              label: d.label,
+              mode: "dap"
+            }))
+          } : {}
+        }
+      );
+    }
+    const isWin = process.platform === "win32";
+    let batchChipDb;
+    const getBatchChipDb = () => {
+      if (!batchChipDb) batchChipDb = scanChipDb(chipDbRoot(inputs.install.resourcesDir));
+      return batchChipDb;
+    };
+    let nativeChipId = 0;
+    let nativeClkSpeed = 1;
+    let nativeDbgMode = 0;
+    let nativeAddrNum = 0;
+    if (isWin && devices.some((d) => d.index >= 1)) {
+      const db = getBatchChipDb();
+      const control = db.available ? chipForTemplate(db, inputs.tpl.values) : void 0;
+      nativeChipId = control && control.id > 0 ? control.id : 0;
+      const clk = Number((inputs.tpl.values["CLKSpeed"] ?? "1").trim());
+      nativeClkSpeed = clk === 2 || clk === 3 ? clk : 1;
+      nativeDbgMode = (inputs.tpl.values["DebugInterfaceMode"] ?? "0").trim() === "1" ? 1 : 0;
+      const parsedAddr = /^0x/i.test(inputs.address) ? parseInt(inputs.address.slice(2), 16) : parseInt(inputs.address, 10);
+      nativeAddrNum = Number.isFinite(parsedAddr) ? parsedAddr : 0;
+    }
+    const results = [];
+    const succeededIds = /* @__PURE__ */ new Set();
+    let succeeded = 0;
+    let failed = 0;
+    let cancelledCount = 0;
+    let skipped = 0;
+    let cancelled = false;
+    for (const dev of devices) {
+      const baseEntry = {
+        deviceId: dev.deviceId,
+        linkIndex: dev.index,
+        label: dev.label,
+        serialPort: dev.serialPort ?? null
+      };
+      if (cancelled || (signal == null ? void 0 : signal.aborted)) {
+        cancelled = true;
+        skipped++;
+        results.push({ ...baseEntry, status: "skipped", ok: false, error: CANCELLED_MESSAGE });
+        continue;
+      }
+      const lock = tryAcquireLinkLock({ owner: "mcp:mrvc_flash_all_wchlinks", deviceId: dev.deviceId, projectRoot: root });
+      if (!lock.acquired) {
+        const holder = lock.owner ? ` (${lock.owner}${lock.pid ? `, pid ${lock.pid}` : ""})` : "";
+        const errMsg = lock.reason === "held" ? `another WCH-Link operation is already in progress on this probe${holder} (lock: ${lock.lockPath})` : `cannot acquire WCH-Link lock (${lock.lockPath}): ${lock.error ?? lock.reason}`;
+        failed++;
+        results.push({ ...baseEntry, status: "failed", ok: false, error: errMsg });
+        continue;
+      }
+      try {
+        const posixSer = resolvePosixAdapterSerial(dev, devices.length);
+        if (!posixSer.ok) {
+          failed++;
+          results.push({
+            ...baseEntry,
+            status: "failed",
+            ok: false,
+            transport: "openocd",
+            error: posixSer.message
+          });
+          continue;
+        }
+        if (isWin && dev.index >= 1) {
+          if (nativeChipId <= 0) {
+            failed++;
+            results.push({
+              ...baseEntry,
+              status: "failed",
+              ok: false,
+              transport: "native-dll",
+              error: `cannot flash via native WCH-Link DLL (index ${dev.index}): target chip in .template is not recognized in the MRS chip database`
+            });
+            continue;
+          }
+          const nativeRes = await runWlinkFlash(inputs.install, {
+            chipId: nativeChipId,
+            clkSpeed: nativeClkSpeed,
+            dbgMode: nativeDbgMode,
+            address: nativeAddrNum,
+            firmwarePath: inputs.fw.file,
+            erase: inputs.eraseAll,
+            program: true,
+            verify: inputs.verify,
+            reset: inputs.reset,
+            sdiPrint: false,
+            flashType: inputs.tpl.values["Flash Type"],
+            linkIndex: dev.index,
+            expectedDeviceName: dev.deviceName,
+            wchLinkDll: resolveWchLinkDll(inputs.install) ?? void 0,
+            signal
+          });
+          if (nativeRes.cancelled || (signal == null ? void 0 : signal.aborted)) {
+            cancelled = true;
+            cancelledCount++;
+            results.push({
+              ...baseEntry,
+              status: "cancelled",
+              ok: false,
+              transport: "native-dll",
+              error: CANCELLED_MESSAGE
+            });
+            continue;
+          }
+          if (nativeRes.ok) {
+            succeeded++;
+            succeededIds.add(dev.deviceId);
+          } else {
+            failed++;
+          }
+          results.push({
+            ...baseEntry,
+            status: nativeRes.ok ? "ok" : "failed",
+            ok: nativeRes.ok,
+            exitCode: nativeRes.ok ? 0 : nativeRes.code ?? 1,
+            timedOut: nativeRes.timedOut === true,
+            transport: "native-dll",
+            outputTail: nativeRes.ok ? "McuCompilerDll flash succeeded" : nativeRes.error ?? `native flash failed (code ${nativeRes.code ?? "?"})`
+          });
+        } else {
+          const skipPosixMultiDll = !isWin && devices.length >= 2;
+          if (!skipPosixMultiDll && fs26.existsSync(wchlinkFirmwareCfgPath(inputs.install))) {
+            const db = getBatchChipDb();
+            if (db.available) {
+              const mismatch = await guardLinkedChip(db, inputs.tpl.values, async () => {
+                try {
+                  const r = await runWlinkOp(inputs.install, "queryMcuId", {
+                    chipId: 0,
+                    clkSpeed: 1,
+                    dbgMode: 0,
+                    linkIndex: dev.index,
+                    signal
+                  });
+                  return { result: r.result, initState: r.initState };
+                } catch {
+                  return {};
+                }
+              });
+              if (signal == null ? void 0 : signal.aborted) {
+                cancelled = true;
+                skipped++;
+                results.push({
+                  ...baseEntry,
+                  status: "skipped",
+                  ok: false,
+                  transport: "openocd",
+                  error: CANCELLED_MESSAGE
+                });
+                continue;
+              }
+              if (mismatch) {
+                failed++;
+                results.push({
+                  ...baseEntry,
+                  status: "failed",
+                  ok: false,
+                  transport: "openocd",
+                  error: `target chip mismatch: connected chip is ${mismatch.connected}, expected ${mismatch.expected}`
+                });
+                continue;
+              }
+            }
+          }
+          const devTag = freshFlashScriptTag();
+          const devScriptPath = path27.join(inputs.buildDir, `mrvc_flash.${devTag}.cfg`);
+          try {
+            const devPlan = prepareFlash({
+              ...baseFlashOpts,
+              adapterSerial: posixSer.adapterSerial,
+              scriptTag: devTag
+            });
+            const run = await runProcess(inputs.openocd, devPlan.args, root, [], 3e5, 192 * 1024);
+            const devOk = run.exitCode === 0 && !run.timedOut;
+            if (devOk) {
+              succeeded++;
+              succeededIds.add(dev.deviceId);
+            } else {
+              failed++;
+            }
+            results.push({
+              ...baseEntry,
+              status: devOk ? "ok" : "failed",
+              ok: devOk,
+              exitCode: run.exitCode,
+              timedOut: run.timedOut,
+              transport: "openocd",
+              outputTail: run.tail,
+              outputTruncated: run.truncated
+            });
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            if (msg === CANCELLED_MESSAGE || (signal == null ? void 0 : signal.aborted)) {
+              cancelled = true;
+              cancelledCount++;
+              results.push({
+                ...baseEntry,
+                status: "cancelled",
+                ok: false,
+                transport: "openocd",
+                error: CANCELLED_MESSAGE
+              });
+            } else {
+              failed++;
+              results.push({
+                ...baseEntry,
+                status: "failed",
+                ok: false,
+                transport: "openocd",
+                error: msg
+              });
+            }
+          } finally {
+            if (devScriptPath) cleanupFlashScript(devScriptPath);
+          }
+        }
+      } finally {
+        lock.handle.release();
+      }
+    }
+    const allOk = failed === 0 && skipped === 0 && cancelledCount === 0 && succeeded === devices.length;
+    const dapSummary = dapDevices.map((d) => ({
+      deviceId: d.deviceId,
+      index: d.index,
+      label: d.label,
+      mode: "dap"
+    }));
+    const out = {
+      ok: allOk,
+      total: devices.length,
+      succeeded,
+      failed,
+      cancelledCount,
+      skipped,
+      dapSkipped: dapDevices.length,
+      cancelled,
+      firmware: inputs.fw.file,
+      address: inputs.address,
+      boardCfg: inputs.boardCfg,
+      verifiedBy: !unverifiedPlan && gate.ok ? gate.ack.time : "",
+      results,
+      ...dapSummary.length ? { dapDevices: dapSummary } : {}
+    };
+    if (inputs.fw.note) out["note"] = inputs.fw.note;
+    if (dapDevices.length > 0) {
+      const dapNote = formatDapSwitchGuidance(dapDevices, "batch-skipped");
+      out["note"] = out["note"] ? `${String(out["note"])} ${dapNote}` : dapNote;
+    }
+    if (forced && unverifiedPlan) {
+      out["forced"] = true;
+      const existingBinding = batchBinding;
+      const receiptBoundDeviceId = batchReceiptBoundDeviceId;
+      const hasBoundTarget = Boolean(existingBinding || receiptBoundDeviceId);
+      let shouldWriteReceipt = false;
+      let ackDeviceId;
+      if (succeeded > 0) {
+        if (!hasBoundTarget) {
+          if (!cancelled && succeeded === devices.length) {
+            shouldWriteReceipt = true;
+            ackDeviceId = void 0;
+          }
+        } else if (devices.length === 1 && succeeded === 1) {
+          const decision = resolveReceiptPolicy({
+            targetDevice: devices[0],
+            boundBinding: existingBinding,
+            boundDeviceId: receiptBoundDeviceId,
+            allowUnboundFallback: true
+          });
+          shouldWriteReceipt = decision.write;
+          ackDeviceId = decision.deviceId;
+        } else {
+          const boundDev = devices.find(
+            (d) => succeededIds.has(d.deviceId) && (existingBinding ? matchesWchLinkBinding(d, existingBinding) : Boolean(receiptBoundDeviceId && matchesDeviceId(d, receiptBoundDeviceId)))
+          );
+          if (boundDev) {
+            shouldWriteReceipt = true;
+            ackDeviceId = boundDev.deviceId;
+          }
+        }
+      }
+      const receiptFp = ackDeviceId ? fingerprintFlashPlan({
+        scriptText: basePlan.scriptText,
+        firmware: inputs.fw.file,
+        boardCfg: inputs.boardCfg,
+        openocdExe: inputs.openocd,
+        address: inputs.address,
+        verify: inputs.verify,
+        reset: inputs.reset,
+        eraseAll: inputs.eraseAll,
+        banks: inputs.banks,
+        powerOn: null,
+        deviceId: ackDeviceId,
+        linkMode: "multi"
+      }) : baseFp;
+      const written = shouldWriteReceipt && writeFlashAck(root, receiptFp) !== null;
+      out["receiptWritten"] = written;
+      if (succeeded > 0 && hasBoundTarget && !shouldWriteReceipt) {
+        const preservedMsg = existingBinding ? "existing project binding receipt was preserved \u2014 forced batch flash without the bound probe succeeding did not overwrite it" : "existing deviceId-bound receipt was preserved \u2014 forced batch flash without the bound probe succeeding did not overwrite it";
+        out["note"] = out["note"] ? `${String(out["note"])} ${preservedMsg}` : preservedMsg;
+      } else if (shouldWriteReceipt && !written) {
+        out["note"] = (out["note"] ? String(out["note"]) + " " : "") + "the verification receipt could not be written (.vscode/mrvc not writable or its .gitignore could not be confirmed) \u2014 the next silent flash will ask again";
+      }
+    }
+    if (!allOk) {
+      out["hint"] = cancelled ? "batch flash was cancelled before all WCH-Link probes finished \u2014 inspect results[] to see which probes completed" : "one or more WCH-Link probes failed during batch flash \u2014 inspect results[] for per-probe errors and outputTail";
+    }
+    return out;
+  },
   async mrvc_power_off_reset(args) {
+    assertNoMultiDeviceArgConflict(args);
     const root = toolRoot(args);
     const cp2 = requireCproject(root);
     const pGate = checkPowerAck(root);
@@ -14337,85 +17609,145 @@ var handlers = {
     const pAck = pGate.ack;
     const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
     if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
-    const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path25.resolve(args["openocdPath"].trim()) : install.openocdExe;
-    if (!fs24.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
+    const openocd = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path27.resolve(args["openocdPath"].trim()) : install.openocdExe;
+    if (!fs26.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
     const boardCfg = selectBoardCfgHeadless(install, root, cp2, typeof args["openocdCfg"] === "string" ? args["openocdCfg"] : void 0);
-    if (!fs24.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
+    if (!fs26.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
     const voltageRaw = args["voltage"];
     let voltage;
     if (voltageRaw === void 0 || voltageRaw === null) voltage = "3v3";
     else if (voltageRaw === "3v3" || voltageRaw === "5v") voltage = voltageRaw;
     else throw new ToolError(`voltage must be exactly "3v3" or "5v" (got ${JSON.stringify(voltageRaw)})`);
     const delayMs = clampPowerOffDelay(typeof args["delayMs"] === "number" ? args["delayMs"] : 100);
-    const reqFp = fingerprintPowerPlan({ voltage, delayMs, boardCfg, openocdExe: openocd });
-    if (!samePowerFingerprint(reqFp, pAck.plan)) {
+    const target = await resolveMcpWchLink(install, args, root, {
+      hasPlan: true,
+      deviceId: pAck.plan.deviceId,
+      linkMode: pAck.plan.linkMode
+    });
+    const powerBinding = readWchLinkBinding(root);
+    if (args["multiDevice"] === false && pAck.plan.deviceId && !samePhysicalDeviceId(pAck.plan.deviceId, target.device, target.deviceId, powerBinding)) {
+      const mismatchDetail = target.deviceId ? " \u2014 the currently attached probe does not match the bound receipt" : "";
       throw new ToolError(
-        "the requested power plan differs from the verified one \u2014 recorded plan: " + describePowerFingerprint(pAck.plan) + ". Ask the user to run Power-Off Reset in the MRVC extension with the desired parameters first."
+        `the verified power receipt is bound to WCH-Link "${pAck.plan.deviceId}", which cannot be satisfied in legacy single-link mode (multiDevice: false)${mismatchDetail}; deviceId cannot be passed together with multiDevice: false \u2014 drop multiDevice: false and pass deviceId: "${pAck.plan.deviceId}" (only if that verified probe is attached), or re-run Power-Off Reset in the MRVC extension in legacy mode`,
+        { reason: "device-bound-receipt", receiptDeviceId: pAck.plan.deviceId }
       );
     }
-    let fw;
-    try {
-      fw = await checkWCHLinkFirmware(install);
-    } catch {
-      fw = void 0;
+    const matchedPowerDevId = !pAck.plan.deviceId ? void 0 : samePhysicalDeviceId(pAck.plan.deviceId, target.device, target.deviceId, powerBinding) ? pAck.plan.deviceId : target.deviceId;
+    const reqFp = fingerprintPowerPlan({
+      voltage,
+      delayMs,
+      boardCfg,
+      openocdExe: openocd,
+      deviceId: matchedPowerDevId
+    });
+    if (!samePowerFingerprint(reqFp, pAck.plan)) {
+      const legacyPowerRec = args["multiDevice"] === false && pAck.plan.deviceId ? { ...pAck.plan, deviceId: void 0 } : pAck.plan;
+      const legacyPowerNote = args["multiDevice"] === false && pAck.plan.deviceId ? " Note: deviceId cannot be passed together with multiDevice: false \u2014 align the differing fields while keeping multiDevice: false without deviceId, or drop multiDevice: false first." : "";
+      throw new ToolError(
+        "the requested power plan differs from the verified one \u2014 recorded plan: " + describePowerFingerprint(legacyPowerRec) + ". Ask the user to run Power-Off Reset in the MRVC extension with the desired parameters first." + legacyPowerNote
+      );
     }
-    if (fw && fw.linkId !== void 0 && linkSupportsPowerOutput(fw.linkId) === false) {
-      throw new ToolError(`${fw.linkName ?? "WCH-Link"} cannot switch the target power rail \u2014 only WCH-LinkE / DAPLink / LinkW can`);
-    }
-    const buildDir = path25.join(root, cp2.configName);
-    let offAttempted = false;
-    let offRestored = false;
-    const restoreOff = async () => {
-      if (offRestored) return false;
-      offRestored = true;
-      return bestEffortPowerOn({ openocd, boardCfg, voltage, root, buildDir, logBase: "mrvc_power_on" });
-    };
-    try {
-      for (const state of ["off", "on"]) {
-        if (state === "off") offAttempted = true;
-        let done = false;
-        for (let attempt = 0; attempt < 3 && !done; attempt++) {
-          const logPath = freshLogPath(root, buildDir, state === "off" ? "mrvc_power_off" : "mrvc_power_on", attempt);
-          const passArgs = preparePowerPass({ boardCfg, voltage, state, logPath });
-          const run = await runProcess(openocd, passArgs, root, [], 6e4, 64 * 1024);
-          const logText = fs24.existsSync(logPath) ? fs24.readFileSync(logPath, "utf-8") : "";
-          const verdict = powerPassVerdict(state, run.exitCode ?? void 0, logText, attempt);
-          if (verdict.action === "done") {
-            done = true;
-          } else if (verdict.action === "fail") {
+    await withMcpDeviceLock("mrvc_power_off_reset", target, root, async () => {
+      var _a;
+      const signal = currentCall.getStore();
+      if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      const skipPosixMultiDll = process.platform !== "win32" && target.multi && target.deviceCount >= 2;
+      let fw;
+      if (!skipPosixMultiDll) {
+        try {
+          fw = await checkWCHLinkFirmware(install, void 0, process.platform, target.linkIndex, signal);
+        } catch {
+          fw = void 0;
+        }
+      }
+      if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      if (fw && fw.linkId !== void 0 && linkSupportsPowerOutput(fw.linkId) === false) {
+        throw new ToolError(`${fw.linkName ?? "WCH-Link"} cannot switch the target power rail \u2014 only WCH-LinkE / DAPLink / LinkW can`);
+      }
+      const buildDir = path27.join(root, cp2.configName);
+      let offAttempted = false;
+      let offRestored = false;
+      const restoreOff = async () => {
+        if (offRestored) return false;
+        offRestored = true;
+        return bestEffortPowerOn({ install, openocd, boardCfg, voltage, root, buildDir, logBase: "mrvc_power_on", target });
+      };
+      try {
+        for (const state of ["off", "on"]) {
+          if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+          if (state === "off") offAttempted = true;
+          if (target.useNativeDll && target.linkIndex !== void 0) {
+            const pRes = await runWlinkPower(install, {
+              voltage,
+              state,
+              linkIndex: target.linkIndex,
+              expectedDeviceName: (_a = target.device) == null ? void 0 : _a.deviceName,
+              wchLinkDll: resolveWchLinkDll(install) ?? void 0,
+              signal
+            });
+            if (pRes.cancelled || (signal == null ? void 0 : signal.aborted)) throw new ToolError(CANCELLED_MESSAGE);
+            if (!pRes.ok) {
+              const restored = state === "off" ? await restoreOff() : false;
+              throw new ToolError(
+                `native power ${state} pass failed (${pRes.error ?? String(pRes.code ?? "?")})` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
+              );
+            }
+            if (state === "off") await new Promise((r) => setTimeout(r, delayMs));
+            continue;
+          }
+          let done = false;
+          const powerLogTag = target.multi ? freshFlashScriptTag() : void 0;
+          for (let attempt = 0; attempt < 3 && !done; attempt++) {
+            const logPath = freshLogPath(root, buildDir, state === "off" ? "mrvc_power_off" : "mrvc_power_on", attempt, powerLogTag);
+            const passArgs = preparePowerPass({ boardCfg, voltage, state, logPath, adapterSerial: target.adapterSerial });
+            let run;
+            let logText = "";
+            try {
+              run = await runProcess(openocd, passArgs, root, [], 6e4, 64 * 1024);
+              logText = fs26.existsSync(logPath) ? fs26.readFileSync(logPath, "utf-8") : "";
+            } finally {
+              if (powerLogTag) cleanupFlashScript(logPath);
+            }
+            const verdict = powerPassVerdict(state, run.exitCode ?? void 0, logText, attempt);
+            if (verdict.action === "done") {
+              done = true;
+            } else if (verdict.action === "fail") {
+              const restored = state === "off" ? await restoreOff() : false;
+              const dapDiag = !target.multi ? await bestEffortDapOnlyHint(install, signal) : null;
+              throw new ToolError(
+                `power ${state} pass failed (exit ${run.exitCode}) \u2014 tail: ${run.tail.slice(-400)}` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "") + (dapDiag ? ` \u2014 ${dapDiag.hint}` : ""),
+                dapDiag ? { dapDevices: dapDiag.dapDevices } : void 0
+              );
+            }
+            if (!done) await new Promise((r) => setTimeout(r, 500));
+          }
+          if (!done) {
             const restored = state === "off" ? await restoreOff() : false;
             throw new ToolError(
-              `power ${state} pass failed (exit ${run.exitCode}) \u2014 tail: ${run.tail.slice(-400)}` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
+              `power ${state} pass failed after retries` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
             );
           }
-          if (!done) await new Promise((r) => setTimeout(r, 500));
+          if (state === "off") await new Promise((r) => setTimeout(r, delayMs));
         }
-        if (!done) {
-          const restored = state === "off" ? await restoreOff() : false;
-          throw new ToolError(
-            `power ${state} pass failed after retries` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
-          );
-        }
-        if (state === "off") await new Promise((r) => setTimeout(r, delayMs));
+      } catch (e) {
+        throw await restoreAfterPowerThrow(e, offAttempted, restoreOff);
       }
-    } catch (e) {
-      if (offAttempted && !offRestored) {
-        try {
-          await restoreOff();
-        } catch {
-        }
-      }
-      throw e;
-    }
-    return {
+    });
+    const res = {
       ok: true,
       voltage,
       delayMs,
       verifiedBy: pAck.time,
-      note: "rail sequence off\u2192delay\u2192on completed (marker-verified)"
+      note: target.useNativeDll ? "rail sequence off\u2192delay\u2192on completed (native McuCompilerDll)" : "rail sequence off\u2192delay\u2192on completed (marker-verified)"
     };
+    if (target.multi) {
+      res["deviceId"] = target.deviceId;
+      res["linkIndex"] = target.linkIndex;
+    }
+    return res;
   },
   async mrvc_set_power_output(args) {
+    assertNoMultiDeviceArgConflict(args);
     const root = toolRoot(args);
     const cp2 = requireCproject(root);
     const pGate = checkPowerAck(root);
@@ -14430,85 +17762,159 @@ var handlers = {
         `the verified Power-Off Reset receipt was recorded at ${pAck.plan.voltage} \u2014 switching to ${rail} needs the user to run Power-Off Reset in the MRVC extension at ${rail} once first (each rail is anchored to its own manual verification)`
       );
     }
-    const openocdArg = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path25.resolve(args["openocdPath"].trim()) : install.openocdExe;
-    if (foldPathOnPlatform(path25.resolve(openocdArg)) !== foldPathOnPlatform(path25.resolve(pAck.plan.openocdExe))) {
-      throw new ToolError("the openocd binary differs from the verified one \u2014 recorded: " + describePowerFingerprint(pAck.plan));
+    const target = await resolveMcpWchLink(install, args, root, {
+      hasPlan: true,
+      deviceId: pAck.plan.deviceId,
+      linkMode: pAck.plan.linkMode
+    });
+    const railBinding = readWchLinkBinding(root);
+    if (args["multiDevice"] === false && pAck.plan.deviceId && !samePhysicalDeviceId(pAck.plan.deviceId, target.device, target.deviceId, railBinding)) {
+      const mismatchDetail = target.deviceId ? " \u2014 the currently attached probe does not match the bound receipt" : "";
+      throw new ToolError(
+        `the verified power receipt is bound to WCH-Link "${pAck.plan.deviceId}", which cannot be satisfied in legacy single-link mode (multiDevice: false)${mismatchDetail}; deviceId cannot be passed together with multiDevice: false \u2014 drop multiDevice: false and pass deviceId: "${pAck.plan.deviceId}" (only if that verified probe is attached), or re-run Power-Off Reset in the MRVC extension in legacy mode`,
+        { reason: "device-bound-receipt", receiptDeviceId: pAck.plan.deviceId }
+      );
+    }
+    const legacyRailRec = args["multiDevice"] === false && pAck.plan.deviceId ? { ...pAck.plan, deviceId: void 0 } : pAck.plan;
+    const legacyRailNote = args["multiDevice"] === false && pAck.plan.deviceId ? " Note: deviceId cannot be passed together with multiDevice: false \u2014 align the differing fields while keeping multiDevice: false without deviceId, or drop multiDevice: false first." : "";
+    const openocdArg = typeof args["openocdPath"] === "string" && args["openocdPath"].trim() ? path27.resolve(args["openocdPath"].trim()) : install.openocdExe;
+    if (foldPathOnPlatform(path27.resolve(openocdArg)) !== foldPathOnPlatform(path27.resolve(pAck.plan.openocdExe))) {
+      throw new ToolError("the openocd binary differs from the verified one \u2014 recorded: " + describePowerFingerprint(legacyRailRec) + legacyRailNote);
     }
     const openocd = openocdArg;
-    if (!fs24.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
+    if (!fs26.existsSync(openocd)) throw new ToolError(`openocd not found: ${openocd}`);
     const boardCfg = selectBoardCfgHeadless(install, root, cp2, typeof args["openocdCfg"] === "string" ? args["openocdCfg"] : void 0);
-    if (!fs24.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
-    const reqFp = fingerprintPowerPlan({ voltage: rail, delayMs: pAck.plan.delayMs, boardCfg, openocdExe: openocd });
+    if (!fs26.existsSync(boardCfg)) throw new ToolError(`board cfg not found: ${boardCfg}`);
+    const matchedRailDevId = !pAck.plan.deviceId ? void 0 : samePhysicalDeviceId(pAck.plan.deviceId, target.device, target.deviceId, railBinding) ? pAck.plan.deviceId : target.deviceId;
+    const reqFp = fingerprintPowerPlan({
+      voltage: rail,
+      delayMs: pAck.plan.delayMs,
+      boardCfg,
+      openocdExe: openocd,
+      deviceId: matchedRailDevId
+    });
     if (!samePowerFingerprint(reqFp, pAck.plan)) {
-      throw new ToolError("the power plan differs from the verified one \u2014 recorded: " + describePowerFingerprint(pAck.plan));
+      throw new ToolError("the power plan differs from the verified one \u2014 recorded: " + describePowerFingerprint(legacyRailRec) + legacyRailNote);
     }
     const delayMs = clampPowerOffDelay(typeof args["delayMs"] === "number" ? args["delayMs"] : 100);
-    let fw;
-    try {
-      fw = await checkWCHLinkFirmware(install);
-    } catch {
-      fw = void 0;
-    }
-    if (fw && fw.linkId !== void 0 && linkSupportsPowerOutput(fw.linkId) === false) {
-      throw new ToolError(`${fw.linkName ?? "WCH-Link"} cannot switch the target power rail \u2014 only WCH-LinkE / DAPLink / LinkW can`);
-    }
-    const buildDir = path25.join(root, cp2.configName);
-    let offAttempted = false;
-    let offRestored = false;
-    const restoreOff = async () => {
-      if (offRestored) return false;
-      offRestored = true;
-      return bestEffortPowerOn({ openocd, boardCfg, voltage: rail, root, buildDir, logBase: "mrvc_rail_on" });
-    };
-    try {
-      for (const state of ["off", "on"]) {
-        if (state === "off") offAttempted = true;
-        let done = false;
-        for (let attempt = 0; attempt < 3 && !done; attempt++) {
-          const logPath = freshLogPath(root, buildDir, state === "off" ? "mrvc_rail_off" : "mrvc_rail_on", attempt);
-          const passArgs = preparePowerPass({ boardCfg, voltage: rail, state, logPath });
-          const run = await runProcess(openocd, passArgs, root, [], 6e4, 64 * 1024);
-          const logText = fs24.existsSync(logPath) ? fs24.readFileSync(logPath, "utf-8") : "";
-          const verdict = powerPassVerdict(state, run.exitCode ?? void 0, logText, attempt);
-          if (verdict.action === "done") {
-            done = true;
-          } else if (verdict.action === "fail") {
+    await withMcpDeviceLock("mrvc_set_power_output", target, root, async () => {
+      var _a;
+      const signal = currentCall.getStore();
+      if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      const skipPosixMultiDll = process.platform !== "win32" && target.multi && target.deviceCount >= 2;
+      let fw;
+      if (!skipPosixMultiDll) {
+        try {
+          fw = await checkWCHLinkFirmware(install, void 0, process.platform, target.linkIndex, signal);
+        } catch {
+          fw = void 0;
+        }
+      }
+      if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      if (fw && fw.linkId !== void 0 && linkSupportsPowerOutput(fw.linkId) === false) {
+        throw new ToolError(`${fw.linkName ?? "WCH-Link"} cannot switch the target power rail \u2014 only WCH-LinkE / DAPLink / LinkW can`);
+      }
+      const buildDir = path27.join(root, cp2.configName);
+      let offAttempted = false;
+      let offRestored = false;
+      const restoreOff = async () => {
+        if (offRestored) return false;
+        offRestored = true;
+        return bestEffortPowerOn({ install, openocd, boardCfg, voltage: rail, root, buildDir, logBase: "mrvc_rail_on", target });
+      };
+      try {
+        for (const state of ["off", "on"]) {
+          if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+          if (state === "off") offAttempted = true;
+          if (target.useNativeDll && target.linkIndex !== void 0) {
+            const pRes = await runWlinkPower(install, {
+              voltage: rail,
+              state,
+              linkIndex: target.linkIndex,
+              expectedDeviceName: (_a = target.device) == null ? void 0 : _a.deviceName,
+              wchLinkDll: resolveWchLinkDll(install) ?? void 0,
+              signal
+            });
+            if (pRes.cancelled || (signal == null ? void 0 : signal.aborted)) throw new ToolError(CANCELLED_MESSAGE);
+            if (!pRes.ok) {
+              const restored = state === "off" ? await restoreOff() : false;
+              throw new ToolError(
+                `native power ${state} pass failed (${pRes.error ?? String(pRes.code ?? "?")})` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
+              );
+            }
+            if (state === "off") await new Promise((r) => setTimeout(r, delayMs));
+            continue;
+          }
+          let done = false;
+          const railLogTag = target.multi ? freshFlashScriptTag() : void 0;
+          for (let attempt = 0; attempt < 3 && !done; attempt++) {
+            const logPath = freshLogPath(root, buildDir, state === "off" ? "mrvc_rail_off" : "mrvc_rail_on", attempt, railLogTag);
+            const passArgs = preparePowerPass({ boardCfg, voltage: rail, state, logPath, adapterSerial: target.adapterSerial });
+            let run;
+            let logText = "";
+            try {
+              run = await runProcess(openocd, passArgs, root, [], 6e4, 64 * 1024);
+              logText = fs26.existsSync(logPath) ? fs26.readFileSync(logPath, "utf-8") : "";
+            } finally {
+              if (railLogTag) cleanupFlashScript(logPath);
+            }
+            const verdict = powerPassVerdict(state, run.exitCode ?? void 0, logText, attempt);
+            if (verdict.action === "done") {
+              done = true;
+            } else if (verdict.action === "fail") {
+              const restored = state === "off" ? await restoreOff() : false;
+              const dapDiag = !target.multi ? await bestEffortDapOnlyHint(install, signal) : null;
+              throw new ToolError(
+                `power ${state} pass failed (exit ${run.exitCode}) \u2014 tail: ${run.tail.slice(-400)}` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "") + (dapDiag ? ` \u2014 ${dapDiag.hint}` : ""),
+                dapDiag ? { dapDevices: dapDiag.dapDevices } : void 0
+              );
+            }
+            if (!done) await new Promise((r) => setTimeout(r, 500));
+          }
+          if (!done) {
             const restored = state === "off" ? await restoreOff() : false;
             throw new ToolError(
-              `power ${state} pass failed (exit ${run.exitCode}) \u2014 tail: ${run.tail.slice(-400)}` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
+              `power ${state} pass failed after retries` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
             );
           }
-          if (!done) await new Promise((r) => setTimeout(r, 500));
+          if (state === "off") await new Promise((r) => setTimeout(r, delayMs));
         }
-        if (!done) {
-          const restored = state === "off" ? await restoreOff() : false;
-          throw new ToolError(
-            `power ${state} pass failed after retries` + (state === "off" ? restored ? " \u2014 an ON restore was executed; verify the target is powered" : " \u2014 the ON restore also failed; the target may remain unpowered" : "")
-          );
-        }
-        if (state === "off") await new Promise((r) => setTimeout(r, delayMs));
+      } catch (e) {
+        throw await restoreAfterPowerThrow(e, offAttempted, restoreOff);
       }
-    } catch (e) {
-      if (offAttempted && !offRestored) {
-        try {
-          await restoreOff();
-        } catch {
-        }
-      }
-      throw e;
-    }
-    return {
+    });
+    const res = {
       ok: true,
       rail,
       delayMs,
       verifiedBy: pAck.time,
-      note: "rail applied off\u2192delay\u2192on at the requested voltage (marker-verified); no MCP-side latch \u2014 mrvc_flash follows its own verified plan"
+      note: target.useNativeDll ? "rail applied off\u2192delay\u2192on at the requested voltage (native McuCompilerDll); no MCP-side latch \u2014 mrvc_flash follows its own verified plan" : "rail applied off\u2192delay\u2192on at the requested voltage (marker-verified); no MCP-side latch \u2014 mrvc_flash follows its own verified plan"
     };
+    if (target.multi) {
+      res["deviceId"] = target.deviceId;
+      res["linkIndex"] = target.linkIndex;
+    }
+    return res;
   },
   async mrvc_check_wchlink_firmware(args) {
+    var _a;
+    assertNoMultiDeviceArgConflict(args);
     const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
     if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
-    const fw = await checkWCHLinkFirmware(install);
+    const optRoot = typeof args["root"] === "string" && args["root"].trim() ? path27.resolve(args["root"].trim()) : void 0;
+    const target = await resolveMcpWchLink(install, args, optRoot, void 0, false);
+    if (target.multi && process.platform !== "win32" && target.deviceCount >= 2) {
+      throw new ToolError(
+        `on ${process.platform}, WCH libmcuupdate does not support selecting among multiple attached WCH-Links \u2014 leave only one WCH-Link connected for firmware checks`,
+        { reason: "posix-multi-dll-unsupported", deviceCount: target.deviceCount }
+      );
+    }
+    const fw = await withMcpDeviceLock("mrvc_check_wchlink_firmware", target, optRoot, () => {
+      const signal = currentCall.getStore();
+      if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      return checkWCHLinkFirmware(install, void 0, process.platform, target.linkIndex, signal);
+    });
+    if ((_a = currentCall.getStore()) == null ? void 0 : _a.aborted) throw new ToolError(CANCELLED_MESSAGE);
     const response = {
       ok: fw.state !== "error",
       state: fw.state,
@@ -14517,13 +17923,73 @@ var handlers = {
       currentVersion: fw.currentVersion !== void 0 ? formatLinkVersion(fw.currentVersion) : null,
       expectedVersion: fw.expectedVersion !== void 0 ? formatLinkVersion(fw.expectedVersion) : null
     };
+    if (target.multi) {
+      response["deviceId"] = target.deviceId;
+      response["linkIndex"] = target.linkIndex;
+    }
     if (fw.error) response["error"] = fw.error;
     if (fw.state === "upgrade-needed") {
       response["guidance"] = `the link firmware ${formatLinkVersion(fw.currentVersion)} is older than the install expects (${formatLinkVersion(fw.expectedVersion)}) \u2014 update it with WCH-LinkUtility before downloading; MRVC never flashes the link firmware itself`;
     } else if (fw.state === "no-link") {
-      response["note"] = "no WCH-Link attached \u2014 attach one and retry";
+      const dapDiag = !target.multi ? await bestEffortDapOnlyHint(install, currentCall.getStore()) : null;
+      if (dapDiag) {
+        response["dapDevices"] = dapDiag.dapDevices;
+        response["note"] = dapDiag.hint;
+      } else {
+        response["note"] = "no WCH-Link attached \u2014 attach one and retry";
+      }
     }
     return response;
+  },
+  async mrvc_list_wchlinks(args) {
+    const install = resolveInstall(typeof args["mrsInstallPath"] === "string" ? String(args["mrsInstallPath"]) : void 0);
+    if (!install) throw new ToolError("no valid MRS install found (see mrvc_get_install_info)");
+    if (!isMultiLinkEffective(true, install).enabled) {
+      return {
+        ok: false,
+        multiLinkSupported: false,
+        installKind: install.kind,
+        reason: "requires-ide",
+        message: "Multi-WCH-Link support requires a full MounRiver Studio IDE installation (standalone toolchain packages only support default single-link mode).",
+        count: 0,
+        devices: [],
+        projectBinding: null
+      };
+    }
+    const signal = currentCall.getStore();
+    if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+    const enumRes = await enumerateWchLinks(install, process.platform, signal);
+    if (signal == null ? void 0 : signal.aborted) throw new ToolError(CANCELLED_MESSAGE);
+    const optRoot = typeof args["root"] === "string" && args["root"].trim() ? path27.resolve(args["root"].trim()) : void 0;
+    const projectBinding = optRoot ? readWchLinkBinding(optRoot) : null;
+    if (enumRes.error && enumRes.devices.length === 0) {
+      return {
+        ok: false,
+        multiLinkSupported: true,
+        installKind: install.kind,
+        platform: process.platform,
+        error: enumRes.error,
+        count: 0,
+        devices: [],
+        projectBinding
+      };
+    }
+    const dapDevices = enumRes.dapDevices ?? [];
+    const listOut = {
+      ok: true,
+      multiLinkSupported: true,
+      installKind: install.kind,
+      platform: process.platform,
+      count: enumRes.devices.length,
+      devices: enumRes.devices,
+      dapCount: dapDevices.length,
+      dapDevices,
+      projectBinding
+    };
+    if (dapDevices.length > 0) {
+      listOut["hint"] = formatDapSwitchGuidance(dapDevices, "list", enumRes.devices.length > 0);
+    }
+    return listOut;
   },
   async mrvc_list_project_templates(args) {
     var _a;
@@ -14601,7 +18067,7 @@ var handlers = {
     const template = matchProjectTemplate(catalog, templateKeyArg(args, "series"), templateKeyArg(args, "rtos"), templateKeyArg(args, "chip"));
     let created;
     try {
-      created = createProjectFromTemplate(template, { projectName: name, parentDir: path25.resolve(parentRaw), artifactType });
+      created = createProjectFromTemplate(template, { projectName: name, parentDir: path27.resolve(parentRaw), artifactType });
     } catch (e) {
       throw new ToolError(e instanceof Error ? e.message : String(e));
     }
@@ -14621,7 +18087,7 @@ function isAbsoluteParentDir(p) {
   if (process.platform === "win32") {
     return /^[A-Za-z]:[\\/]/.test(p) || /^\\\\[^\\/]+[\\/][^\\/]+/.test(p) || /^\/\/[^\\/]+[\\/][^\\/]+/.test(p);
   }
-  return path25.isAbsolute(p);
+  return path27.isAbsolute(p);
 }
 function toolErrorBody(e) {
   const message = e instanceof Error ? e.message : String(e);
@@ -14653,43 +18119,62 @@ async function callTool(name, args, options) {
   try {
     const cancelledEarly = cancelledIfAsked();
     if (cancelledEarly) return cancelledEarly;
+    const safeArgs = args ?? {};
+    const optRoot = typeof safeArgs["root"] === "string" && safeArgs["root"].trim() ? path27.resolve(safeArgs["root"].trim()) : void 0;
     if (LINK_LOCK_TOOLS.has(name)) {
-      return await serializeHardware(() => {
-        const cancelled = cancelledIfAsked();
-        if (cancelled) return Promise.resolve(cancelled);
-        const lock = tryAcquireLinkLock({ owner: `mcp:${name}` });
-        if (!lock.acquired) {
-          const holder = lock.owner ? ` (${lock.owner}${lock.pid ? `, pid ${lock.pid}` : ""})` : "";
-          const error = lock.reason === "held" ? `another WCH-Link operation is already in progress${holder}; retry after it finishes (lock: ${lock.lockPath})` : `cannot acquire WCH-Link lock (${lock.lockPath}): ${lock.error ?? lock.reason}`;
-          return Promise.resolve(toolErrorResult({ ok: false, error }));
-        }
-        return invoke().finally(() => lock.handle.release());
-      });
+      if (name !== "mrvc_flash_all_wchlinks") {
+        assertNoMultiDeviceArgConflict(safeArgs);
+      }
+      if (name === "mrvc_flash_all_wchlinks" || wantsMultiLinkInArgs(name, safeArgs)) {
+        return await serializeProject(optRoot, () => {
+          const cancelled = cancelledIfAsked();
+          if (cancelled) return Promise.resolve(cancelled);
+          return globalLockHeldStore.run(false, invoke);
+        });
+      }
+      return await serializeProject(
+        optRoot,
+        () => serializeHardware(() => {
+          const cancelled = cancelledIfAsked();
+          if (cancelled) return Promise.resolve(cancelled);
+          const lock = tryAcquireLinkLock({ owner: `mcp:${name}`, projectRoot: optRoot });
+          if (!lock.acquired) {
+            const holder = lock.owner ? ` (${lock.owner}${lock.pid ? `, pid ${lock.pid}` : ""})` : "";
+            const error = lock.reason === "held" ? `another WCH-Link operation is already in progress${holder}; retry after it finishes (lock: ${lock.lockPath})` : `cannot acquire WCH-Link lock (${lock.lockPath}): ${lock.error ?? lock.reason}`;
+            return Promise.resolve(toolErrorResult({ ok: false, error }));
+          }
+          return globalLockHeldStore.run(true, invoke).finally(() => lock.handle.release());
+        })
+      );
     }
     if (SERIALIZED_TOOLS.has(name)) {
-      return await serializeHardware(() => {
-        const cancelled = cancelledIfAsked();
-        if (cancelled) return Promise.resolve(cancelled);
-        if (LINK_LOCK_PROBE_TOOLS.has(name)) {
-          const probe = probeLinkLock();
-          if (probe.held && probe.owner !== LINK_UTILITY_OWNER) {
-            const holder = `${probe.owner ?? "unknown owner"}${probe.pid ? `, pid ${probe.pid}` : ""}`;
-            const error = `another WCH-Link operation is already in progress (${holder}); retry after it finishes (lock: ${probe.lockPath})`;
-            return Promise.resolve(
-              toolErrorResult({
-                ok: false,
-                error,
-                linkOpBusyBy: {
-                  owner: probe.owner ?? null,
-                  pid: probe.pid ?? null,
-                  lockPath: probe.lockPath,
-                  reason: probe.reason ?? "held"
-                }
-              })
-            );
+      return await serializeProject(optRoot, () => {
+        const cancelledOuter = cancelledIfAsked();
+        if (cancelledOuter) return Promise.resolve(cancelledOuter);
+        return serializeHardware(() => {
+          const cancelled = cancelledIfAsked();
+          if (cancelled) return Promise.resolve(cancelled);
+          if (LINK_LOCK_PROBE_TOOLS.has(name)) {
+            const probe = probeLinkLock({ projectRoot: optRoot });
+            if (probe.held && probe.owner !== LINK_UTILITY_OWNER) {
+              const holder = `${probe.owner ?? "unknown owner"}${probe.pid ? `, pid ${probe.pid}` : ""}`;
+              const error = `another WCH-Link operation is already in progress (${holder}); retry after it finishes (lock: ${probe.lockPath})`;
+              return Promise.resolve(
+                toolErrorResult({
+                  ok: false,
+                  error,
+                  linkOpBusyBy: {
+                    owner: probe.owner ?? null,
+                    pid: probe.pid ?? null,
+                    lockPath: probe.lockPath,
+                    reason: probe.reason ?? "held"
+                  }
+                })
+              );
+            }
           }
-        }
-        return invoke();
+          return invoke();
+        });
       });
     }
     return await invoke();
@@ -14701,7 +18186,7 @@ async function callTool(name, args, options) {
 // src/mcp/server.ts
 function packageVersion(file, expectName) {
   try {
-    const pkg = JSON.parse(fs25.readFileSync(file, "utf8"));
+    const pkg = JSON.parse(fs27.readFileSync(file, "utf8"));
     if (expectName && (!pkg || pkg.name !== expectName)) return void 0;
     return typeof pkg.version === "string" ? pkg.version : void 0;
   } catch {
@@ -14709,8 +18194,8 @@ function packageVersion(file, expectName) {
   }
 }
 var MRVC_FAMILY_PACKAGE_NAMES = ["mrvc", "mrvc-ai"];
-var parentPkg = path26.join(__dirname, "..", "package.json");
-var serverVersion = packageVersion(path26.join(__dirname, "package.json"), MCP_EXPORT_PACKAGE_NAME) ?? MRVC_FAMILY_PACKAGE_NAMES.map((n) => packageVersion(parentPkg, n)).find((v) => v !== void 0) ?? "0.0.0";
+var parentPkg = path28.join(__dirname, "..", "package.json");
+var serverVersion = packageVersion(path28.join(__dirname, "package.json"), MCP_EXPORT_PACKAGE_NAME) ?? MRVC_FAMILY_PACKAGE_NAMES.map((n) => packageVersion(parentPkg, n)).find((v) => v !== void 0) ?? "0.0.0";
 function send(payload) {
   process.stdout.write(JSON.stringify(payload) + "\n");
 }
@@ -14823,16 +18308,24 @@ function main() {
       );
     }
   });
-  process.stdin.on("end", () => {
-    void terminateChildren().then(() => process.exit(0), () => process.exit(0));
-  });
-  process.stdin.on("close", () => {
-    void terminateChildren().then(() => process.exit(0), () => process.exit(0));
-  });
-  const onSignal = () => {
-    void terminateChildren().then(() => process.exit(0), () => process.exit(0));
+  let shutdownPromise;
+  const shutdown = () => {
+    if (shutdownPromise) return;
+    setServerShuttingDown(true);
+    for (const ac of inFlight.values()) {
+      try {
+        ac.abort();
+      } catch {
+      }
+    }
+    shutdownPromise = terminateChildren({ shutdown: true }).then(
+      () => process.exit(0),
+      () => process.exit(0)
+    );
   };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
+  process.stdin.on("end", shutdown);
+  process.stdin.on("close", shutdown);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }
 main();

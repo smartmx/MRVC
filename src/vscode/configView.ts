@@ -21,6 +21,7 @@ import { strictXmlFileError } from '../core/audit';
 import { WlinkArgs, WlinkInitState, WlinkOp, describeResult, runWlinkOp } from '../core/wlink';
 import { t } from '../core/i18n';
 import { describeLinkLockFailure, linkOpActive, runLinkOperation } from './powerCycle';
+import { resolveLinkForOperation } from './wlinkPicker';
 
 export type FieldType = 'bool' | 'enum' | 'string' | 'list';
 
@@ -914,9 +915,6 @@ interface ConfigSession {
   renderedTpl?: Record<string, string>;
 }
 
-/** serialises WCH-Link hardware operations across ALL open Properties panels */
-let dlOpBusy = false;
-
 export class ConfigView implements vscode.Disposable {
   /** one session per open Properties panel, keyed by ProjectStore.key(root) */
   private readonly sessions = new Map<string, ConfigSession>();
@@ -1278,29 +1276,37 @@ export class ConfigView implements vscode.Disposable {
         this.post(session, { command: 'dlLog', text: 'Unknown chip series — pick the chip in the Chip / Target page first.' });
         return;
       }
-      // one physical WCH-Link probe + one 32-bit PowerShell bridge — serialize
-      // hardware ops across ALL open Properties panels (review: two panels
-      // issuing Query/Erase concurrently would collide on the USB device)
-      if (dlOpBusy || linkOpActive()) {
-        this.post(session, { command: 'dlLog', text: t('linkOpBusy') });
-        return;
-      }
-      const lock = tryAcquireLinkLock({ owner: `vscode:dlOp:${op}` });
-      if (!lock.acquired) {
-        this.post(session, { command: 'dlLog', text: describeLinkLockFailure(lock).message });
-        return;
-      }
-      dlOpBusy = true;
-      void runLinkOperation(() => runWlinkOp(install, op, args))
-        .then((r) => {
+      // Resolve multi-WCH-Link target before taking the lock (no-op when disabled)
+      void (async () => {
+        const resolved = await resolveLinkForOperation(install, project, { interactive: true });
+        if (!resolved.ok) {
+          if (resolved.message) this.post(session, { command: 'dlLog', text: resolved.message });
+          return;
+        }
+        const linkTarget = resolved.target;
+        if (process.platform !== 'win32' && linkTarget.multiActive && (linkTarget.connectedCount ?? 0) >= 2) {
+          this.post(session, {
+            command: 'dlLog',
+            text: 'WCH CommunicationLib on Linux/macOS (libmcuupdate) does not support selecting among multiple WCH-Links — keep only the target WCH-Link connected for Download Settings operations.',
+          });
+          return;
+        }
+        if (linkTarget.linkIndex !== undefined) args.linkIndex = linkTarget.linkIndex;
+        // serialize per-device (or global when multi-link is off) via powerCycle's latch
+        if (linkOpActive(linkTarget.deviceId)) {
+          this.post(session, { command: 'dlLog', text: t('linkOpBusy') });
+          return;
+        }
+        const lock = tryAcquireLinkLock({ owner: `vscode:dlOp:${op}`, deviceId: linkTarget.deviceId, projectRoot: session.project.root });
+        if (!lock.acquired) {
+          this.post(session, { command: 'dlLog', text: describeLinkLockFailure(lock).message });
+          return;
+        }
+        try {
+          const r = await runLinkOperation(() => runWlinkOp(install, op, args), linkTarget.deviceId, session.project.root);
           let text = describeResult(op, r);
           let mcuType: string | undefined;
           let mcuVerified: boolean | undefined;
-          // the queryMcuId result is an SDK SERIES id — resolve the MRS-parity
-          // display name (flash.json type, e.g. 6 -> CH32V30x) from the chip db
-          // (round: remote panel showed the raw id while MRS2 showed CH32V30x).
-          // Only an 'ok' init makes the id a TARGET answer; any other state
-          // keeps the raw id and says it is unverified (round16 P3-83).
           if (op === 'queryMcuId' && r.result !== undefined) {
             const mcu = describeMcuQuery(r.result, r.initState, session.dlChipDb);
             text = mcu.text;
@@ -1308,16 +1314,19 @@ export class ConfigView implements vscode.Disposable {
             mcuVerified = mcu.verified;
           }
           this.post(session, { command: 'dlLog', text, op, result: r.result, mcuType, mcuVerified });
-        }, (e) => {
-          // the bridge resolves refusals as structured results; a rejection here
-          // is an unexpected failure — surface it in the log instead of an
-          // unhandled rejection (code-review H1 follow-up)
+        } catch (e) {
           this.post(session, { command: 'dlLog', text: t('dlOpFailed', e instanceof Error ? e.message : String(e)) });
-        })
-        .finally(() => {
-          dlOpBusy = false;
+        } finally {
           lock.handle.release();
-        });
+        }
+      })();
+      return;
+    }
+    if (m.command === 'selectWchLink') {
+      // R10-P2-1: pass `{ project }` (matching infoTree.ts / selectWchLinkCmd's
+      // `item?: { project?: unknown }` signature) so an inactive project's
+      // Properties panel binds THAT project rather than falling back to store.active.
+      void vscode.commands.executeCommand('mrvc.selectWchLink', { project });
       return;
     }
     if (m.command === 'pickTarget') {
@@ -1677,7 +1686,7 @@ export class ConfigView implements vscode.Disposable {
       <button type="button" data-dlop="disableDbg"${has(rptOn ? false : true)} title="Disable debug interface (unsupported on chips with read protection)">🐛 Disable Debug</button>
     </div>
     <div class="dlrow"><label>Linked MCU Type:</label><input type="text" id="dl-mcuid" readonly><button type="button" data-dlop="queryMcuId">Query</button></div>
-    <div class="dlrow"><label>Debugger Target Mode:</label><select id="dl-tgtmode"><option value="0">RISC-V</option><option value="1">ARM</option></select><button type="button" data-dlquery="linktype">Query</button><button type="button" data-dlop="applyLinkType">Apply</button></div>
+    <div class="dlrow"><label>Debugger Target Mode:</label><span id="dl-tgtmode-info">Managed via Select WCH-Link Debugger (native RV/DAP switch for single non-CH549 probe; legacy CH549 requires MounRiver Studio)</span><button type="button" id="dl-selectlinkbtn">Select WCH-Link Debugger…</button></div>
     <div class="dlrow"><label>MCU Memory Assign:</label><select id="dl-mem"></select><button type="button" data-dlop="getMemType"${has(ctx.support.memoryAssign)}>Query</button><button type="button" data-dlop="setMemType"${has(ctx.support.memoryAssign)}>Apply</button></div>
     <div class="dlrow"><label>Erase Code Flash:</label><select id="dl-erase"><option value="0">By Pin NRST</option><option value="1">By Power off</option></select><button type="button" data-dlop="clearCodeFlash"${has(ctx.support.eraseCodeFlash)}>Apply</button></div>
     <div class="dlrow"><label>Operation Record:</label></div>
@@ -2356,7 +2365,6 @@ function dlLog(text) {
 document.querySelectorAll('[data-dlop]').forEach((b) => b.addEventListener('click', () => {
   if (typeof DL_CTX === 'undefined' || !DL_CTX.sdkOk) { dlLog('MRS2 SDK component not found — WCH-Link operations unavailable.'); return; }
   const op = b.dataset.dlop;
-  if (op === 'applyLinkType') { dlLog('Debugger target mode switching is handled by WCH-LinkUtility (it flashes a different link firmware).'); return; }
   // queryMcuId is the ONE hardware op that needs no chip identity: it is how
   // the user identifies the connected MCU while Series / MCU are still empty
   // (the host's runWlinkOp skips SetTargetChip for it — round16 P3-86)
@@ -2370,7 +2378,8 @@ document.querySelectorAll('[data-dlop]').forEach((b) => b.addEventListener('clic
     memVal: (dlEl('dl-mem')?.selectedIndex ?? -1) >= 0 ? dlEl('dl-mem').selectedIndex : undefined,
   });
 }));
-document.querySelectorAll('[data-dlquery]').forEach((b) => b.addEventListener('click', () => dlLog('Debugger target mode query is handled by WCH-LinkUtility.')));
+const selectLinkBtn = dlEl('dl-selectlinkbtn');
+if (selectLinkBtn) selectLinkBtn.addEventListener('click', () => vscode.postMessage({ command: 'selectWchLink' }));
 const tgtBtn = dlEl('dl-targetbtn');
 if (tgtBtn) tgtBtn.addEventListener('click', () => vscode.postMessage({ command: 'pickTarget' }));
 function collectDl() {

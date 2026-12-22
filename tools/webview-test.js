@@ -387,6 +387,8 @@ async function driveConfirmOverlay(html) {
     // gates IGNORE a utility-owned lock (a utility session does not write
     // outputs) — a Build during it must start, while flash/power stay strict.
     {
+      const cp = require('child_process');
+      const { EventEmitter } = require('events');
       const flashMod = require('../out/vscode/flash.js');
       const projectsMod = require('../out/vscode/projects.js');
       const tasksMod = require('../out/vscode/tasks.js');
@@ -394,18 +396,30 @@ async function driveConfirmOverlay(html) {
       const fakeUtil = path.join(r14W, 'WCH-LinkUtility.exe');
       fs.writeFileSync(fakeUtil, 'util');
       const savedGetInstall = projectsMod.getInstall;
-      const savedExec = vscodeStub.tasks.executeTask;
+      const savedSpawn = cp.spawn;
       const savedWarn = vscodeStub.window.showWarningMessage;
+      const savedErr = vscodeStub.window.showErrorMessage;
       const warnings = [];
+      const errors = [];
       vscodeStub.window.showWarningMessage = (m) => {
         warnings.push(m);
         return undefined;
       };
-      const execs = [];
-      vscodeStub.tasks.executeTask = (task) => {
-        const exec = { task, terminate() {} };
-        execs.push(exec);
-        return Promise.resolve(exec);
+      vscodeStub.window.showErrorMessage = (m) => {
+        errors.push(m);
+        return undefined;
+      };
+      const spawned = [];
+      cp.spawn = (cmd, args, opts) => {
+        if (String(cmd) === fakeUtil) {
+          const child = new EventEmitter();
+          child.cmd = cmd;
+          child.args = args;
+          child.opts = opts;
+          spawned.push(child);
+          return child;
+        }
+        return savedSpawn.call(cp, cmd, args, opts);
       };
       projectsMod.getInstall = () => ({ linkUtilityExe: fakeUtil, makeBin: r14W, openocdExe: r14W, openocdCfg: r14W, resourcesDir: r14W, toolchains: [] });
       const prevLockEnv = process.env.MRVC_LINK_LOCK_PATH;
@@ -415,7 +429,7 @@ async function driveConfirmOverlay(html) {
         await new Promise((r) => setTimeout(r, 30));
         const activeWhileUtil = powerCycleMod.linkOpActive();
         const lockFileExists = fs.existsSync(process.env.MRVC_LINK_LOCK_PATH);
-        const utilExec = execs[0];
+        const utilProc = spawned[0];
         const bt = new BuildManager(standaloneStore);
         // the build must reach runInner (past the link gate): stub it out so
         // the fixture needs no toolchain/make, and count the call
@@ -431,18 +445,184 @@ async function driveConfirmOverlay(html) {
         }
         const buildStarted = started === 1;
         const busyWarned = warnings.some((w) => /WCH-Link/i.test(String(w)));
-        vscodeStub.tasks._fireEnd(utilExec, 0);
+        utilProc.emit('exit', 0, null);
         await new Promise((r) => setTimeout(r, 30));
         const releasedAfterEnd = !fs.existsSync(process.env.MRVC_LINK_LOCK_PATH);
+        // Re-opening after exit must acquire cleanly (no stuck lock!) and release on spawn error too
+        flashMod.openLinkUtility();
+        const utilProc2 = spawned[1];
+        const lockExists2 = fs.existsSync(process.env.MRVC_LINK_LOCK_PATH);
+        utilProc2.emit('error', new Error('simulated spawn error'));
+        const releasedAfterErr = !fs.existsSync(process.env.MRVC_LINK_LOCK_PATH);
         check(
-          'round16 #17: utility holds the link lock but not the operation latch; a Build during it starts and the lock releases at exit',
-          !activeWhileUtil && lockFileExists && buildStarted && !busyWarned && releasedAfterEnd,
-          JSON.stringify({ activeWhileUtil, lockFileExists, buildStarted, busyWarned, releasedAfterEnd, warnings })
+          'round16 #17: utility holds the link lock via direct process spawn (not ConPTY task), allows Build, and releases immediately on exit/error',
+          Boolean(utilProc) &&
+            !activeWhileUtil &&
+            lockFileExists &&
+            buildStarted &&
+            !busyWarned &&
+            releasedAfterEnd &&
+            Boolean(utilProc2) &&
+            lockExists2 &&
+            releasedAfterErr,
+          JSON.stringify({
+            spawned: spawned.length,
+            activeWhileUtil,
+            lockFileExists,
+            buildStarted,
+            busyWarned,
+            releasedAfterEnd,
+            lockExists2,
+            releasedAfterErr,
+            warnings,
+            errors,
+          })
         );
       } finally {
         projectsMod.getInstall = savedGetInstall;
-        vscodeStub.tasks.executeTask = savedExec;
+        cp.spawn = savedSpawn;
         vscodeStub.window.showWarningMessage = savedWarn;
+        vscodeStub.window.showErrorMessage = savedErr;
+        if (prevLockEnv === undefined) delete process.env.MRVC_LINK_LOCK_PATH;
+        else process.env.MRVC_LINK_LOCK_PATH = prevLockEnv;
+      }
+    }
+
+    // review 12-21: a transient bindToChildPid refusal right after spawning the
+    // utility is retried for a short window, so a host exit while the GUI still
+    // runs keeps the lock (detached to the child PID) instead of releasing it
+    {
+      const cp = require('child_process');
+      const { EventEmitter } = require('events');
+      const linkLockMod = require('../out/core/linkLock.js');
+      const flashMod = require('../out/vscode/flash.js');
+      const projectsMod = require('../out/vscode/projects.js');
+      const fakeUtil = path.join(r14W, 'WCH-LinkUtility-retry.exe');
+      fs.writeFileSync(fakeUtil, 'util retry');
+      const savedGetInstall = projectsMod.getInstall;
+      const savedSpawn = cp.spawn;
+      const savedAcquire = linkLockMod.tryAcquireLinkLock;
+      const prevLockEnv = process.env.MRVC_LINK_LOCK_PATH;
+      const lockFile = path.join(r14W, 'r1221-bind-retry.lock');
+      process.env.MRVC_LINK_LOCK_PATH = lockFile;
+      let bindAttempts = 0;
+      linkLockMod.tryAcquireLinkLock = (opts) => {
+        const res = savedAcquire(opts);
+        if (res.acquired && res.handle.bindToChildPid) {
+          const origBind = res.handle.bindToChildPid;
+          res.handle.bindToChildPid = (pid) => {
+            bindAttempts++;
+            return bindAttempts === 1 ? false : origBind(pid);
+          };
+        }
+        return res;
+      };
+      const spawnedRetry = [];
+      cp.spawn = (cmd, args, opts) => {
+        if (String(cmd) === fakeUtil) {
+          const child = new EventEmitter();
+          child.pid = 424242;
+          child.exitCode = null;
+          child.signalCode = null;
+          spawnedRetry.push(child);
+          return child;
+        }
+        return savedSpawn.call(cp, cmd, args, opts);
+      };
+      projectsMod.getInstall = () => ({ linkUtilityExe: fakeUtil });
+      let lockAfterDeactivate = null;
+      let payloadPid = null;
+      let firstAttempt = 0;
+      try {
+        flashMod.openLinkUtility();
+        firstAttempt = bindAttempts;
+        await new Promise((r) => setTimeout(r, 260));
+        const attemptsAfterBind = bindAttempts;
+        // R15-nit-4: wait past multiple retry intervals to prove stopBindRetry() halted the timer after success
+        await new Promise((r) => setTimeout(r, 350));
+        const attemptsAfterWait = bindAttempts;
+        try {
+          payloadPid = JSON.parse(fs.readFileSync(lockFile, 'utf8')).pid;
+        } catch {
+          payloadPid = null;
+        }
+        flashMod.releaseActiveLinkUtilityLocks(); // host deactivate while the GUI "runs"
+        lockAfterDeactivate = fs.existsSync(lockFile);
+        check(
+          'review 12-21 / R15-nit-4: a transient bindToChildPid refusal is retried, stops immediately after success, and host deactivate keeps the lock for the running GUI child',
+          spawnedRetry.length === 1 &&
+            firstAttempt === 1 &&
+            attemptsAfterBind === 2 &&
+            attemptsAfterWait === attemptsAfterBind &&
+            payloadPid === 424242 &&
+            lockAfterDeactivate === true,
+          JSON.stringify({ spawned: spawnedRetry.length, firstAttempt, attemptsAfterBind, attemptsAfterWait, payloadPid, lockAfterDeactivate })
+        );
+        try { fs.unlinkSync(lockFile); } catch {}
+
+        // R15-P3-15 & R15-nit-4: persistent bindToChildPid refusal hits the 10-retry cap (11 total attempts),
+        // does not keep firing past the cap, and onDeactivate makes a final sync bind attempt + detaches
+        // instead of deleting the lock while the GUI child is still running.
+        let persistentAttempts = 0;
+        let allowFinalBind = false;
+        linkLockMod.tryAcquireLinkLock = (opts) => {
+          const res = savedAcquire(opts);
+          if (res.acquired && res.handle.bindToChildPid) {
+            const origBind = res.handle.bindToChildPid;
+            res.handle.bindToChildPid = (pid) => {
+              persistentAttempts++;
+              return allowFinalBind ? origBind(pid) : false;
+            };
+          }
+          return res;
+        };
+        flashMod.openLinkUtility();
+        await new Promise((r) => setTimeout(r, 1250));
+        const attemptsAtCap = persistentAttempts;
+        await new Promise((r) => setTimeout(r, 260));
+        const attemptsAfterCap = persistentAttempts;
+        allowFinalBind = true;
+        flashMod.releaseActiveLinkUtilityLocks();
+        const lockKeptAfterExhaust = fs.existsSync(lockFile);
+        let finalPid = null;
+        try { finalPid = JSON.parse(fs.readFileSync(lockFile, 'utf8')).pid; } catch {}
+        try { fs.unlinkSync(lockFile); } catch {}
+
+        // Even if the final sync bind ALSO fails while GUI child is alive, onDeactivate detaches rather than unlinking
+        let neverBoundAttempts = 0;
+        linkLockMod.tryAcquireLinkLock = (opts) => {
+          const res = savedAcquire(opts);
+          if (res.acquired && res.handle.bindToChildPid) {
+            res.handle.bindToChildPid = () => {
+              neverBoundAttempts++;
+              return false;
+            };
+          }
+          return res;
+        };
+        flashMod.openLinkUtility();
+        flashMod.releaseActiveLinkUtilityLocks(); // deactivate before first 100ms tick while child is alive
+        const lockKeptWhenNeverBound = fs.existsSync(lockFile);
+        check(
+          'R15-P3-15 / R15-nit-4: bindToChildPid retry caps at 10 retries, final sync bind runs on deactivate, and running GUI child detaches instead of deleting lock',
+          attemptsAtCap === 11 &&
+            attemptsAfterCap === 11 &&
+            persistentAttempts === 12 &&
+            lockKeptAfterExhaust === true &&
+            finalPid === 424242 &&
+            neverBoundAttempts === 2 &&
+            lockKeptWhenNeverBound === true,
+          JSON.stringify({ attemptsAtCap, attemptsAfterCap, persistentAttempts, lockKeptAfterExhaust, finalPid, neverBoundAttempts, lockKeptWhenNeverBound })
+        );
+      } finally {
+        linkLockMod.tryAcquireLinkLock = savedAcquire;
+        projectsMod.getInstall = savedGetInstall;
+        cp.spawn = savedSpawn;
+        try {
+          fs.unlinkSync(lockFile);
+        } catch {
+          // already gone
+        }
         if (prevLockEnv === undefined) delete process.env.MRVC_LINK_LOCK_PATH;
         else process.env.MRVC_LINK_LOCK_PATH = prevLockEnv;
       }

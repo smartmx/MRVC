@@ -295,7 +295,7 @@ WCH 工具的统一入口）——MRS2 没有该组件，菜单里也不出现�
 `CommunicationLib` / `Firmware_Link` / `IQMath` / `WCHAgent`，WCH-LinkUtility、WCHISPTool、
 WCHTouchKeyTool、WCHGUIDesigner、WCHToolKit、HexBinStudio、COMTransmit 全部缺席；调用方按
 组件存在性降级为"该平台不提供"，不要拼一个不存在的 `.exe` 路径。
-涉及读保护开关、调试器模式切换、固件升级等深度操作时优先让用户用 WCH-LinkUtility（Windows）。
+涉及读保护开关、固件升级等深度操作时优先让用户用 WCH-LinkUtility（Windows）；现代 WCH-Link 的 DAP→RV 模式切换已由 MRVC 经原生 `CommunicationLib` 一键完成（仅单台 DAP 探针；旧版 CH549 需在 MounRiver Studio 中刷写固件）。
 
 ## WCHAgent：MRS3 的 AI/MCP 子系统（MRS3 独有，MRS2 无）
 

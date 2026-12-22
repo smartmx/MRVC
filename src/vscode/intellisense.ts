@@ -15,7 +15,7 @@ import { ProjectStore, getInstall, MrsProject } from './projects';
 import { Cproject, foldPathOnPlatform } from '../core/cproject';
 import { classifySourceExt } from '../core/scan';
 import { ToolchainInfo, withRealSuffix } from '../core/toolchain';
-import { buildCompileEntries, partitionByReference, contextDatabases, versionAtLeast, picolibcIncludeDir, CompileCommandEntry } from '../core/intellisense';
+import { buildCompileEntries, partitionByReference, contextDatabases, versionAtLeast, picolibcIncludeDir, serializeCompileDb, CompileCommandEntry } from '../core/intellisense';
 import { projectIncludeDirs } from '../core/flags';
 import { assertContainedMetaFile, resolveContainedMetaDir } from '../core/outputHistory';
 import { t } from '../core/i18n';
@@ -831,6 +831,35 @@ function ccDbPath(ccDir: string, fileName: string): string | null {
   return p === root || p.startsWith(root + path.sep) ? p : null;
 }
 
+/** Remove stale per-project compile-database `.json` files in `.vscode/mrvc/cc`
+ *  whose name+hash no longer matches any currently loaded/failed project (or
+ *  the fixed `_shared.json` / `_active.json` slots). Only unlinks regular
+ *  non-symlink `.json` files contained inside `ccDir`; never throws. */
+function pruneStaleCcFiles(ccDir: string, keepFoldedNames: ReadonlySet<string>): boolean {
+  let removed = false;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(ccDir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (!entry.name.toLowerCase().endsWith('.json')) continue;
+    if (keepFoldedNames.has(foldPathOnPlatform(entry.name))) continue;
+    const full = ccDbPath(ccDir, entry.name);
+    if (!full) continue;
+    try {
+      const st = fs.lstatSync(full);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      fs.unlinkSync(full);
+      removed = true;
+    } catch {
+      // locked or vanished concurrently — best-effort cleanup
+    }
+  }
+  return removed;
+}
+
 /** fixed slot 2: the ACTIVE project's private entries — switching projects
  * copies a private database over this file (cpptools watches it and
  * re-parses just the changed database) */
@@ -1245,15 +1274,19 @@ function finalizeIntellisensePass(
     [...split.contextEntries, ...failed.map(() => [] as CompileCommandEntry[])],
     [...loaded.map((p) => p.root), ...failed.map((p) => p.root)]
   );
-  const newDbTexts = databases.map((d) => JSON.stringify(d));
+  const newDbTexts = databases.map((d) => serializeCompileDb(d));
   const newDbSet = new Set(newDbTexts);
+  const keepDbNames = new Set<string>([foldPathOnPlatform('_shared.json'), foldPathOnPlatform('_active.json')]);
   [...loaded, ...failed].forEach((p, i) => {
-    const dbFile = ccDbPath(ccDir, dbFileName(p.root, p.projectName));
-    // compact JSON: .vscode/mrvc/cc/*.json are internal machine artifacts —
-    // omitting indentation cuts size & serialization/cpptools-parse cost >2x
+    const fileName = dbFileName(p.root, p.projectName);
+    keepDbNames.add(foldPathOnPlatform(fileName));
+    const dbFile = ccDbPath(ccDir, fileName);
+    // one compact entry per line: keeps file size & cpptools parse cost
+    // nearly identical to single-line JSON while staying readable & searchable
     if (dbFile && writeIfChanged(dbFile, newDbTexts[i])) ccUpdated = true;
   });
-  if (writeIfChanged(sharedDbFile(folder.uri.fsPath), JSON.stringify(split.sharedEntries))) ccUpdated = true;
+  if (writeIfChanged(sharedDbFile(folder.uri.fsPath), serializeCompileDb(split.sharedEntries))) ccUpdated = true;
+  if (pruneStaleCcFiles(ccDir, keepDbNames)) ccUpdated = true;
   const activeFile = activeCcFile(folder.uri.fsPath);
   // every generated database covers the same context-class file set — keep
   // _active.json untouched ONLY when its exact serialized content still
@@ -1403,17 +1436,33 @@ function finalizeIntellisensePass(
   return { projects: all.length, entries, updated: ccUpdated || propsUpdated, failedProjects: failed.length, failedProjectRoots };
 }
 
+/** Prune orphaned project cc/*.json files when no MRS projects remain loaded
+ *  in the workspace (Codex P3-1). Never creates `.vscode/mrvc/cc` in a generic
+ *  workspace (`create = false`) and preserves `_shared.json`, `_active.json`,
+ *  and non-.json files while keeping symlink containment guards intact. */
+function pruneOrphanCcOnEmpty(workspaceRoot: string): boolean {
+  try {
+    const ccDir = resolveContainedMetaDir(workspaceRoot, ['.vscode', 'mrvc', 'cc'], false);
+    if (!ccDir) return false;
+    return pruneStaleCcFiles(ccDir, new Set<string>([foldPathOnPlatform('_shared.json'), foldPathOnPlatform('_active.json')]));
+  } catch {
+    return false;
+  }
+}
+
 /** Rebuild and (conditionally) write the two .vscode files synchronously. Never throws. */
 export function ensureIntellisenseConfig(store: ProjectStore, cache?: IntellisenseCache): IntellisenseResult {
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (!folder) return { projects: 0, entries: 0, updated: false, error: 'no workspace folder' };
   try {
     const all = store.all;
-    // nothing loaded (e.g. a generic Eclipse workspace activated us) — do
-    // not pollute .vscode with an empty database and a bare MRVC entry
+    // nothing loaded (e.g. a generic Eclipse workspace activated us, or the last
+    // MRS project was removed) — do not pollute .vscode with an empty database,
+    // but still prune any stale project cc/*.json files if cc/ already exists.
     if (!all.length) {
       cache?.clear();
-      return { projects: 0, entries: 0, updated: false };
+      const pruned = pruneOrphanCcOnEmpty(folder.uri.fsPath);
+      return { projects: 0, entries: 0, updated: pruned };
     }
     const install = getInstall();
     const tcRequest = vscode.workspace.getConfiguration('mrvc').get<string>('toolchain', 'auto') || 'auto';
@@ -1447,7 +1496,8 @@ export async function ensureIntellisenseConfigAsync(
     const all = store.all.slice();
     if (!all.length) {
       cache?.clear();
-      return { projects: 0, entries: 0, updated: false };
+      const pruned = pruneOrphanCcOnEmpty(folder.uri.fsPath);
+      return { projects: 0, entries: 0, updated: pruned };
     }
     const install = getInstall();
     const tcRequest = vscode.workspace.getConfiguration('mrvc').get<string>('toolchain', 'auto') || 'auto';

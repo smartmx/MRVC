@@ -182,6 +182,10 @@ function isMrvcAuxiliaryOutput(rel: string): boolean {
   // "*.expand" file could be user data and must stay unclaimed
   // (round16 follow-up).
   if (/\.\d+r\.expand$/i.test(rel)) return true;
+  // Per-invocation multi-device OpenOCD flash scripts (`mrvc_flash.<tag>.cfg`,
+  // 0.4.1 R4-P3-4): normally deleted in `finally`, but an orphan left by a
+  // crash or AV lock must never block Delete Output / `mrvc_delete_output`.
+  if (/^mrvc_flash\.[A-Za-z0-9_-]{1,48}\.cfg$/i.test(rel)) return true;
   return /^mrvc_(?:power|rail)_(?:off|on)(?:\..+)?\.log$/i.test(rel);
 }
 

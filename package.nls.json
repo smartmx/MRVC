@@ -38,6 +38,8 @@
   "command.mrvc.cleanWithMrs.title": "Clean With MRS IDE",
   "command.mrvc.powerOffReset.title": "Power-Off Reset",
   "command.mrvc.powerOutputRail.title": "Flash Power Output (3.3 V / 5 V)",
+  "command.mrvc.selectWchLink.title": "Select WCH-Link Debugger",
+  "command.mrvc.downloadAllWchLinks.title": "Download to All WCH-Links",
   "command.mrvc.searchInProject.title": "Search in Project",
   "command.mrvc.searchInFolder.title": "Search in Folder",
   "command.mrvc.searchInAllProjects.title": "Search in All Projects",
