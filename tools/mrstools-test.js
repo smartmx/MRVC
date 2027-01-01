@@ -14,25 +14,15 @@ const check = (name, cond) => {
 };
 
 const { resolveMrsTools } = require('../out/core/mrsTools.js');
+const { locateInstall } = require('../out/core/toolchain.js');
 
 // prefer an env override, then the common install roots — lets the
 // real-install assertions run on any machine with MRS2 installed
 const MRS2_ROOT = testEnv.mrs('mrs2');
-const RES2 = MRS2_ROOT ? testEnv.resourcesDir(MRS2_ROOT) : '';
-const asInstall = (root, resDir) => ({
-  root,
-  resourcesDir: path.normalize(resDir),
-  kind: 'ide',
-  components: '',
-  makeBin: '',
-  openocdExe: '',
-  openocdCfg: '',
-  linkUtilityExe: process.platform === 'win32' ? path.join(resDir, 'components', 'WCH', 'Others', 'SWDTool', 'default', 'WCH-LinkUtility.exe') : '',
-  toolchains: [],
-});
+const inst2 = MRS2_ROOT ? locateInstall(MRS2_ROOT, { defaults: [] }) : null;
 
-if (process.platform === 'win32' && RES2 && fs.existsSync(path.join(RES2, 'components', 'WCH', 'manifest.json'))) {
-  const t = resolveMrsTools(asInstall(MRS2_ROOT, RES2));
+if (process.platform === 'win32' && inst2) {
+  const t = resolveMrsTools(inst2);
   check('linkUtility resolved', !!t.linkUtility && fs.existsSync(t.linkUtility));
   check('ispStudio resolved (WchIspStudio.exe)', !!t.ispStudio && fs.existsSync(t.ispStudio) && /WchIspStudio\.exe$/.test(t.ispStudio));
   check('touchkeyTool resolved (WCHTouchKeyTool.exe)', !!t.touchkeyTool && fs.existsSync(t.touchkeyTool) && /WCHTouchKeyTool\.exe$/.test(t.touchkeyTool));
@@ -46,19 +36,30 @@ if (process.platform === 'win32' && RES2 && fs.existsSync(path.join(RES2, 'compo
   console.log('SKIP  real MRS2 installation not present');
 }
 
-// MRS3 — the component exists only there (env override, conventional roots, or
-// the dev machine's test copy). GUI .exe tools only ship in Windows installs;
-// on Linux/macOS resolveMrsTools degrades to empty strings.
+// MRS3 — supports both classic (<= 3.1.0) and MRS 3.2.0+ split IDE/MRSResources layouts.
+// GUI .exe tools only ship in Windows installs; on Linux/macOS resolveMrsTools degrades cleanly.
 const MRS3_ROOT = testEnv.mrs('mrs3');
-if (MRS3_ROOT) {
-  const res3 = testEnv.resourcesDir(MRS3_ROOT);
-  const t3 = resolveMrsTools(asInstall(MRS3_ROOT, res3));
+const inst3 = MRS3_ROOT ? locateInstall(MRS3_ROOT, { defaults: [] }) : null;
+if (inst3) {
+  const t3 = resolveMrsTools(inst3);
   if (process.platform === 'win32') {
     check(
       'MRS3: WCHToolKit resolved (WCHToolKit.exe)',
       !!t3.wchToolKit && fs.existsSync(t3.wchToolKit) && /WCHToolKit\.exe$/.test(t3.wchToolKit)
     );
-    check('MRS3: the shared tools resolve there too', !!t3.ispStudio && !!t3.comTransmit && !!t3.hexBinStudio);
+    // MRS 3.2.0+ unbundled COMTransmit.exe (optional external install under C:\WCH.CN\App);
+    // verify the bundled shared tools resolve across both 3.1.0 and 3.2.0+.
+    const bundledSharedOk =
+      !!t3.linkUtility &&
+      !!t3.ispStudio &&
+      !!t3.touchkeyTool &&
+      !!t3.uiDesigner &&
+      !!t3.hexBinStudio &&
+      (inst3.layout === 'mrs3.2' || !!t3.comTransmit);
+    check(
+      `MRS3 (${inst3.mrsVersion || inst3.layout || 'classic'}): shared tools resolve`,
+      bundledSharedOk
+    );
   } else {
     check('MRS3 (POSIX): Windows GUI tool paths degrade cleanly to empty strings', Object.values(t3).every((v) => v === ''));
   }

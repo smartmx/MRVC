@@ -258,6 +258,7 @@ export class SyncPage {
                   ? item.value
                   : (item.enumBase ?? '') + item.value;
                 cp.setOptionValue(item.suffix, v);
+                if (item.suffix === 'target.rvGcc') cp.syncCommandPrefixForRvGcc(v);
                 applied++;
               }
             }

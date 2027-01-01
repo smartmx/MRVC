@@ -70,13 +70,18 @@ const ARGS = { chipId: 6, clkSpeed: 1, dbgMode: 0 };
     // for the vendor command); the generic SetTargetChip prelude is skipped.
     const s = buildPsScript(COMM, 'sdiPrint', { ...ARGS, flashAddress: 0x08000000, flashPath: 'E:/prj/obj/LED.hex' });
     const bodyStart = s.indexOf('[McuLink]::GetDeviceVersion(');
+    const closeAfterVer = s.indexOf('[McuLink]::CloseDevice()', bodyStart);
+    const sleepAfterClose = s.indexOf('Start-Sleep -Milliseconds 80', closeAfterVer);
     const targetInBody = s.indexOf('[McuLink]::SetTargetChip(6, 0)', bodyStart);
     check(
-      'sdiPrint: OpenDevice -> GetDeviceVersion -> SetTargetChip -> FlashOperationExB(flags 0x11)',
+      'sdiPrint: OpenDevice -> GetDeviceVersion -> CloseDevice -> 80ms settle -> SetTargetChip -> FlashOperationExB(flags 0x11)',
       s.indexOf('[McuLink]::OpenDevice()') >= 0 &&
         s.indexOf('[McuLink]::OpenDevice()') < bodyStart &&
-        bodyStart < targetInBody &&
+        bodyStart < closeAfterVer &&
+        closeAfterVer < sleepAfterClose &&
+        sleepAfterClose < targetInBody &&
         targetInBody < s.indexOf('[McuLink]::FlashOperationExB(6, 1, 17, [uint32]134217728, ', bodyStart) &&
+        s.includes('$sdiOpened = $false;') &&
         s.includes(`'E:/prj/obj/LED.hex'`)
     );
     check('sdiPrint: generic SetTargetChip prelude excluded', s.includes("-ne 'sdiPrint'"));

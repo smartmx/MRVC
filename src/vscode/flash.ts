@@ -10,10 +10,10 @@ import { ProjectStore, MrsProject, getInstall } from './projects';
 import { BuiltFlashPlan, cleanupFlashScript, freshFlashScriptTag, prepareFlash, inferFlashAddress, PowerVoltage } from '../core/flash';
 import { healTargetPath, staleTargetPath } from '../core/templateFile';
 import { scanSources } from '../core/scan';
-import { checkWCHLinkFirmware, formatLinkVersion, runWlinkFlash, runWlinkOp, wchlinkFirmwareCfgPath, WlinkFirmwareCheck } from '../core/wlink';
+import { evaluatePreflightSlotGuard, formatLinkVersion, runWlinkFlash, runWlinkOp, runWlinkPreflight, WlinkFirmwareCheck } from '../core/wlink';
 import { MrsInstall } from '../core/toolchain';
-import { chipDbRoot, scanChipDb, chipForTemplate, guardLinkedChip } from '../core/chipdb';
-import { describeLinkLockFailure, executeFlashTask, linkOpActive, powerLinkUnsupportedNotice, powerOffBeforeDownload, restorePowerAfterCancel, runLinkOperation, selectBoardCfg, tokenToAbortSignal } from './powerCycle';
+import { chipDbRoot, scanChipDb, chipForTemplate, chipTargetMismatch, inferChipIdFromSources } from '../core/chipdb';
+import { describeLinkLockFailure, executeFlashTask, linkOpActive, powerLinkUnsupportedNotice, powerOffBeforeDownload, resolveOpenocd, restorePowerAfterCancel, runLinkOperation, selectBoardCfg, tokenToAbortSignal } from './powerCycle';
 import { promptDapSwitch, ResolvedLinkTarget, resolveLinkForOperation, toResolvedLinkTarget } from './wlinkPicker';
 import { enumerateWchLinks, isMultiLinkEffective, readWchLinkBinding, resolvePosixAdapterSerial, resolveReceiptPolicy, resolveWchLinkDll, WchLinkDevice } from '../core/wlinkDevices';
 import { readFlashAck, machineId, writeFlashAck, fingerprintFlashPlan, type FlashPlanFingerprint } from '../core/flashAck';
@@ -24,6 +24,24 @@ import { tryAcquireLinkLock, LINK_UTILITY_OWNER } from '../core/linkLock';
 import { foldPathOnPlatform } from '../core/cproject';
 import { registerCustomTaskRun } from './taskRunner';
 import { anyBuildActive, beginExternalBuild } from './tasks';
+
+/** Localized diagnostic text for McuCompilerDll `mcuId >= 10000` error codes (R21-nit-1). */
+function describeLocalizedMrsFuncMcuError(code: number): string {
+  switch (code) {
+    case 10001:
+      return t('mrsFuncErr10001');
+    case 10002:
+      return t('mrsFuncErr10002');
+    case 10006:
+      return t('mrsFuncErr10006');
+    case 10007:
+      return t('mrsFuncErr10007');
+    case 10009:
+      return t('mrsFuncErr10009');
+    default:
+      return t('mrsFuncErrGeneric', String(code));
+  }
+}
 
 /**
  * What a download will actually flash for this project — the .template
@@ -58,47 +76,7 @@ function inferFlashAddressFromSources(project: MrsProject): string | undefined {
   }
 }
 
-/**
- * Target-chip guard (MRS2/MRS3 parity): MRS refuses a download whose project
- * chip family differs from the chip on the link — with MRVC a CH32V307
- * project flashed into a CH32V407 board goes through and the board never
- * runs. Both sides resolve to the SDK flash-control id: the project through
- * MRS2's own chain (.template → SDK chip db, including the per-model
- * "special" override in flash.json), the link through GetLinkedMCUID — the
- * same query MRS uses to report the current chip model, and the same id
- * space MRS passes to MRSFunc_FlashOperationExB (whose DLL-side check
- * answers "Chip type mismatch." 10006). MRVC flashes through OpenOCD, so the
- * comparison has to happen before the spawn instead.
- *
- * The comparison itself lives in chipTargetMismatch() (pure, tested); this
- * wrapper only supplies the environment. The query result is passed as
- * trusted ONLY when its init sequence completed ('ok') — a raw GetLinkedMCUID
- * answers the LINK's own id, and 6 is both LinkE's id and CH32V30x's family
- * id, which would silently pass a real mismatch. Every other failure mode
- * (no SDK, no wchlink.wcfg, no link, no FFI bridge, upgrade-needed, unknown
- * id) also resolves to "unknown" and lets the download proceed unchanged.
- */
-async function chipFamilyMismatch(
-  install: MrsInstall,
-  project: MrsProject,
-  linkIndex?: number,
-  signal?: AbortSignal
-): Promise<{ connected: string; expected: string } | undefined> {
-  if (!fs.existsSync(wchlinkFirmwareCfgPath(install))) return undefined;
-  const db = scanChipDb(chipDbRoot(install.resourcesDir));
-  if (!db.available) return undefined;
-  // guardLinkedChip resolves the project target BEFORE querying: a
-  // .template-less EVT project has no target chip to compare against, so the
-  // link query (a PowerShell round trip on Windows) is skipped entirely
-  return guardLinkedChip(db, project.template.values, async () => {
-    try {
-      const r = await runWlinkOp(install, 'queryMcuId', { chipId: 0, clkSpeed: 1, dbgMode: 0, linkIndex, signal });
-      return { result: r.result, initState: r.initState };
-    } catch {
-      return {};
-    }
-  });
-}
+export { evaluatePreflightSlotGuard };
 
 export interface BatchDeviceOutcome {
   device: WchLinkDevice;
@@ -672,7 +650,8 @@ async function downloadProjectInner(
   if (isCancelled()) return cancelled();
 
   const cfg = vscode.workspace.getConfiguration('mrvc');
-  const openocd = cfg.get<string>('openocd.path') || install.openocdExe;
+  // R20-P3-5: normalize non-string / whitespace `mrvc.openocd.path` identically to powerCycle & debugConfig.
+  const openocd = resolveOpenocd(cfg, install);
   const boardCfg = selectBoardCfg(view, cfg);
   // power-off-reset download: de-energise before the session, the script
   // brings the rail back up (prepareFlash powerOn as its FIRST step) — the
@@ -738,17 +717,136 @@ async function downloadProjectInner(
   const cancelBridge = tokenToAbortSignal(token);
   const cancelSignal = cancelBridge.signal;
   try {
-  // Target-chip guard BEFORE the OpenOCD spawn (MRS2/MRS3 behave the same):
-  // a project built for one chip family must not be flashed into another.
-  // Only an explicit "download anyway" gets past the dialog — Esc/closing it
-  // cancels, and a cancelled download is reported as not completed (same as
-  // declining the firmware-upgrade prompt below).
-  const mismatch = skipPosixMultiDll ? undefined : await chipFamilyMismatch(install, view, linkTarget.linkIndex, cancelSignal);
-  if (isCancelled()) return cancelled();
+  // Combined pre-download preflight (0.4.2): runs firmware version check AND
+  // target-chip family ID check in ONE single CommunicationLib session (with
+  // live CH375 slot verification on Windows), replacing two separate cold
+  // PowerShell + USB OpenDevice/CloseDevice round-trips.
+  const chipDb = scanChipDb(chipDbRoot(install));
+  const expectedControl = chipDb.available ? chipForTemplate(chipDb, view.template.values) : undefined;
+  let fwCheck: WlinkFirmwareCheck | undefined;
+  let mismatch: { connected: string; expected: string } | undefined;
+  let preMcuId: number | undefined;
+  let preInitOk = false;
+  let preRanAndFailed = false;
+  let preDiagnostic: string | undefined;
+  let preUnavailable = false;
+  let preTouchedBus = false;
+  let preCancelled = false;
+  let slotGuardFailure: string | undefined;
+  const expectedDevName = linkTarget.device?.deviceName ?? linkTarget.guardDeviceName;
+  const queryChipId = Boolean(
+    (expectedControl && expectedControl.id > 0) ||
+      linkTarget.useNativeDll ||
+      (process.platform === 'win32' && expectedDevName) ||
+      String(view.template.values['SDIPrintf'] ?? '').trim().toLowerCase() === 'true'
+  );
+  if (!skipPosixMultiDll) {
+    try {
+      const pre = await runWlinkPreflight(install, {
+        linkIndex: linkTarget.linkIndex ?? 0,
+        // R17-P3-22 / R18-P3-9 / R21-P3-14: also query chipId whenever Windows
+        // slot verification (including default legacy single-probe `guardDeviceName`)
+        // OR SDIPrintf is active so index-0 SDI and 0->1 slot shifts already have `preMcuId`.
+        queryChipId,
+        expectedDeviceName: expectedDevName,
+        wchLinkDll: resolveWchLinkDll(install) ?? undefined,
+        signal: cancelSignal,
+      });
+      if (pre.cancelled || isCancelled()) {
+        preCancelled = true;
+      } else {
+        fwCheck = pre.firmware;
+        preMcuId = pre.mcuId;
+        preInitOk = pre.initState === 'ok';
+        preUnavailable = Boolean(pre.preflightUnavailable);
+        if (!preInitOk || pre.firmware.state === 'error') {
+          preRanAndFailed = true;
+          // R20-nit-6: localize structured preflight failure reasons while keeping
+          // raw low-level firmware/exception messages verbatim.
+          preDiagnostic =
+            pre.firmware.state === 'upgrade-needed'
+              ? t('preDiagUpgradeSkipped')
+              : pre.firmware.error ??
+                (pre.firmware.state === 'no-link' ? t('preDiagNoLink') : t('preDiagPreflightFailed'));
+        } else if (queryChipId) {
+          // R19-P3-11 / R19-nit-5 / R21-nit-1: preflight succeeded (`initState === 'ok'`)
+          // but failed to identify a known target MCU family — record localized failure
+          // so native DLL download never guesses ambiguous `startup_*.S` prefixes.
+          if (typeof pre.mcuId === 'number' && pre.mcuId > 0) {
+            if (chipDb.available && !chipDb.series.some((s) => s.id === pre.mcuId)) {
+              preRanAndFailed = true;
+              preDiagnostic =
+                pre.mcuId >= 10000
+                  ? describeLocalizedMrsFuncMcuError(pre.mcuId)
+                  : t('preDiagUnknownMcuFamily', String(pre.mcuId));
+            }
+          } else {
+            preRanAndFailed = true;
+            preDiagnostic = t('preDiagMcuNotIdentified');
+          }
+        }
+        preTouchedBus =
+          pre.touchedBus ?? (pre.firmware.state === 'up-to-date' || pre.firmware.state === 'upgrade-needed');
+        // R17-P3-1 / R18-P3-8 / R21-P3-14: fail closed whenever Windows device-path
+        // verification failed or timed out, while keeping index-0 OpenOCD working on
+        // partial installs that lack preflight prerequisites (`preflightUnavailable && !useNativeDll`).
+        const slotGuard = evaluatePreflightSlotGuard({
+          platform: process.platform,
+          expectedDeviceName: expectedDevName,
+          slotStatus: pre.slotStatus,
+          matchedIndex: pre.matchedIndex,
+          firmwareError: pre.firmware.error,
+          preflightUnavailable: pre.preflightUnavailable,
+          useNativeDll: linkTarget.useNativeDll,
+          operation: 'download',
+        });
+        if (!slotGuard.ok) {
+          slotGuardFailure =
+            slotGuard.kind === 'missing'
+              ? pre.firmware.error
+                ? t('wchLinkSlotMissingDetail', pre.firmware.error)
+                : t('wchLinkSlotMissing')
+              : slotGuard.kind === 'lookup-error'
+                ? t('wchLinkSlotLookupError', pre.firmware.error ?? t('wchLinkSlotLookupReason'))
+                : t('wchLinkSlotVerifyFailedDownload', pre.firmware.error ?? t('wchLinkSlotCheckUnavailable'));
+        } else {
+          // Handoff any live Windows CH375 slot shift detected during preflight so
+          // an index-0 probe that shifted to index >= 1 after re-enumeration routes
+          // through the native DLL channel instead of flashing the wrong slot 0.
+          if (
+            process.platform === 'win32' &&
+            typeof slotGuard.matchedIndex === 'number' &&
+            slotGuard.matchedIndex !== (linkTarget.linkIndex ?? 0)
+          ) {
+            linkTarget = {
+              ...linkTarget,
+              linkIndex: slotGuard.matchedIndex,
+              useNativeDll: slotGuard.matchedIndex >= 1,
+            };
+          }
+          if (expectedControl && expectedControl.id > 0) {
+            mismatch = chipTargetMismatch(chipDb, view.template.values, pre.mcuId, pre.initState === 'ok');
+          }
+        }
+      }
+    } catch (e) {
+      // R19-P3-11: an unexpected preflight exception also counts as a failed
+      // preflight so native DLL download does not silently guess `startup_*.S`.
+      preRanAndFailed = true;
+      preDiagnostic = e instanceof Error ? e.message : String(e);
+      if (process.platform === 'win32' && expectedDevName) {
+        slotGuardFailure = t('wchLinkSlotVerifyFailedDownload', preDiagnostic);
+      }
+    }
+  }
+  if (preCancelled || isCancelled()) return cancelled();
+  if (slotGuardFailure) return fail(slotGuardFailure);
+  let pausedForModal = false;
   if (mismatch) {
     if (batch?.suppressUi) {
       return fail(t('downloadAllChipMismatch', mismatch.connected, mismatch.expected));
     }
+    pausedForModal = true;
     const proceed = t('chipMismatchContinue');
     const pick = await vscode.window.showWarningMessage(
       t('chipMismatchPrompt', mismatch.connected, mismatch.expected),
@@ -758,48 +856,36 @@ async function downloadProjectInner(
     );
     if (pick !== proceed) return false;
   }
-
-  // WCH-Link firmware check (0.2.8, READ-ONLY — detect only): an out-of-date
-  // link firmware misbehaves during flashing. Best-effort and silent on any
-  // check failure; an upgrade-needed result offers the WCH-LinkUtility route
-  // instead of MRVC flashing the link itself (parity with MRS's pre-download
-  // doUpdate check). Runs before the OpenOCD spawn so the USB device is free.
-  // The result also feeds the power-off gate below (link model — no second
-  // bridge round trip for it).
-  let fwCheck: WlinkFirmwareCheck | undefined;
-  if (!skipPosixMultiDll) {
-    try {
-      fwCheck = await checkWCHLinkFirmware(install, undefined, process.platform, linkTarget.linkIndex, cancelSignal);
-      const fw = fwCheck;
-      if (fw.state === 'upgrade-needed') {
-        if (batch?.suppressUi) {
-          batch.onLog(t('downloadAllFwWarn', formatLinkVersion(fw.currentVersion), formatLinkVersion(fw.expectedVersion)));
-        } else {
-          const openUtil = t('wchLinkFwOpenUtility');
-          const continueBtn = t('wchLinkFwContinue');
-          const pick = await vscode.window.showWarningMessage(
-            t('wchLinkFwUpdateNeeded', fw.linkName ?? 'WCH-Link', formatLinkVersion(fw.currentVersion), formatLinkVersion(fw.expectedVersion)),
-            { modal: true },
-            openUtil,
-            continueBtn
-          );
-          // ONLY an explicit "flash anyway" proceeds — Esc/closing the dialog
-          // (undefined) cancels the download, matching MRS's doUpdate where a
-          // dismissed confirmation aborts instead of flashing with a known-bad
-          // link firmware (round2 §5)
-          if (pick === continueBtn) {
-            // fall through to the download
-          } else {
-            if (pick === openUtil) onRequestUtility?.();
-            return false;
-          }
-        }
+  if (fwCheck?.state === 'upgrade-needed') {
+    const fw = fwCheck;
+    if (batch?.suppressUi) {
+      batch.onLog(t('downloadAllFwWarn', formatLinkVersion(fw.currentVersion), formatLinkVersion(fw.expectedVersion)));
+    } else {
+      pausedForModal = true;
+      const openUtil = t('wchLinkFwOpenUtility');
+      const continueBtn = t('wchLinkFwContinue');
+      const pick = await vscode.window.showWarningMessage(
+        t('wchLinkFwUpdateNeeded', fw.linkName ?? 'WCH-Link', formatLinkVersion(fw.currentVersion), formatLinkVersion(fw.expectedVersion)),
+        { modal: true },
+        openUtil,
+        continueBtn
+      );
+      if (pick === continueBtn) {
+        // fall through to the download
+      } else {
+        if (pick === openUtil) onRequestUtility?.();
+        return false;
       }
-    } catch {
-      // the firmware check must never block or crash a download
     }
   }
   if (isCancelled()) return cancelled();
+  // Brief USB/SDI settle delay after the out-of-process preflight closes its
+  // CH375 handle so the immediately spawned OpenOCD / native flash process does
+  // not hit a 0-ms driver handle release or SDI state-machine race.
+  if (preTouchedBus && !pausedForModal) {
+    await new Promise((r) => setTimeout(r, 100));
+    if (isCancelled()) return cancelled();
+  }
 
   // Resolve chipId / clkSpeed / dbgMode / addr when SDI Printf OR Windows
   // native multi-link flash (linkIndex >= 1) needs them.
@@ -809,9 +895,32 @@ async function downloadProjectInner(
   let sdiDbg = 0;
   let sdiAddr = 0;
   if (sdiPrintf || linkTarget.useNativeDll) {
-    const db = scanChipDb(chipDbRoot(install.resourcesDir));
-    const control = db.available ? chipForTemplate(db, view.template.values) : undefined;
-    sdiChipId = control && control.id > 0 ? control.id : 0;
+    sdiChipId = expectedControl && expectedControl.id > 0 ? expectedControl.id : 0;
+    // R18-P3-9: always accept trusted live `preMcuId` for BOTH native DLL and
+    // index-0 OpenOCD SDIPrintf when `.template` lacks chip metadata.
+    if (sdiChipId <= 0 && preInitOk && typeof preMcuId === 'number' && preMcuId > 0 && chipDb.series.some((s) => s.id === preMcuId)) {
+      sdiChipId = preMcuId;
+    }
+    if (sdiChipId <= 0 && linkTarget.useNativeDll && chipDb.available) {
+      try {
+        // R19-P3-4 / R19-P3-11 / R19-nit-7: live hardware `preMcuId` already ran
+        // above; only fall back to `.template` Target Path hints when preflight
+        // was unavailable, did not fail, or the user explicitly chose "Flash anyway"
+        // on `upgrade-needed`. Never guess ambiguous `startup_*.S` after failure.
+        if (preUnavailable || !preRanAndFailed || fwCheck?.state === 'upgrade-needed') {
+          sdiChipId = inferChipIdFromSources(chipDb, [], view.template.values);
+        }
+        if (sdiChipId <= 0 && !preRanAndFailed) {
+          const srcPaths: string[] = [];
+          for (const files of scanSources(view.cproject).values()) {
+            for (const f of files) srcPaths.push(f.fullpath);
+          }
+          sdiChipId = inferChipIdFromSources(chipDb, srcPaths, view.template.values);
+        }
+      } catch {
+        // best-effort source prefix inference
+      }
+    }
     const clk = Number((view.template.values['CLKSpeed'] ?? '1').trim());
     sdiClk = clk === 2 || clk === 3 ? clk : 1;
     sdiDbg = (view.template.values['DebugInterfaceMode'] ?? '0').trim() === '1' ? 1 : 0;
@@ -819,7 +928,11 @@ async function downloadProjectInner(
     sdiAddr = Number.isFinite(parsed) ? parsed : 0;
   }
   if (linkTarget.useNativeDll && sdiChipId <= 0) {
-    return fail(t('wchLinkNativeFlashNoChipId', project.projectName, String(linkTarget.linkIndex ?? '?')));
+    return fail(
+      preDiagnostic
+        ? t('wchLinkNativeFlashNoChipIdDiag', project.projectName, String(linkTarget.linkIndex ?? '?'), preDiagnostic)
+        : t('wchLinkNativeFlashNoChipId', project.projectName, String(linkTarget.linkIndex ?? '?'))
+    );
   }
 
   const powerBatchUi = batch
@@ -886,7 +999,7 @@ async function downloadProjectInner(
       powerOn: powerOff ? powerOn : undefined,
       flashType: view.template.values['Flash Type'],
       linkIndex: linkTarget.linkIndex,
-      expectedDeviceName: linkTarget.device?.deviceName,
+      expectedDeviceName: expectedDevName,
       wchLinkDll: resolveWchLinkDll(install) ?? undefined,
     };
     let res: Awaited<ReturnType<typeof runWlinkFlash>> | undefined;
@@ -1101,6 +1214,9 @@ async function downloadProjectInner(
           flashAddress: sdiAddr,
           flashPath: hex,
           linkIndex: linkTarget.linkIndex,
+          ...(process.platform === 'win32' && expectedDevName
+            ? { expectedDeviceName: expectedDevName, wchLinkDll: resolveWchLinkDll(install) ?? undefined }
+            : {}),
           signal: cancelSignal,
         });
         if (!r.ok) {

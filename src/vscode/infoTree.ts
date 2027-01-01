@@ -23,6 +23,7 @@ import { ProjectStore, selectMrsInstall } from './projects';
 import { sdiPrintfStatus } from '../core/sdiState';
 import { powerOutputRail } from '../core/powerState';
 import { isMultiLinkEffective, readWchLinkBinding } from '../core/wlinkDevices';
+import { resolveEffectiveWchLinkConfig } from './wlinkPicker';
 import { t } from '../core/i18n';
 
 interface InfoRow extends vscode.TreeItem {}
@@ -48,12 +49,17 @@ export class InfoTreeProvider implements vscode.TreeDataProvider<InfoRow> {
     const rows: InfoRow[] = [];
 
     // 1. effective configuration — clicking opens the extension settings
+    const verSuffix = install?.mrsVersion ? ` (${install.mrsVersion})` : '';
     const kindText = install
-      ? `${install.label} · ${install.kind === 'ide' ? 'IDE' : t('infoKindToolchain')}`
+      ? `${install.label}${verSuffix} · ${install.kind === 'ide' ? 'IDE' : t('infoKindToolchain')}`
       : t('infoNoConfig');
     const config = new vscode.TreeItem(kindText, vscode.TreeItemCollapsibleState.None);
     config.description = install ? install.root : undefined;
-    config.tooltip = `${kindText}${selection.pinnedFellBack ? t('infoPinFallback') : ''}${install ? '\n' + install.root : ''}`;
+    const extraTip =
+      install && install.appResourcesDir && install.appResourcesDir !== install.resourcesDir
+        ? `\nMRSResources: ${install.resourcesDir}`
+        : '';
+    config.tooltip = `${kindText}${selection.pinnedFellBack ? t('infoPinFallback') : ''}${install ? '\n' + install.root : ''}${extraTip}`;
     config.command = { command: 'mrvc.openSettings', title: t('infoOpenSettings') };
     config.iconPath = new vscode.ThemeIcon(install?.kind === 'toolchain' ? 'wrench' : 'vm');
     rows.push(config);
@@ -64,13 +70,12 @@ export class InfoTreeProvider implements vscode.TreeDataProvider<InfoRow> {
     projectRow.iconPath = new vscode.ThemeIcon('folder-active');
     rows.push(projectRow);
 
-    // 2b. Multi-WCH-Link binding row (0.4.1): always shown when multiDevice is
-    // enabled, and also surfaced with an inactive hint when multiDevice is off
-    // but the active project has a saved binding (P3-2).
-    const cfg = vscode.workspace.getConfiguration('mrvc');
-    const multiEnabled = cfg.get<boolean>('wchlink.multiDevice', false);
-    const savedBinding = project ? readWchLinkBinding(project.root) : null;
-    if (multiEnabled) {
+    // 2b. Multi-WCH-Link binding row (0.4.1 / 0.4.2): shown whenever multiDevice
+    // is enabled OR the active project carries an explicit saved binding (both
+    // route downloads by binding when 2+ probes are attached on a full MRS IDE).
+    const { multiEnabled, defaultDeviceId: defaultDev } = resolveEffectiveWchLinkConfig(project?.root, { vscodeApi: vscode });
+    const savedBinding = project?.root ? readWchLinkBinding(project.root) : null;
+    if (multiEnabled || savedBinding) {
       const gate = isMultiLinkEffective(true, install);
       if (!gate.enabled) {
         const linkRow = new vscode.TreeItem(t('infoWchLinkRequiresMrs'), vscode.TreeItemCollapsibleState.None);
@@ -80,8 +85,8 @@ export class InfoTreeProvider implements vscode.TreeDataProvider<InfoRow> {
         linkRow.command = { command: 'mrvc.openSettings', title: t('infoOpenSettings') };
         rows.push(linkRow);
       } else {
-        const defaultDev = cfg.get<string>('wchlink.defaultDevice', '').trim();
-        const linkLabel = savedBinding?.label || savedBinding?.deviceId || defaultDev || t('infoWchLinkAuto');
+        const linkLabel =
+          savedBinding?.label || savedBinding?.deviceId || (multiEnabled ? defaultDev : '') || t('infoWchLinkAuto');
         const linkRow = new vscode.TreeItem(linkLabel, vscode.TreeItemCollapsibleState.None);
         linkRow.description = t('infoWchLinkCat');
         linkRow.iconPath = new vscode.ThemeIcon('plug');
@@ -91,14 +96,6 @@ export class InfoTreeProvider implements vscode.TreeDataProvider<InfoRow> {
         }
         rows.push(linkRow);
       }
-    } else if (savedBinding && project) {
-      const linkLabel = `${savedBinding.label || savedBinding.deviceId} ${t('infoWchLinkMultiOffTag')}`;
-      const linkRow = new vscode.TreeItem(linkLabel, vscode.TreeItemCollapsibleState.None);
-      linkRow.description = t('infoWchLinkCat');
-      linkRow.iconPath = new vscode.ThemeIcon('plug');
-      linkRow.tooltip = `${t('infoWchLinkTooltipMultiOff')}\n${savedBinding.deviceId}`;
-      linkRow.command = { command: 'mrvc.selectWchLink', title: t('infoWchLinkSelect'), arguments: [{ project }] };
-      rows.push(linkRow);
     }
 
     // 3. SDI Printf: NOT a hardware read-back — WCH's CommunicationLib only

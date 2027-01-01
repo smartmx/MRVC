@@ -10,7 +10,7 @@ import { isOutsideRelPath } from '../core/macros';
 import { MrsProjectFile, readProjectFile, linkedFolderMap, watchableLinkedDirs } from '../core/projectFile';
 import { migrateLegacyCppNature } from '../core/projectType';
 import { readTemplate, TemplateData } from '../core/templateFile';
-import { selectInstall, InstallSelection, InstallFieldCheck, flavorLabel, launcherFileNames, mergeCustomToolchains, CustomToolchain, MrsInstall, selectToolchain, toolchainArchProblem, ToolchainInfo } from '../core/toolchain';
+import { isToolchainInstalledOnDisk, selectInstall, InstallSelection, InstallFieldCheck, flavorLabel, launcherFileNames, mergeCustomToolchains, CustomToolchain, MrsInstall, selectToolchain, toolchainArchProblem, ToolchainInfo } from '../core/toolchain';
 import { findProjectRoots, isLegalProjectRoot } from '../core/discover';
 import { parseSolution } from '../core/solution';
 import { SOURCE_WATCHER_GLOB, classifySourceExt } from '../core/scan';
@@ -23,7 +23,10 @@ export class MrsProject {
   cproject!: Cproject;
   template!: TemplateData;
   /** lazily computed kernel info; null = stale, undefined = no kernel */
-  private kernelInfo: { kernelName: string; isMaster?: boolean; mate?: string } | null | undefined = null;
+  private kernelInfo:
+    | { kernelName: string; isMaster?: boolean; mate?: string; masterGdbPort?: number; slaveGdbPort?: number }
+    | null
+    | undefined = null;
   /** memoized selectToolchain result (0.3.0-3): builds, the info view and
    *  the terminal all resolve the same pure lookup repeatedly — a hit skips
    *  it. The POSIX arch check in toolchain() deliberately stays OUTSIDE the
@@ -32,6 +35,8 @@ export class MrsProject {
    *  memo-key input changing). */
   private toolchainMemoKey = '';
   private toolchainMemoValue: ToolchainInfo | null = null;
+  private cprojectDiskRaw = '';
+  private templateReloadFailed = false;
 
   constructor(root: string) {
     this.root = root;
@@ -39,13 +44,63 @@ export class MrsProject {
   }
 
   reload(): void {
+    // R22-nit-6 / R22-nit-7: load all files into locals BEFORE committing to
+    // instance fields so a read/parse error never leaves a half-committed model
+    // or advances `cprojectDiskRaw` prematurely. When `.template` is temporarily
+    // unreadable on an already-loaded project, keep the previous template and
+    // mark `templateReloadFailed` for retry so `.cproject`-driven build/clean
+    // pre-flights stay unaffected.
+    const nextProjectFile = readProjectFile(this.root);
+    const nextProjectName = nextProjectFile.name || path.basename(this.root);
+    const cpPath = path.join(this.root, '.cproject');
+    const nextRaw = fs.existsSync(cpPath) ? fs.readFileSync(cpPath, 'utf-8') : '';
+    const nextCproject = Cproject.load(this.root);
+    let nextTemplate: TemplateData;
+    let templateFailed = false;
+    try {
+      nextTemplate = readTemplate(this.root);
+    } catch (e) {
+      if (this.template) {
+        nextTemplate = this.template;
+        templateFailed = true;
+      } else {
+        throw e;
+      }
+    }
     this.kernelInfo = null;
     this.toolchainMemoKey = '';
     this.toolchainMemoValue = null;
-    this.projectFile = readProjectFile(this.root);
-    this.projectName = this.projectFile.name || path.basename(this.root);
-    this.cproject = Cproject.load(this.root);
-    this.template = readTemplate(this.root);
+    this.projectFile = nextProjectFile;
+    this.projectName = nextProjectName;
+    this.cproject = nextCproject;
+    this.cprojectDiskRaw = nextRaw;
+    this.template = nextTemplate;
+    this.templateReloadFailed = templateFailed;
+  }
+
+  /** Reload from disk if `.cproject` changed externally ahead of the file
+   *  watcher (R20-P3-16 / R20-P3-19 / R21-P3-10 / R21-P3-11). Compares raw
+   *  text so same-length / same-ms edits (e.g. `.15` -> `.12`) are always
+   *  caught without redundant XML re-parsing when unchanged, and fails closed
+   *  when `.cproject` has been deleted, replaced by a directory, or made
+   *  unreadable on disk. */
+  reloadIfDiskChanged(): boolean {
+    const cpPath = path.join(this.root, '.cproject');
+    const raw = fs.readFileSync(cpPath, 'utf-8');
+    if (raw === this.cprojectDiskRaw) {
+      if (this.templateReloadFailed) {
+        try {
+          this.template = readTemplate(this.root);
+          this.templateReloadFailed = false;
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+    this.reload();
+    return true;
   }
 
   /** drop the memoized toolchain (config-change invalidation) */
@@ -125,9 +180,15 @@ export class MrsProject {
   }
 
   toolchain(install: MrsInstall | null, request: string): ToolchainInfo | null {
-    // memoized pure resolution (0.3.0-3) — the arch judgment below still
-    // runs on every call on purpose
-    const key = `${install?.root ?? ''}|${request}|${this.cproject.rvGccVersion}|${this.cproject.storedPrefix}`;
+    // memoized pure resolution (0.3.0-3) — include each toolchain's live
+    // on-disk availability bit so classic-layout `status:2` pre-listed
+    // toolchains invalidate the memo as soon as their compiler binary appears
+    // or disappears on disk across every project and consumer (R20-P3-15).
+    const tcSig =
+      install?.toolchains
+        ?.map((t) => `${t.name}:${t.dir}:${isToolchainInstalledOnDisk(t) ? '1' : '0'}`)
+        .join(',') ?? '';
+    const key = `${install?.root ?? ''}|${tcSig}|${request}|${this.cproject.rvGccVersion}|${this.cproject.storedPrefix}`;
     if (key !== this.toolchainMemoKey) {
       this.toolchainMemoKey = key;
       this.toolchainMemoValue = selectToolchain(install, request, this.cproject.rvGccVersion, this.cproject.storedPrefix);
@@ -156,7 +217,9 @@ export class MrsProject {
    * projects — CH32H417 EVT solutions carry V3F/V5F pairs. Cached per
    * reload: the tree calls this for every rendered row.
    */
-  get kernel(): { kernelName: string; isMaster?: boolean; mate?: string } | undefined {
+  get kernel():
+    | { kernelName: string; isMaster?: boolean; mate?: string; masterGdbPort?: number; slaveGdbPort?: number }
+    | undefined {
     if (this.kernelInfo !== null) return this.kernelInfo;
     const read = (f: string): Record<string, unknown> | undefined => {
       try {
@@ -165,17 +228,50 @@ export class MrsProject {
         return undefined;
       }
     };
-    let result: { kernelName: string; isMaster?: boolean; mate?: string } | undefined;
+    const parsePort = (v: unknown): number | undefined => {
+      const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d+$/.test(v.trim()) ? Number(v.trim()) : NaN;
+      return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : undefined;
+    };
+    const extractPorts = (
+      obj: Record<string, unknown> | undefined
+    ): { masterGdbPort?: number; slaveGdbPort?: number } => {
+      const dbg = (obj?.debugOptions ?? obj?.debug_options) as Record<string, unknown> | undefined;
+      if (!dbg || typeof dbg !== 'object') return {};
+      const masterGdbPort = parsePort(dbg.masterGDBPort ?? dbg.masterGdbPort);
+      const slaveGdbPort = parsePort(dbg.slaveGDBPort ?? dbg.slaveGdbPort);
+      return {
+        ...(masterGdbPort !== undefined ? { masterGdbPort } : {}),
+        ...(slaveGdbPort !== undefined ? { slaveGdbPort } : {}),
+      };
+    };
+    let result:
+      | { kernelName: string; isMaster?: boolean; mate?: string; masterGdbPort?: number; slaveGdbPort?: number }
+      | undefined;
+    // R17-P2-2: construct kernel strictly from whitelisted, type-checked fields
+    // so untrusted top-level `slaveGdbPort`/`masterGdbPort` strings in `.kernel`
+    // or `.wvproj` can never bypass `parsePort` and inject OpenOCD `-c` commands.
+    const buildKernel = (
+      src: Record<string, unknown>,
+      ports: { masterGdbPort?: number; slaveGdbPort?: number }
+    ): { kernelName: string; isMaster?: boolean; mate?: string; masterGdbPort?: number; slaveGdbPort?: number } => ({
+      kernelName: src.kernelName as string,
+      ...(typeof src.isMaster === 'boolean' ? { isMaster: src.isMaster } : {}),
+      ...(typeof src.mate === 'string' ? { mate: src.mate } : {}),
+      ...ports,
+    });
     const file = read(path.join(this.root, '.kernel'));
     if (file && typeof file.kernelName === 'string') {
-      result = file as { kernelName: string; isMaster?: boolean; mate?: string };
+      result = buildKernel(file, extractPorts(file));
     } else {
       const wvproj = read(path.join(this.root, `${this.projectName}.wvproj`)) as
-        | { basic?: { kernel?: { kernelName?: string } } }
+        | { basic?: { kernel?: Record<string, unknown> }; debugOptions?: Record<string, unknown> }
         | undefined;
       const k = wvproj?.basic?.kernel;
       if (k && typeof k.kernelName === 'string') {
-        result = k as { kernelName: string; isMaster?: boolean; mate?: string };
+        result = buildKernel(k, {
+          ...extractPorts(wvproj as Record<string, unknown>),
+          ...extractPorts(k),
+        });
       }
     }
     this.kernelInfo = result;
@@ -468,7 +564,7 @@ export class ProjectStore implements vscode.Disposable {
     }    await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(wsFile), { forceNewWindow: true });
   }
 
-  add(root: string): MrsProject | null {
+  add(root: string, opts?: { quietDuplicateError?: boolean }): MrsProject | null {
     // legality (0.2.8, single contract with discover.ts): a valid MRS
     // project carries ALL THREE files — the 工程名.wvproj open marker and
     // the companions .project (parseable description) and .cproject (build
@@ -500,10 +596,19 @@ export class ProjectStore implements vscode.Disposable {
     try {
       const key = ProjectStore.key(root);
       // re-adding an existing root must reuse the instance: replacing it
-      // would orphan store.active (the old object stops receiving reloads)
+      // would orphan store.active (the old object stops receiving reloads).
+      // R20-P3-22: only clear any revival watcher AFTER `new MrsProject(root)`
+      // succeeds, so a half-written `.cproject` throwing during revival keeps
+      // watching for subsequent writes instead of losing auto-revival.
       const existing = this.projects.get(key);
-      if (existing) return existing;
+      if (existing) {
+        this.revivalWarned.delete(key);
+        this.clearRevivalWatcher(root);
+        return existing;
+      }
       const proj = new MrsProject(root);
+      this.revivalWarned.delete(key);
+      this.clearRevivalWatcher(root);
       // one-time repair for projects converted by MRVC <= 0.2.2 (legacy nature
       // id): normalize it and mirror the C options BEFORE the watcher starts,
       // so the writes don't bounce back as watcher reloads
@@ -527,7 +632,13 @@ export class ProjectStore implements vscode.Disposable {
       this._onDidChangeProjects.fire({ roots: [proj.root] });
       return proj;
     } catch (e) {
-      vscode.window.showErrorMessage(t('openProjectFailed', msg(e)));
+      const detail = msg(e);
+      if (opts?.quietDuplicateError) {
+        const key = ProjectStore.key(root);
+        if (this.revivalWarned.get(key) === detail) return null;
+        this.revivalWarned.set(key, detail);
+      }
+      vscode.window.showErrorMessage(t('openProjectFailed', detail));
       return null;
     }
   }
@@ -571,6 +682,7 @@ export class ProjectStore implements vscode.Disposable {
   remove(root: string): void {
     this.projects.delete(ProjectStore.key(root));
     this.unwatchProject(root);
+    this.clearRevivalWatcher(root);
     if (this._active && ProjectStore.key(this._active.root) === ProjectStore.key(root)) {
       this._active = this.projects.values().next().value ?? null;
     }
@@ -712,8 +824,50 @@ export class ProjectStore implements vscode.Disposable {
   private watchProject(root: string): void {
     const key = ProjectStore.key(root);
     if (this.watchers.has(key)) return;
-    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root, '{.project,.cproject,.template}'));
+    // R17-P3-15: include `.kernel` and `*.wvproj` so external dual-core role/port edits invalidate `kernelInfo` cache
+    const watcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(root, '{.project,.cproject,.template,.kernel,*.wvproj}')
+    );
+    let wvprojDeleteTimer: NodeJS.Timeout | undefined;
+    const clearWvprojDeleteTimer = () => {
+      if (wvprojDeleteTimer) {
+        clearTimeout(wvprojDeleteTimer);
+        wvprojDeleteTimer = undefined;
+      }
+    };
+    const scheduleIllegalCheck = () => {
+      clearWvprojDeleteTimer();
+      wvprojDeleteTimer = setTimeout(() => {
+        wvprojDeleteTimer = undefined;
+        if (!isLegalProjectRoot(root)) {
+          this.remove(root);
+          if (fs.existsSync(root)) {
+            this.watchWvprojRevival(root);
+          }
+        } else {
+          onChange();
+        }
+      }, 150);
+    };
     const onChange = () => {
+      // R19-P3-9 / R20-P3-21: do not let an unrelated `.cproject`/`.kernel` edit
+      // cancel a pending delete debounce OR immediately remove without arming a
+      // revival watcher when `*.wvproj` disappeared mid-save.
+      if (!isLegalProjectRoot(root)) {
+        if (!wvprojDeleteTimer) {
+          if (
+            fs.existsSync(path.join(root, '.project')) &&
+            fs.existsSync(path.join(root, '.cproject'))
+          ) {
+            scheduleIllegalCheck();
+          } else {
+            this.remove(root);
+            if (fs.existsSync(root)) this.watchWvprojRevival(root);
+          }
+        }
+        return;
+      }
+      clearWvprojDeleteTimer();
       const p = this.projects.get(key);
       if (p) {
         try {
@@ -735,13 +889,29 @@ export class ProjectStore implements vscode.Disposable {
         this._onDidChangeProjects.fire({ roots: [p.root] });
       }
     };
-    const onDelete = () => {
+    const onDelete = (uri?: vscode.Uri) => {
+      const base = uri ? path.basename(uri.fsPath).toLowerCase() : '';
       // the legality contract broken (either required file deleted
       // externally) means the project is gone — drop it from the store
       // instead of keeping a zombie that would build from stale config
-      // (round2 §3: .cproject-only deletion previously kept the project)
+      // (round2 §3: .cproject-only deletion previously kept the project).
+      // R18-P3-5 / R19-P3-9 / R20-P3-21: debounce `*.wvproj` deletion briefly
+      // (150ms) so atomic delete+recreate saves of `*.wvproj` do not eject the
+      // project; if it is still absent after 150ms (or if `.project`/`.cproject`
+      // were deleted while the folder survives), remove and attach a revival
+      // watcher so later restoration automatically restores the project.
       if (!isLegalProjectRoot(root)) {
+        if (base.endsWith('.wvproj')) {
+          scheduleIllegalCheck();
+          return;
+        }
+        clearWvprojDeleteTimer();
         this.remove(root);
+        if (fs.existsSync(root)) this.watchWvprojRevival(root);
+        return;
+      }
+      if (!base || base === '.kernel' || base === '.template' || base.endsWith('.wvproj')) {
+        onChange();
       }
     };
     // source-file watcher per project root: covers solution members that
@@ -751,6 +921,7 @@ export class ProjectStore implements vscode.Disposable {
     const srcWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root, SOURCE_WATCHER_GLOB));
     const srcBump = (uri: vscode.Uri) => this.noteSourceFileChange(uri);
     this.watchers.set(key, [
+      { dispose: clearWvprojDeleteTimer },
       watcher,
       watcher.onDidChange(onChange),
       watcher.onDidCreate(onChange),
@@ -783,6 +954,112 @@ export class ProjectStore implements vscode.Disposable {
    *  when the configuration set changes — see syncOutputWatchers) */
   private readonly outputWatchers = new Map<string, vscode.Disposable[]>();
   private readonly outputWatchGlob = new Map<string, string>();
+  /** lightweight revival watchers for projects temporarily removed when their
+   *  `*.wvproj` disappeared (>150ms atomic save / git checkout) — R19-P3-9 */
+  private readonly revivalWatchers = new Map<string, vscode.Disposable[]>();
+  /** deduplicates repeated `openProjectFailed` error toasts while a revival
+   *  target's `.cproject` is being rewritten across multiple events (R21-nit-18). */
+  private readonly revivalWarned = new Map<string, string>();
+  /** bounded grace lifetime before cleaning up a revival watcher whose `.project`
+   *  or `.cproject` companion was permanently removed while the other stays (R21-nit-15). */
+  static revivalOrphanTtlMs = 60_000;
+
+  private clearRevivalWatcher(root: string): void {
+    const key = ProjectStore.key(root);
+    this.revivalWarned.delete(key);
+    const list = this.revivalWatchers.get(key);
+    if (list) {
+      for (const d of list) d.dispose();
+      this.revivalWatchers.delete(key);
+    }
+  }
+
+  private watchWvprojRevival(root: string): void {
+    const key = ProjectStore.key(root);
+    this.clearRevivalWatcher(root);
+    const watcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(root, '{*.wvproj,.project,.cproject}')
+    );
+    let dropTimer: NodeJS.Timeout | undefined;
+    let abandonTimer: NodeJS.Timeout | undefined;
+    const clearDropTimer = () => {
+      if (dropTimer) {
+        clearTimeout(dropTimer);
+        dropTimer = undefined;
+      }
+    };
+    const clearAbandonTimer = () => {
+      if (abandonTimer) {
+        clearTimeout(abandonTimer);
+        abandonTimer = undefined;
+      }
+    };
+    const armOrphanCheck = () => {
+      // R20-P3-22 / R21-nit-15 / R22-nit-5: debounce transient `.project`/`.cproject`
+      // deletions (500 ms for atomic saves) and apply a bounded orphan lifetime
+      // (default 60 s) when only one companion was permanently deleted while the
+      // directory stays.
+      clearDropTimer();
+      dropTimer = setTimeout(() => {
+        dropTimer = undefined;
+        const rootExists = fs.existsSync(root);
+        const hasProject = rootExists && fs.existsSync(path.join(root, '.project'));
+        const hasCproject = rootExists && fs.existsSync(path.join(root, '.cproject'));
+        if (!rootExists || (!hasProject && !hasCproject)) {
+          this.clearRevivalWatcher(root);
+          return;
+        }
+        if ((!hasProject || !hasCproject) && !abandonTimer) {
+          abandonTimer = setTimeout(() => {
+            abandonTimer = undefined;
+            if (!isLegalProjectRoot(root)) {
+              this.clearRevivalWatcher(root);
+            }
+          }, ProjectStore.revivalOrphanTtlMs);
+        }
+      }, 500);
+    };
+    const tryRevive = () => {
+      if (isLegalProjectRoot(root)) {
+        clearDropTimer();
+        clearAbandonTimer();
+        // R20-P3-22 / R21-nit-18: keep watching if `add(root)` fails on a partially
+        // written `.cproject`, while suppressing duplicate `openProjectFailed` toasts.
+        const added = this.add(root, { quietDuplicateError: true });
+        if (added) this.clearRevivalWatcher(root);
+        return;
+      }
+      // R22-nit-5: never cancel an active drop/abandon timer on events that leave
+      // the project illegal; if neither timer is armed while a companion is still
+      // missing, re-arm the bounded orphan check immediately.
+      if (!dropTimer && !abandonTimer) {
+        armOrphanCheck();
+      }
+    };
+    const onRemoved = () => {
+      armOrphanCheck();
+    };
+    this.revivalWatchers.set(key, [
+      {
+        dispose: () => {
+          clearDropTimer();
+          clearAbandonTimer();
+        },
+      },
+      watcher,
+      watcher.onDidCreate(tryRevive),
+      watcher.onDidChange(tryRevive),
+      watcher.onDidDelete(onRemoved),
+    ]);
+    // R22-nit-5: when entering revival because `.project` or `.cproject` was
+    // directly deleted from an active project (no further delete events will
+    // arrive on the new watcher), arm the bounded orphan TTL right away.
+    const initHasProject = fs.existsSync(path.join(root, '.project'));
+    const initHasCproject = fs.existsSync(path.join(root, '.cproject'));
+    if (!initHasProject || !initHasCproject) {
+      armOrphanCheck();
+    }
+  }
 
   /** re-align the linked-dir watchers with the project's CURRENT links:
    *  dispose the stale, watch the new (an absent directory is skipped —
@@ -903,6 +1180,10 @@ export class ProjectStore implements vscode.Disposable {
     }
     this.outputWatchers.clear();
     this.outputWatchGlob.clear();
+    for (const list of this.revivalWatchers.values()) {
+      for (const d of list) d.dispose();
+    }
+    this.revivalWatchers.clear();
     if (this.treeDirsTimer) clearTimeout(this.treeDirsTimer);
     this._onDidChange.dispose();
     this._onDidChangeProjects.dispose();
@@ -967,10 +1248,16 @@ const cppNatureMigrated = new Set<string>();
  *  "did the user set it" bookkeeping. */
 export function selectMrsInstall(): InstallSelection {
   const cfg = vscode.workspace.getConfiguration('mrvc');
-  const mrs2 = cfg.get<string>('mrs2InstallPath', '');
-  const mrs3 = cfg.get<string>('mrs3InstallPath', '');
-  const toolchain = cfg.get<string>('toolchainOnlyPath', '');
-  const version = cfg.get<string>('mrsVersion', 'auto');
+  // R17-P3-14: guard raw settings values against non-string JSON types so
+  // malformed settings.json never crashes selectInstall or rejects activation.
+  const asStr = (k: string, fallback = ''): string => {
+    const v: unknown = cfg.get(k);
+    return typeof v === 'string' ? v : fallback;
+  };
+  const mrs2 = asStr('mrs2InstallPath', '');
+  const mrs3 = asStr('mrs3InstallPath', '');
+  const toolchain = asStr('toolchainOnlyPath', '');
+  const version = asStr('mrsVersion', 'auto');
   // the schema defaults tell a suggestion apart from a user choice: a missing
   // default path is normal (warn only about values the user picked). The
   // schema defaults are EMPTY since the cross-platform settings — the
@@ -995,6 +1282,13 @@ export function selectMrsInstall(): InstallSelection {
   return installCache.selection;
 }
 
+/** Clear the cached MRS install probe so newly installed toolchains (e.g.
+ *  GCC8/GCC12 downloaded in MounRiver Studio while VS Code is open) are picked
+ *  up on the next lookup without requiring a window reload. */
+export function refreshInstallCache(): void {
+  installCache = null;
+}
+
 /** test seam (0.3.0-3): how many times the cached selection actually
  *  re-invoked selectInstall — repeated builds with unchanged settings must
  *  not re-validate the installation at all */
@@ -1011,7 +1305,8 @@ export function getInstall(): MrsInstall | null {
   // installed ones — every consumer (build, IntelliSense, flash, CMake)
   // resolves toolchains through this function
   const cfg = vscode.workspace.getConfiguration('mrvc');
-  const custom = cfg.get<CustomToolchain[]>('customToolchains', []);
+  const rawCustom: unknown = cfg.get('customToolchains');
+  const custom = Array.isArray(rawCustom) ? (rawCustom as CustomToolchain[]) : [];
   return mergeCustomToolchains(selection.install, custom);
 }
 

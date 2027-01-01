@@ -1,7 +1,8 @@
 # MRS2/MRS3 烧录、调试与芯片操作
 
-> **实证版本**：本篇结论核对于 **MRS2 `2.0.0`** 与 **MRS3 `3.0.0`** 的 Windows 安装及 V300
-> 解包树；OpenOCD = `0.11.0+dev-snapshot`（2026-08-25 构建，两代同版）。底层协议
+> **实证版本**：本篇结论核对于 **MRS2 `2.0.0`**、**MRS3 `3.0.0`**（Windows 安装及 V300
+> 解包树）与 **MRS3 `3.2.0`**（Windows `IDE/` + `MRSResources/` 拆分布局）；OpenOCD =
+> `0.11.0+dev-snapshot`（两代同版，MRS 3.2.0 组件包 v2.16+）。底层协议
 > （FlashOperationExB 位掩码、SDI PRINT、doUpdate、wlinke 命令族）与 DLL/OpenOCD 二进制绑定，
 > **未来 MRS 版本的行为未知**——降级顺序：①先按所属大版本（MRS2/MRS3）的已知协议/路径尝试；
 > ②行为对不上时以实际探测为准（定位安装 → 检查 OpenOCD/cfg/DLL 是否在位 → 小步试跑），
@@ -9,9 +10,10 @@
 
 ## 烧录引擎（OpenOCD + WCH-Link）
 
-可执行文件：`$MRS/resources/app/resources/<平台层>/components/WCH/OpenOCD/OpenOCD/bin/openocd`
-（Windows `openocd.exe`，Linux/macOS `openocd`；纯工具链包在
-`<根>/OpenOCD/OpenOCD/bin/openocd`）。MRS2/MRS3 同路径、同为 openocd 0.11.0+dev-snapshot；
+可执行文件：经典布局为 `$MRS/resources/app/resources/<平台层>/components/WCH/OpenOCD/OpenOCD/bin/openocd`
+（Windows MRS 3.2.0+ 为 `$MRS/MRSResources/components/WCH/OpenOCD/OpenOCD/bin/openocd.exe`；
+Windows `openocd.exe`，Linux/macOS `openocd`；纯工具链包在
+`<根>/OpenOCD/OpenOCD/bin/openocd`）。两代均为 openocd 0.11.0+dev-snapshot；
 Windows 是 32 位宿主，Linux x86-64 / macOS arm64 与 IDE 同架构。**cfg 集随包略有差异**：
 Linux/macOS 可能没有 `wch32f103.cfg` / `openocd_gdlink_riscv.cfg`，macOS 多
 `openocd_jlink.cfg`（以实际 `bin/` 目录为准，不要硬编码完整列表）。
@@ -34,7 +36,7 @@ Linux/macOS 可能没有 `wch32f103.cfg` / `openocd_gdlink_riscv.cfg`，macOS �
 | 能力 | Windows | Linux | macOS |
 |---|---|---|---|
 | OpenOCD CLI | `openocd.exe` | `openocd` | `openocd` |
-| WCH-LinkUtility（GUI） | 有（`Others/SWDTool`） | 无 | 无 |
+| WCH-LinkUtility（GUI） | 有（经典 `Others/SWDTool/default`；Windows MRS 3.2.0+ `MRSResources/components/WCH/LinkUtility/default`） | 无 | 无 |
 | wlink 底层操作库 | `McuCompilerDll.dll`（P/Invoke，实测） | `libmcuupdate.so`（进程内 FFI，**未实测**） | `libmcuupdate.dylib`（进程内 FFI，**未实测**） |
 | USB 权限 | WCH 驱动 | udev 规则 | 驱动/权限 |
 | 实测状态 | 完整 | OpenOCD 路径在位，USB 烧录**未实测** | **未实测 / 实验性** |
@@ -120,12 +122,13 @@ erase → `verify_image` → `poll off` + `reset run` → `shutdown`）。自己
 
 ## WCH-Link 底层操作（读保护/chipID/存储分配等）
 
-GUI 路径：`Others/SWDTool`（WCH-LinkUtility）——读保护开关、固件升级等
+GUI 路径：经典布局 `components/WCH/Others/SWDTool/default`（Windows MRS 3.2.0+ 为 `MRSResources/components/WCH/LinkUtility/default`，下称 WCH-LinkUtility）——读保护开关、固件升级等
 深度操作优先引导用户用它（注意 `WCH-LinkUtility` 无法打开 `1a86:8012` DAP 模式探针；当恰好连接 1 台非 CH549 DAP 探针且 `CommunicationLib` 可用时，可通过扩展 **Select WCH-Link Debugger** / 下载提示调用原生 `CommunicationLib` 一键切回 RV 模式；同时连接 ≥ 2 台 DAP 探针请先断开其他探针再切换或使用 MounRiver Studio；缺 `CommunicationLib` 时不提供一键按钮，旧版 CH549 需在 MounRiver Studio 中刷写固件）。**该 GUI 只在 Windows 安装里提供**；Linux/macOS 没有它，底层操作
 走下面的原生库。
 
-**三平台同一套原生库**：wlink 底层操作的事实引擎在
-`components/WCH/Others/CommunicationLib/default/`，按平台换文件名（MRS 自己的扩展在 POSIX 上
+**三平台同一套原生库**：wlink 底层操作的事实引擎在经典布局
+`components/WCH/Others/CommunicationLib/default/`（Windows MRS 3.2.0+ 为扁平路径
+`MRSResources/components/WCH/CommunicationLib/default/`），按平台换文件名（MRS 自己的扩展在 POSIX 上
 就是进程内 FFI 加载它们）：
 
 | 平台 | 库文件 | 同目录依赖 / 附带物 |
@@ -151,7 +154,7 @@ GUI 路径：`Others/SWDTool`（WCH-LinkUtility）——读保护开关、固件
   （`SetTargetChip + 操作`）是 MRVC 先例；若某平台/某芯片上操作整体失败，先回 MRS 扩展
   bundle（`extensions/mrs-team.mrs-vscode/out/extension.js`）对照 `doUpdate` 做了什么再补齐。
 - **Windows 命令行路径（MRVC 先例，实测）**：用与库**位数匹配**的 PowerShell P/Invoke
-  （取 `Others\CommunicationLib\default\` 那份；OpenOCD bin 里另有一份 32 位拷贝、匹配 32 位
+  （取 `CommunicationLib/default/` 那份：经典布局在 `components/WCH/Others/CommunicationLib/default/`，Windows MRS 3.2.0+ 在 `MRSResources/components/WCH/CommunicationLib/default/`；OpenOCD bin 里另有一份 32 位拷贝、匹配 32 位
   openocd.exe，不要拿它当桥）：
   - **宿主位数随安装代次**：MRS2 的 DLL 是 32 位 → 用
     `%SystemRoot%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe`；MRS3 的是 64 位 → 用
@@ -246,7 +249,7 @@ MRS 下载前做固件检查（`McuCompiler_CompareVersion` + `wchlink.wcfg`）�
 - **linkID → 型号 → payload**：0/1=WCH-Link（CH549；DAP 变体查 `CH549Ver_ARM`）；2/18=
   WCH-LinkE（chipType CH32V305 → **查 CH32V307 键**）；4=WCH-DAPLink（CH32V203）；5/133=
   WCH-LinkW（CH32V208）。
-- **payload 目录**：`Others/Firmware_Link/default/`，命名 `FIRMWARE_<chipType>.BIN`（JS 探测
+- **payload 目录**：经典布局 `components/WCH/Others/Firmware_Link/default/`，Windows MRS 3.2.0+ 为扁平 `MRSResources/components/WCH/Firmware_Link/default/`，命名 `FIRMWARE_<chipType>.BIN`（JS 探测
   `.BIN`，磁盘实体是 `.bin` 兜底；DAP 变体 `FIRMWARE_DAP_CH549.BIN`）——**引用安装组件**，
   不要拷进工程或打包。同目录 `wchlink.wcfg` = 期望版本表（`[Default]` 段 5 键；**两代安装的
   值可不同**：MRS2 实测 `CH32V307Ver=42`、MRS3=43——以实际读到的文件为准）。GUI 显示

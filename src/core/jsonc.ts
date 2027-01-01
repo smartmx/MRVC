@@ -142,11 +142,12 @@ export function skipWs(s: string, p: number): number {
   return p;
 }
 
-/** whitespace between the line start and pos (non-whitespace becomes spaces:
- * still a usable indent even when pos is not the first token of its line) */
+/** whitespace between the line start and pos (non-whitespace and any leading
+ * UTF-8 BOM become empty: still a usable indent even when pos is not the first
+ * token of its line or line 1 starts with U+FEFF — R20-P3-4) */
 export function indentOf(s: string, pos: number): string {
   const lineStart = s.lastIndexOf('\n', pos - 1) + 1;
-  return s.slice(lineStart, pos).replace(/\S/g, '');
+  return s.slice(lineStart, pos).replace(/[\uFEFF\S]/g, '');
 }
 
 export function reindent(json: string, indent: string): string {

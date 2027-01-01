@@ -12,7 +12,7 @@ import { getInstall, MrsProject } from './projects';
 import { clampPowerOffDelay, freshLogPath, powerPassVerdict, preparePowerPass } from '../core/powerCycle';
 import { cleanupFlashScript, freshFlashScriptTag, PowerVoltage } from '../core/flash';
 import { MrsInstall } from '../core/toolchain';
-import { checkWCHLinkFirmware, linkSupportsPowerOutput, runWlinkPower, WlinkFirmwareCheck } from '../core/wlink';
+import { checkWCHLinkFirmware, evaluatePreflightSlotGuard, linkSupportsPowerOutput, runWlinkPower, runWlinkPreflight, WlinkFirmwareCheck } from '../core/wlink';
 import { powerOutputRail } from '../core/powerState';
 import { writePowerAck, fingerprintPowerPlan } from '../core/flashAck';
 import { getLanguage, t } from '../core/i18n';
@@ -64,11 +64,15 @@ function logPath(project: MrsProject, base: string, attempt: number, logTag?: st
 export function selectBoardCfg(project: MrsProject, cfg: vscode.WorkspaceConfiguration): string {
   const install = getInstall();
   if (!install) return '';
-  const override = cfg.get<string>('openocd.config');
+  // R19-P3-3: guard non-string settings values so malformed settings.json never leaks into CLI args
+  const rawOverride = cfg.get<unknown>('openocd.config');
+  const override = typeof rawOverride === 'string' ? rawOverride.trim() : '';
   if (override) return override;
   const binDir = path.dirname(install.openocdCfg);
   if (project.kernel) return path.join(binDir, 'wch-dual-core.cfg');
-  const tc = project.toolchain(install, cfg.get<string>('toolchain', 'auto'));
+  const rawTc = cfg.get<unknown>('toolchain', 'auto');
+  const tcReq = typeof rawTc === 'string' && rawTc.trim() ? rawTc.trim() : 'auto';
+  const tc = project.toolchain(install, tcReq);
   if (tc && tc.prefix.startsWith('arm')) return path.join(binDir, 'wch-arm.cfg');
   return install.openocdCfg;
 }
@@ -182,7 +186,9 @@ export async function executeFlashTask(
 
 /** the openocd binary for a download/power run: the explicit setting wins */
 export function resolveOpenocd(cfg: vscode.WorkspaceConfiguration, install: MrsInstall): string {
-  return cfg.get<string>('openocd.path') || install.openocdExe;
+  const raw = cfg.get<unknown>('openocd.path');
+  const custom = typeof raw === 'string' ? raw.trim() : '';
+  return custom || install.openocdExe;
 }
 
 /**
@@ -242,7 +248,7 @@ async function runPowerPass(opts: {
     if (opts.token?.isCancellationRequested) return false;
     const cancelBridge = tokenToAbortSignal(opts.token);
     const linkIndex = opts.linkTarget.linkIndex;
-    const expectedDeviceName = opts.linkTarget.device?.deviceName;
+    const expectedDeviceName = opts.linkTarget.device?.deviceName ?? opts.linkTarget.guardDeviceName;
     const wchLinkDll = resolveWchLinkDll(opts.install) ?? undefined;
     const targetLabel = opts.linkTarget.device?.label ?? `#${linkIndex}`;
     const installRef = opts.install;
@@ -582,14 +588,71 @@ async function powerOffResetInner(
   install: MrsInstall,
   linkTarget: ResolvedLinkTarget
 ): Promise<void> {
+  // R20-P3-14 / R21-P3-13 / R21-nit-16 / P2-1: verify Windows CH375 device
+  // identity on the manual Power-Off Reset entry across ALL slots (both slot 0
+  // and linkIndex >= 1 native targets carrying deviceName/guardDeviceName),
+  // applying CH375SetTimeoutEx, live hotplug re-targeting (0 <-> >=1), firmware
+  // result reuse, and the 100 ms preTouchedBus USB settle gap before power passes.
+  let fwCheck: WlinkFirmwareCheck | undefined;
+  let preTouchedBus = false;
+  const expectedDevName = linkTarget.device?.deviceName ?? linkTarget.guardDeviceName;
+  if (process.platform === 'win32' && expectedDevName) {
+    try {
+      const pre = await runWlinkPreflight(install, {
+        linkIndex: linkTarget.linkIndex ?? 0,
+        queryChipId: false,
+        expectedDeviceName: expectedDevName,
+        wchLinkDll: resolveWchLinkDll(install) ?? undefined,
+      });
+      preTouchedBus = Boolean(pre.touchedBus);
+      const slotGuard = evaluatePreflightSlotGuard({
+        platform: process.platform,
+        expectedDeviceName: expectedDevName,
+        slotStatus: pre.slotStatus,
+        matchedIndex: pre.matchedIndex,
+        firmwareError: pre.firmware.error,
+        preflightUnavailable: pre.preflightUnavailable,
+        initState: pre.initState,
+        useNativeDll: Boolean(linkTarget.useNativeDll),
+        operation: 'power reset',
+      });
+      if (!slotGuard.ok) {
+        const localizedErr =
+          slotGuard.kind === 'missing'
+            ? pre.firmware.error
+              ? t('wchLinkSlotMissingDetail', pre.firmware.error)
+              : t('wchLinkSlotMissing')
+            : slotGuard.kind === 'lookup-error'
+              ? t('wchLinkSlotLookupError', pre.firmware.error ?? t('wchLinkSlotLookupReason'))
+              : t('wchLinkSlotVerifyFailedPower', pre.firmware.error ?? t('wchLinkSlotCheckUnavailable'));
+        vscode.window.showErrorMessage(localizedErr);
+        return;
+      }
+      fwCheck = pre.firmware;
+      if (typeof slotGuard.matchedIndex === 'number' && slotGuard.matchedIndex !== (linkTarget.linkIndex ?? 0)) {
+        linkTarget = {
+          ...linkTarget,
+          linkIndex: slotGuard.matchedIndex,
+          useNativeDll: slotGuard.matchedIndex >= 1,
+        };
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      vscode.window.showErrorMessage(t('wchLinkSlotVerifyFailedPower', msg));
+      return;
+    }
+  }
   // the plain WCH-Link cannot switch the rail — fail fast with the reason
   // (skip POSIX libmcuupdate query when >=2 links are connected; OpenOCD enforces it)
   if (!(process.platform !== 'win32' && linkTarget.multiActive && (linkTarget.connectedCount ?? 0) >= 2)) {
-    const notice = powerLinkUnsupportedNotice(await queryLinkModelForPower(install, linkTarget.linkIndex));
+    const notice = powerLinkUnsupportedNotice(fwCheck ?? (await queryLinkModelForPower(install, linkTarget.linkIndex)));
     if (notice) {
       await vscode.window.showWarningMessage(notice, { modal: true });
       return;
     }
+  }
+  if (preTouchedBus) {
+    await sleep(100);
   }
   const cfg = vscode.workspace.getConfiguration('mrvc');
   const openocd = resolveOpenocd(cfg, install);

@@ -23,6 +23,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { MCP_EXPORT_PACKAGE_NAME } from '../core/mcpExport';
+import { setMemorySnapshotWarnHandler } from '../core/memoryUsage';
 import { callTool, listTools, setServerShuttingDown, terminateChildren, SUPPORTED_PROTOCOL_VERSION } from './tools';
 
 /** version string of a package.json (undefined when absent/unreadable/wrong package) */
@@ -164,6 +165,11 @@ async function dispatch(msg: JsonRpcRequest): Promise<void> {
 }
 
 function main(): void {
+  // R20-P3-12 / R4-P3-1: route throttled memory-snapshot persistence warnings
+  // to stderr (stdout carries MCP JSON-RPC frames exclusively).
+  setMemorySnapshotWarnHandler((m) => {
+    process.stderr.write(`[mrvc-mcp] ${m}\n`);
+  });
   process.stderr.write(`[mrvc-mcp] server ready (v${serverVersion}) — protocol ${SUPPORTED_PROTOCOL_VERSION}\n`);
   let buffer = '';
   process.stdin.setEncoding('utf8');

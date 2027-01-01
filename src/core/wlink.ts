@@ -26,328 +26,70 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { StringDecoder } from 'string_decoder';
-import { spawn, ChildProcess } from 'child_process';
-import { MrsInstall } from './toolchain';
+import { MrsInstall, resolveWchComponentDir } from './toolchain';
+import {
+  bridgePowerShell,
+  buildPsCachedTypePrelude,
+  CommLib,
+  execFileCancellable,
+  ExecCancellableResult,
+  killChildTree,
+  mcuLibFileName,
+  OP_LOGIC_PATH,
+  peMachine,
+  POWERSHELL_X64,
+  POWERSHELL_X86,
+  psAssemblyCacheDir,
+  resolveCommLib,
+  resolveWchLinkDll,
+  setBridgeShuttingDown,
+  terminateBridgeChildren,
+} from './wlinkBridge';
+import {
+  buildPsFirmwareCheckScript,
+  buildPsFlashScript,
+  buildPsPowerScript,
+  buildPsPreflightScript,
+  buildPsScript,
+  buildPsSwitchDapToRvScript,
+  flashOperationFlags,
+  WlinkArgs,
+  WlinkFlashOptions,
+  WlinkOp,
+  WlinkPowerOptions,
+  WlinkPreflightOptions,
+} from './wlinkScripts';
 
-export interface ExecCancellableResult {
-  stdout: string;
-  stderr: string;
-  exitCode: number | null;
-  cancelled: boolean;
-  timedOut: boolean;
-  error?: string;
-}
-
-/** Bridge children spawned by `execFileCancellable` that have not closed yet.
- *  The MCP server reaps them on exit next to its own `runProcess` children:
- *  a native flash that outlived the server would keep writing the target after
- *  the device lock was already released by the exit hook. */
-const liveBridgeChildren = new Set<ChildProcess>();
-let bridgeShuttingDown = false;
-
-/** Prevent new bridge child spawns during server shutdown (R8-P2-4). */
-export function setBridgeShuttingDown(shuttingDown: boolean): void {
-  bridgeShuttingDown = shuttingDown;
-}
-
-/** Kill every bridge child still alive and drain until empty or deadline (R8-P2-4). */
-export async function terminateBridgeChildren(): Promise<void> {
-  const deadline = Date.now() + 2500;
-  while (liveBridgeChildren.size > 0 && Date.now() < deadline) {
-    const running = [...liveBridgeChildren];
-    for (const proc of running) killChildTree(proc);
-    const remainingMs = Math.max(50, deadline - Date.now());
-    await Promise.race([
-      Promise.allSettled(
-        running.map((proc) =>
-          (proc.exitCode ?? null) !== null || (proc.signalCode ?? null) !== null
-            ? Promise.resolve()
-            : new Promise<void>((resolve) => proc.once('close', () => resolve()))
-        )
-      ),
-      new Promise<void>((resolve) => setTimeout(resolve, remainingMs)),
-    ]);
-    // Remove children that already exited even if `close` hasn't fired yet
-    for (const proc of running) {
-      if ((proc.exitCode ?? null) !== null || (proc.signalCode ?? null) !== null) {
-        liveBridgeChildren.delete(proc);
-      }
-    }
-    if (running.length === liveBridgeChildren.size && running.every((p) => liveBridgeChildren.has(p))) {
-      break;
-    }
-  }
-  liveBridgeChildren.clear();
-}
-
-/** Terminate a child process AND its process tree (Windows: taskkill /T /F;
- *  POSIX: SIGKILL to detached process group). Never throws. */
-export function killChildTree(proc: ChildProcess): void {
-  // an already-exited child (its `close` event may still be pending) must not
-  // be taskkill'ed: the pid may already belong to another process
-  if ((proc.exitCode ?? null) !== null || (proc.signalCode ?? null) !== null) return;
-  const pid = proc.pid;
-  if (process.platform === 'win32') {
-    if (pid) {
-      try {
-        const killer = spawn(
-          path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
-          ['/PID', String(pid), '/T', '/F'],
-          { windowsHide: true, stdio: 'ignore' }
-        );
-        const direct = (): void => {
-          try {
-            proc.kill();
-          } catch {
-            // already gone
-          }
-        };
-        killer.on('error', direct);
-        killer.on('close', (code) => {
-          if (code !== 0) direct();
-        });
-        return;
-      } catch {
-        // fall through to direct kill
-      }
-    }
-    try {
-      proc.kill();
-    } catch {
-      // already gone
-    }
-    return;
-  }
-  if (pid) {
-    try {
-      process.kill(-pid, 'SIGKILL');
-      return;
-    } catch {
-      // group gone — direct kill below
-    }
-  }
-  try {
-    proc.kill();
-  } catch {
-    // already gone
-  }
-}
-
-/** Spawn a short-lived bridge command with AbortSignal cancellation, timeout,
- *  and full process-tree cleanup (0.4.1 P1-3). Never throws. */
-export function execFileCancellable(
-  exe: string,
-  args: string[],
-  opts: { timeout: number; signal?: AbortSignal; maxBytes?: number; onStdoutLine?: (line: string) => void }
-): Promise<ExecCancellableResult> {
-  if (bridgeShuttingDown || opts.signal?.aborted) {
-    return Promise.resolve({ stdout: '', stderr: '', exitCode: null, cancelled: true, timedOut: false, error: 'operation cancelled' });
-  }
-  const maxBytes = opts.maxBytes ?? 8 * 1024 * 1024;
-  return new Promise((resolve) => {
-    let proc: ChildProcess;
-    try {
-      proc = spawn(exe, args, {
-        detached: process.platform !== 'win32',
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch (e) {
-      resolve({ stdout: '', stderr: '', exitCode: null, cancelled: false, timedOut: false, error: e instanceof Error ? e.message : String(e) });
-      return;
-    }
-    liveBridgeChildren.add(proc);
-    proc.once('close', () => liveBridgeChildren.delete(proc));
-    proc.once('error', () => liveBridgeChildren.delete(proc));
-    const stdoutDec = new StringDecoder('utf8');
-    const stderrDec = new StringDecoder('utf8');
-    let stdout = '';
-    let stderr = '';
-    let stdoutLineBuf = '';
-    const emitStdoutLines = (text: string, flush = false): void => {
-      if (!opts.onStdoutLine) return;
-      stdoutLineBuf += text;
-      const parts = stdoutLineBuf.split(/\r?\n/);
-      stdoutLineBuf = flush ? '' : (parts.pop() ?? '');
-      for (const line of parts) {
-        if (line.length > 0) {
-          try {
-            opts.onStdoutLine(line);
-          } catch {
-            // callback errors must never break process cleanup
-          }
-        }
-      }
-      if (flush && stdoutLineBuf.length > 0) {
-        const tail = stdoutLineBuf;
-        stdoutLineBuf = '';
-        try {
-          opts.onStdoutLine(tail);
-        } catch {
-          // ignore
-        }
-      }
-    };
-    let settled = false;
-    let cancelled = false;
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let grace: ReturnType<typeof setTimeout> | null = null;
-    const finish = (res: ExecCancellableResult): void => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (grace) clearTimeout(grace);
-      if (onAbort) opts.signal?.removeEventListener('abort', onAbort);
-      resolve(res);
-    };
-    const flushStreams = (): void => {
-      const remOut = stdoutDec.end();
-      if (stdout.length < maxBytes) stdout += remOut;
-      emitStdoutLines(remOut, true);
-      if (stderr.length < maxBytes) stderr += stderrDec.end();
-    };
-    const scheduleGrace = (): void => {
-      if (grace) return;
-      grace = setTimeout(() => {
-        flushStreams();
-        finish({
-          stdout,
-          stderr,
-          exitCode: null,
-          cancelled,
-          timedOut,
-          error: cancelled ? 'operation cancelled' : timedOut ? `operation timed out after ${opts.timeout} ms` : undefined,
-        });
-      }, 1000);
-    };
-    proc.stdout?.on('data', (chunk: Buffer | string) => {
-      const text = typeof chunk === 'string' ? chunk : stdoutDec.write(chunk);
-      if (stdout.length < maxBytes) stdout += text;
-      emitStdoutLines(text, false);
-    });
-    proc.stderr?.on('data', (chunk: Buffer | string) => {
-      if (stderr.length < maxBytes) stderr += typeof chunk === 'string' ? chunk : stderrDec.write(chunk);
-    });
-    const onAbort = (): void => {
-      if (settled || cancelled) return;
-      cancelled = true;
-      killChildTree(proc);
-      scheduleGrace();
-    };
-    opts.signal?.addEventListener('abort', onAbort, { once: true });
-    if (opts.signal?.aborted) onAbort();
-    if (opts.timeout > 0) {
-      timer = setTimeout(() => {
-        if (settled || timedOut) return;
-        timedOut = true;
-        killChildTree(proc);
-        scheduleGrace();
-      }, opts.timeout);
-    }
-    proc.on('error', (e) => {
-      flushStreams();
-      finish({ stdout, stderr, exitCode: null, cancelled, timedOut, error: e.message });
-    });
-    proc.on('close', (code) => {
-      flushStreams();
-      finish({
-        stdout,
-        stderr,
-        exitCode: code,
-        cancelled,
-        timedOut,
-        error: cancelled
-          ? 'operation cancelled'
-          : timedOut
-            ? `operation timed out after ${opts.timeout} ms`
-            : code !== 0 && !stdout.trim()
-              ? stderr.trim() || `process exited with code ${code}`
-              : undefined,
-      });
-    });
-  });
-}
-
-const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
-export const POWERSHELL_X86 = path.join(systemRoot, 'SysWOW64', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-export const POWERSHELL_X64 = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-/** the 32-bit bridge path (MRS2's DLL bitness); kept for compatibility */
-export const OP_LOGIC_PATH = POWERSHELL_X86;
-
-/** PE COFF machine type of a file (0x14c = i386, 0x8664 = x64), null when
- *  the file is not a readable PE image */
-export function peMachine(file: string): number | null {
-  let fd: number | undefined;
-  try {
-    fd = fs.openSync(file, 'r');
-    const dos = Buffer.alloc(4);
-    if (fs.readSync(fd, dos, 0, 4, 0x3c) !== 4) return null;
-    const lfanew = dos.readUInt32LE(0);
-    const head = Buffer.alloc(6);
-    if (fs.readSync(fd, head, 0, 6, lfanew) !== 6) return null;
-    if (head.readUInt32LE(0) !== 0x00004550) return null; // "PE\0\0"
-    return head.readUInt16LE(4);
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // best-effort close
-      }
-    }
-  }
-}
-
-/** the PowerShell whose bitness matches the CommunicationLib DLL — a host of
- *  the other bitness cannot load it (an unknown image keeps the historical
- *  32-bit choice) */
-export function bridgePowerShell(dll: string): string {
-  return peMachine(dll) === 0x8664 ? POWERSHELL_X64 : POWERSHELL_X86;
-}
-
-export interface CommLib {
-  dir: string;
-  mcuDll: string;
-  usbDll: string;
-}
-
-/** the CommunicationLib native library file name for the host OS — the same
- *  MRSFunc_* export family ships as PE/SO/dylib (platform param is a test
- *  seam: resolvers are exercised for linux/darwin shapes on any host) */
-export function mcuLibFileName(platform: NodeJS.Platform = process.platform): string {
-  if (platform === 'darwin') return 'libmcuupdate.dylib';
-  if (platform === 'win32') return 'McuCompilerDll.dll';
-  return 'libmcuupdate.so';
-}
-
-/** CommunicationLib/default + load.wcfg -> { mcudll, libdll }. Windows reads
- *  MRS's load.wcfg (mcudll=/libdll= entries); POSIX ships no load.wcfg — the
- *  libmcuupdate.* name is fixed by the MRS packages, so it resolves directly. */
-export function resolveCommLib(install: MrsInstall, platform: NodeJS.Platform = process.platform): CommLib | null {
-  const dir = path.join(install.resourcesDir, 'components', 'WCH', 'Others', 'CommunicationLib', 'default');
-  if (platform !== 'win32') {
-    const mcu = path.join(dir, mcuLibFileName(platform));
-    if (!fs.existsSync(mcu)) return null;
-    return { dir, mcuDll: mcu, usbDll: '' };
-  }
-  const wcfg = path.join(dir, 'load.wcfg');
-  try {
-    let mcuDll = '';
-    let usbDll = '';
-    for (const line of fs.readFileSync(wcfg, 'utf-8').split(/\r?\n/)) {
-      if (line.startsWith('mcudll=')) mcuDll = line.slice(7).trim();
-      else if (line.startsWith('libdll=')) usbDll = line.slice(7).trim();
-    }
-    if (!mcuDll) return null;
-    return { dir, mcuDll: path.join(dir, mcuDll), usbDll: usbDll ? path.join(dir, usbDll) : '' };
-  } catch {
-    return null;
-  }
-}
+export {
+  bridgePowerShell,
+  buildPsCachedTypePrelude,
+  buildPsFirmwareCheckScript,
+  buildPsFlashScript,
+  buildPsPowerScript,
+  buildPsPreflightScript,
+  buildPsScript,
+  buildPsSwitchDapToRvScript,
+  CommLib,
+  execFileCancellable,
+  ExecCancellableResult,
+  flashOperationFlags,
+  killChildTree,
+  mcuLibFileName,
+  OP_LOGIC_PATH,
+  peMachine,
+  POWERSHELL_X64,
+  POWERSHELL_X86,
+  psAssemblyCacheDir,
+  resolveCommLib,
+  resolveWchLinkDll,
+  setBridgeShuttingDown,
+  terminateBridgeChildren,
+  WlinkArgs,
+  WlinkFlashOptions,
+  WlinkOp,
+  WlinkPowerOptions,
+  WlinkPreflightOptions,
+};
 
 /**
  * The koffi surface MRVC uses. koffi ships as a real dependency (static
@@ -361,241 +103,6 @@ interface KoffiLib {
 }
 interface KoffiLike {
   load(path: string): KoffiLib;
-}
-
-export type WlinkOp =
-  | 'queryMcuId'
-  | 'queryRpt'
-  | 'enableRpt'
-  | 'disableRpt'
-  | 'disableDbg'
-  | 'clearCodeFlash'
-  | 'getMemType'
-  | 'setMemType'
-  /** reset the target with SDI printf enabled — MRS's own post-flash step
-   *  (MRSFunc_FlashOperationExB with flags RESET|SDIPrintf). Needed because
-   *  the link only forwards printf data after this vendor sequence; plain
-   *  SetSDIPrn or OpenOCD's sdi_printf leave the link in a state where the
-   *  next reset does not reach the CDC port. */
-  | 'sdiPrint';
-
-export interface WlinkArgs {
-  /** chip id from the series flash.json */
-  chipId: number;
-  /** CLK speed: 1=High 2=Middle 3=Low */
-  clkSpeed: number;
-  /** debug interface mode: 0=1-wire 1=2-wires */
-  dbgMode: number;
-  /** ClearCodeFlash sub-mode: 0=By Pin NRST 1=By Power */
-  eraseMode?: number;
-  /** SetMemType select value */
-  memVal?: number;
-  /** the install's wchlink.wcfg — required by the queryMcuId init sequence
-   * (Windows transport; POSIX derives it from the install) */
-  wcfgPath?: string;
-  /** sdiPrint: .template Address as a number (unused by the flag set but
-   *  required by the DLL signature) */
-  flashAddress?: number;
-  /** sdiPrint: resolved target file (unused by the flag set but required by
-   *  the DLL signature) */
-  flashPath?: string;
-  /** Multi-WCH-Link enumeration index (0..15, 0.4.1). Omitted when multi-link
-   *  mode is off so legacy single-link behavior and DLL calls stay unchanged. */
-  linkIndex?: number;
-  /** Optional AbortSignal to cancel the out-of-process Windows PowerShell bridge (0.4.1 P1-3). */
-  signal?: AbortSignal;
-}
-
-/**
- * The P/Invoke declaration block. The DLL exports ONLY the MRSFunc_* names
- * (verified from its export table), while the script bodies call the short
- * names — so each method is declared under the name the body uses and bound
- * to the real export through EntryPoint. Without EntryPoint every operation
- * failed with "does not contain a method named QueryRProtect" (the DLL was
- * never reached). Exports/signatures follow MRS2's own koffi bindings.
- */
-function psDeclarations(): string {
-  const decl = (name: string, entry: string, sig: string): string =>
-    `  [DllImport("McuCompilerDll.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "${entry}")]\n` +
-    `  public static extern int ${name}(${sig});\n`;
-  return `
-$code = @'
-using System;
-using System.Runtime.InteropServices;
-public static class McuLink {
-` +
-    decl('QueryRProtect', 'MRSFunc_QueryRProtect', 'int chipId, int clk') +
-    decl('EnableRProtect', 'MRSFunc_EnableRProtect', 'int chipId, int clk') +
-    decl('DisableRProtect', 'MRSFunc_DisableRProtect', 'int chipId, int clk') +
-    decl('DisableDbgInterface', 'MRSFunc_DisableDbgInterface', 'int chipId, int clk') +
-    decl('GetLinkedMCUID', 'MRSFunc_GetLinkedMCUID', '') +
-    decl('GetMemType', 'MRSFunc_GetMemType', 'int chipId, int clk') +
-    decl('SetMemType', 'MRSFunc_SetMemType', 'int chipId, int clk, int val') +
-    decl('ClearCodeFlash', 'MRSFunc_ClearCodeFlash', 'int chipId, int clk, int mode') +
-    decl('SetTargetChip', 'McuCompiler_SetTargetChip', 'int chipId, int dbgMode') +
-    decl('SetLinkIndex', 'McuCompiler_SetLinkIndex', 'int index') +
-    decl('OpenDevice', 'McuCompiler_OpenDevice', '') +
-    decl('CloseDevice', 'McuCompiler_CloseDevice', '') +
-    decl('CompareVersion', 'McuCompiler_CompareVersion', 'string path, ref int a, ref int b') +
-    // sdiPrint only: MRSFunc_FlashOperationExB is the same entry MRS2's
-    // DownloadOperation binds; flags = RESET(1) | SDIPrintf(16) performs the
-    // one sequence the WCH link needs before it forwards SDI data.
-    decl('GetDeviceVersion', 'McuCompiler_GetDeviceVersion', 'ref int a, ref int b') +
-    decl('FlashOperationExB', 'MRSFunc_FlashOperationExB', 'int chipId, int clk, int flags, uint address, string path') +
-    `
-}
-'@;
-Add-Type -TypeDefinition $code;
-`;
-}
-
-/**
- * Characters Windows PowerShell's tokenizer treats as single-quote
- * delimiters BESIDES the ASCII one (the "smart quotes" it accepts for
- * authoring convenience). The `'`-doubling escape does not neutralize them,
- * so a path carrying one could break out of a quoted argument — refuse such
- * values outright (code-review H1; they do not occur in real paths, and
- * silently rewriting them would point the DLL at a different file).
- */
-const PS_CURLY_QUOTES = /[\u2018\u2019\u201A\u201B]/;
-
-function assertPsSafePath(value: string, what: string): void {
-  if (/[\x00-\x1f]/.test(value)) {
-    throw new Error(`${what} contains unsafe control characters`);
-  }
-  if (PS_CURLY_QUOTES.test(value)) {
-    throw new Error(`${what} contains a character PowerShell treats as a string delimiter (\u2018/\u2019/\u201A/\u201B): ${value}`);
-  }
-}
-
-function assertPsInt(value: unknown, what: string): void {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
-    throw new Error(`${what} must be an integer (got ${JSON.stringify(value)})`);
-  }
-}
-
-function assertPsUint32(value: unknown, what: string): number {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
-    throw new Error(`${what} must be an unsigned 32-bit integer (got ${JSON.stringify(value)})`);
-  }
-  return value >>> 0;
-}
-
-/** one operation per script; the JSON line on stdout is the result contract */
-export function buildPsScript(commLib: CommLib, op: WlinkOp, args: WlinkArgs): string {
-  const { chipId, clkSpeed, dbgMode } = args;
-  // every interpolated argument is asserted BEFORE any script text is built:
-  // numerics must be real integers (the DLL calls are unquoted in the
-  // script), path-like strings must not carry quote-delimiter characters
-  // (code-review H1). The op itself is already constrained — an unknown one
-  // throws at the switch below before anything is written or executed.
-  assertPsInt(chipId, 'chipId');
-  assertPsInt(clkSpeed, 'clkSpeed');
-  assertPsInt(dbgMode, 'dbgMode');
-  if (args.eraseMode !== undefined) assertPsInt(args.eraseMode, 'eraseMode');
-  if (args.memVal !== undefined) assertPsInt(args.memVal, 'memVal');
-  if (args.flashAddress !== undefined) assertPsInt(args.flashAddress, 'flashAddress');
-  if (args.linkIndex !== undefined) {
-    assertPsInt(args.linkIndex, 'linkIndex');
-    if (args.linkIndex < 0 || args.linkIndex > 15) throw new Error(`linkIndex out of range (0..15): ${args.linkIndex}`);
-  }
-  assertPsSafePath(commLib.dir, 'communication library directory');
-  if (args.wcfgPath !== undefined) assertPsSafePath(args.wcfgPath, 'firmware-config path');
-  if (args.flashPath !== undefined) assertPsSafePath(args.flashPath, 'firmware path');
-  // queryMcuId runs the MRS-parity init sequence first (OpenDevice →
-  // CompareVersion → CloseDevice — MRS2's getChipID RPC runs its firmware
-  // check before the query; without it the raw GetLinkedMCUID returns the
-  // LINK's id (2/6) instead of the MCU family code on some chips/links).
-  // $r.init reports how that sequence ended ('ok' only when the device opened
-  // and CompareVersion said 0): consumers that ACT on the id (the download
-  // chip guard) must not trust anything else.
-  const initQueryMcuId =
-    op === 'queryMcuId'
-      ? `  $r.init = 'missing-wcfg';\n` +
-        (args.wcfgPath
-          ? `  try {\n` +
-            `    $r.init = 'failed';\n` +
-            `    if ([McuLink]::OpenDevice() -eq 0) {\n` +
-            `      try {\n` +
-            `        $ia = 0; $ib = 0;\n` +
-            `        $rc = [McuLink]::CompareVersion('${String(args.wcfgPath).replace(/'/g, "''")}', [ref]$ia, [ref]$ib);\n` +
-            `        if ($rc -eq 0) { $r.init = 'ok' } else { $r.init = 'upgrade-needed' }\n` +
-            `      } finally { [void][McuLink]::CloseDevice(); }\n` +
-            `    }\n` +
-            `  } catch { }\n`
-          : '')
-      : '';
-  const setIdxLine = args.linkIndex !== undefined ? `  [void][McuLink]::SetLinkIndex(${args.linkIndex});\n` : '';
-  const pre =
-    `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);\n` +
-    `Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetDllDirectory(string path);';\n` +
-    `[void][Win32.Native]::SetDllDirectory('${commLib.dir.replace(/'/g, "''")}');\n` +
-    psDeclarations() +
-    `$r = @{op='${op}'};\n` +
-    `try {\n` +
-    setIdxLine +
-    `  if ('${op}' -ne 'queryMcuId' -and '${op}' -ne 'sdiPrint') { ` +
-    `[void][McuLink]::SetTargetChip(${chipId}, ${dbgMode}); }\n`;
-  let body: string;
-  switch (op) {
-    case 'queryMcuId':
-      body = initQueryMcuId + `  $v = [McuLink]::GetLinkedMCUID(); $r.result = $v;\n`;
-      break;
-    case 'queryRpt':
-      body = `  $v = [McuLink]::QueryRProtect(${chipId}, ${clkSpeed}); $r.result = $v;\n`;
-      break;
-    case 'enableRpt':
-      body =
-        `  [void][McuLink]::EnableRProtect(${chipId}, ${clkSpeed}); Start-Sleep -Milliseconds 200;\n` +
-        `  $v = [McuLink]::QueryRProtect(${chipId}, ${clkSpeed}); $r.result = $v; $r.ok = ($v -eq 3);\n`;
-      break;
-    case 'disableRpt':
-      body =
-        `  [void][McuLink]::DisableRProtect(${chipId}, ${clkSpeed}); Start-Sleep -Milliseconds 200;\n` +
-        `  $v = [McuLink]::QueryRProtect(${chipId}, ${clkSpeed}); $r.result = $v; $r.ok = ($v -eq 4);\n`;
-      break;
-    case 'disableDbg':
-      body = `  $v = [McuLink]::DisableDbgInterface(${chipId}, ${clkSpeed}); $r.result = $v;\n`;
-      break;
-    case 'clearCodeFlash': {
-      const mode = args.eraseMode ?? 0;
-      body = `  $v = [McuLink]::ClearCodeFlash(${chipId}, ${clkSpeed}, ${mode}); $r.result = $v; $r.ok = ($v -eq 0);\n`;
-      break;
-    }
-    case 'getMemType':
-      body = `  $v = [McuLink]::GetMemType(${chipId}, ${clkSpeed}); $r.result = $v;\n`;
-      break;
-    case 'setMemType': {
-      const val = args.memVal ?? 0;
-      body = `  $v = [McuLink]::SetMemType(${chipId}, ${clkSpeed}, ${val}); $r.result = $v; $r.ok = ($v -eq 0);\n`;
-      break;
-    }
-    case 'sdiPrint': {
-      // flags 0x11 = RESET | SDIPrintf: the DLL resets the target and leaves
-      // the link forwarding SDI printf. This is the minimal slice of MRS2's
-      // FlashOperationExB (program/verify/erase flags omitted) — the full
-      // call was verified on hardware to print the CH394Q boot banner.
-      const addr = assertPsUint32(args.flashAddress ?? 0, 'flashAddress');
-      const hexPath = String(args.flashPath ?? '').replace(/'/g, "''");
-      body =
-        `  if ([McuLink]::OpenDevice() -ne 0) { $r.error = 'McuCompiler_OpenDevice failed'; }\n` +
-        `  else {\n` +
-        `    try {\n` +
-        `      $ga = 0; $gb = 0; [void][McuLink]::GetDeviceVersion([ref]$ga, [ref]$gb);\n` +
-        `      [void][McuLink]::SetTargetChip(${chipId}, ${dbgMode});\n` +
-        `      $v = [McuLink]::FlashOperationExB(${chipId}, ${clkSpeed}, 17, [uint32]${addr}, '${hexPath}');\n` +
-        `      $r.result = $v; $r.ok = ($v -eq 0);\n` +
-        `    } finally { [void][McuLink]::CloseDevice(); }\n` +
-        `  }\n`;
-      break;
-    }
-    default:
-      throw new Error(`unknown wlink op: ${op}`);
-  }
-  const post =
-    `} catch {\n  $r.error = $_.Exception.Message;\n}\n` +
-    `$r | ConvertTo-Json -Compress | Write-Output;\n`;
-  return pre + body + post;
 }
 
 /** How the queryMcuId init sequence (OpenDevice → CompareVersion →
@@ -840,13 +347,22 @@ export function runWlinkOp(install: MrsInstall, op: WlinkOp, args: WlinkArgs): P
   // (code-review H1 follow-up)
   let script: string;
   let ps1: string;
+  let psDir: string | undefined;
   try {
     script = buildPsScript(commLib, op, psArgs);
-    ps1 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-wlink-')), 'op.ps1');
+    psDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-wlink-'));
+    ps1 = path.join(psDir, 'op.ps1');
     // BOM: Windows PowerShell 5.1 decodes BOM-less scripts as ANSI, which
     // mangles non-ASCII install paths (Chinese folder names are common)
     fs.writeFileSync(ps1, '\uFEFF' + script, 'utf-8');
   } catch (e) {
+    if (psDir) {
+      try {
+        fs.rmSync(psDir, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
     return Promise.resolve({ op, ok: false, error: e instanceof Error ? e.message : String(e) });
   }
   const timeout = op === 'clearCodeFlash' ? 120000 : 30000; // chip erase is slow
@@ -874,7 +390,9 @@ export function runWlinkOp(install: MrsInstall, op: WlinkOp, args: WlinkArgs): P
       const init = parsed.init;
       const initState =
         init === 'ok' || init === 'upgrade-needed' || init === 'failed' || init === 'missing-wcfg' ? init : undefined;
-      return { op, ok: parsed.ok === true, ...parsed, initState };
+      // fail-closed even if a bridge/script ever reports ok alongside an
+      // unverified slot (missing / CH375 lookup error)
+      return { op, ok: parsed.ok === true && !isSlotStatusBlocked(parsed), ...parsed, initState };
     } catch {
       return { op, ok: false, error: `unparsable bridge output: ${line}` };
     }
@@ -906,13 +424,14 @@ export interface WlinkFirmwareCheck {
 
 /**
  * The installation's wchlink.wcfg (the DLL parses it itself — MRS only
- * hands the path over FFI): `<platform layer>/components/WCH/Others/
- * Firmware_Link/default/wchlink.wcfg`. Ships with MRS3; an MRS2-era install
- * may lack it, in which case the check reports an error and the caller
- * stays silent.
+ * hands the path over FFI): resolves `components/WCH/Firmware_Link/default/wchlink.wcfg`
+ * on MRS 3.2.0+ and `components/WCH/Others/Firmware_Link/default/wchlink.wcfg`
+ * on MRS <= 3.1.0. Ships with MRS3; an MRS2-era install may lack it, in which
+ * case firmware comparison reports `missing-wcfg` while Windows CH375 slot
+ * verification and power operations can still proceed via CommunicationLib.
  */
 export function wchlinkFirmwareCfgPath(install: MrsInstall): string {
-  return path.join(install.resourcesDir, 'components', 'WCH', 'Others', 'Firmware_Link', 'default', 'wchlink.wcfg');
+  return path.join(resolveWchComponentDir(install, 'Firmware_Link'), 'wchlink.wcfg');
 }
 
 /** linkID → model/chip (decompiled from mrs-vscode's getByLinkID) */
@@ -970,65 +489,7 @@ export function formatLinkVersion(n: number | undefined): string {
   return n !== undefined && n >= 10 && n <= 99 ? 'v' + String(n).padStart(2, '0') : '?';
 }
 
-/**
- * The Windows P/Invoke counterpart of buildPsScript for the firmware check.
- * CompareVersion takes a string (the wcfg path) and two int* out params —
- * the ONLY string/pointer declarations in the whole bridge — returning
- * 0 = up to date, 1 = upgrade needed; out1's low byte is the linkID.
- */
-export function buildPsFirmwareCheckScript(commLib: CommLib, wcfgPath: string, linkIndex?: number): string {
-  // same argument hygiene as buildPsScript (code-review H1): both interpolated
-  // paths must be free of quote-delimiter characters before the ''-escaping
-  assertPsSafePath(commLib.dir, 'communication library directory');
-  assertPsSafePath(wcfgPath, 'firmware-config path');
-  if (linkIndex !== undefined) {
-    assertPsInt(linkIndex, 'linkIndex');
-    if (linkIndex < 0 || linkIndex > 15) throw new Error(`linkIndex out of range (0..15): ${linkIndex}`);
-  }
-  const decl = (name: string, entry: string, sig: string): string =>
-    `  [DllImport("McuCompilerDll.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "${entry}")]\n` +
-    `  public static extern int ${name}(${sig});\n`;
-  const quoted = wcfgPath.replace(/'/g, "''");
-  const setIdxDecl = linkIndex !== undefined ? decl('SetLinkIndex', 'McuCompiler_SetLinkIndex', 'int index') : '';
-  const setIdxCall = linkIndex !== undefined ? `  [void][McuLink]::SetLinkIndex(${linkIndex});\n` : '';
-  return (
-    `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);\n` +
-    `Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetDllDirectory(string path);';\n` +
-    `[void][Win32.Native]::SetDllDirectory('${commLib.dir.replace(/'/g, "''")}');\n` +
-    `$code = @'\nusing System;\nusing System.Runtime.InteropServices;\npublic static class McuLink {\n` +
-    setIdxDecl +
-    decl('OpenDevice', 'McuCompiler_OpenDevice', '') +
-    decl('CloseDevice', 'McuCompiler_CloseDevice', '') +
-    decl('GetDeviceVersion', 'McuCompiler_GetDeviceVersion', 'ref int a, ref int b') +
-    decl('CompareVersion', 'McuCompiler_CompareVersion', 'string path, ref int a, ref int b') +
-    `\n}\n'@;\n` +
-    `Add-Type -TypeDefinition $code;\n` +
-    `$r = @{op='firmwareCheck'};\n` +
-    `$opened = $false;\n` +
-    `try {\n` +
-    setIdxCall +
-    `  $open = [McuLink]::OpenDevice();\n` +
-    `  if ($open -ne 0) { $r.state = 'no-link'; }\n` +
-    `  else {\n` +
-    `    $opened = $true;\n` +
-    `    $a = 0; $b = 0;\n` +
-    `    $c = [McuLink]::CompareVersion('${quoted}', [ref]$a, [ref]$b);\n` +
-    `    $r.linkId = ($a -band 255);\n` +
-    `    if ($c -eq 0) { $r.state = 'up-to-date'; }\n` +
-    `    elseif ($c -eq 1) {\n` +
-    `      $r.state = 'upgrade-needed';\n` +
-    `      $va = 0; $vb = 0;\n` +
-    `      $r.version = [McuLink]::GetDeviceVersion([ref]$va, [ref]$vb);\n` +
-    `    }\n` +
-    `    else { $r.state = 'error'; $r.error = ('CompareVersion code ' + $c); }\n` +
-    `  }\n` +
-    `} catch {\n  $r.state = 'error'; $r.error = $_.Exception.Message;\n` +
-    `} finally {\n` +
-    `  if ($opened) { try { [void][McuLink]::CloseDevice(); } catch { } }\n` +
-    `}\n` +
-    `$r | ConvertTo-Json -Compress | Write-Output;\n`
-  );
-}
+
 
 /**
  * Shared post-processing for a bridge result (round3 §2): remaps the
@@ -1062,7 +523,8 @@ export async function checkWCHLinkFirmware(
   koffiModule?: KoffiLike | null,
   platform: NodeJS.Platform = process.platform,
   linkIndex?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  wchLinkDll?: { dir: string; dllName: string }
 ): Promise<WlinkFirmwareCheck> {
   const wcfg = wchlinkFirmwareCfgPath(install);
   const finish = (c: Partial<WlinkFirmwareCheck>): WlinkFirmwareCheck => {
@@ -1155,11 +617,23 @@ export async function checkWCHLinkFirmware(
   // result, never an exception (code-review H1 follow-up)
   let script: string;
   let ps1: string;
+  let psDir: string | undefined;
   try {
-    script = buildPsFirmwareCheckScript(commLib, wcfg, linkIndex);
-    ps1 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-wlink-')), 'fwcheck.ps1');
+    // R22-nit-9: pass resolved WCHLinkDll so 32-bit/MRS2 layouts where
+    // WCHLinkDll lives outside CommunicationLib still get CH375SetTimeoutEx.
+    const resolvedWchDll = wchLinkDll ?? resolveWchLinkDll(install) ?? undefined;
+    script = buildPsFirmwareCheckScript(commLib, wcfg, linkIndex, resolvedWchDll);
+    psDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-wlink-'));
+    ps1 = path.join(psDir, 'fwcheck.ps1');
     fs.writeFileSync(ps1, '\uFEFF' + script, 'utf-8');
   } catch (e) {
+    if (psDir) {
+      try {
+        fs.rmSync(psDir, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
     return { state: 'error', error: e instanceof Error ? e.message : String(e) };
   }
   const res = await execFileCancellable(
@@ -1185,6 +659,340 @@ export async function checkWCHLinkFirmware(
     return finish(normalizeFirmwareCheck(parsed));
   } catch {
     return { state: 'error', error: `unparsable bridge output: ${line}` };
+  }
+}
+
+export interface WlinkPreflightResult {
+  firmware: WlinkFirmwareCheck;
+  mcuId?: number;
+  initState: WlinkInitState;
+  /** Live Windows CH375 slot index verified/re-targeted by `CH375GetDeviceName` (when `expectedDeviceName` was supplied). */
+  matchedIndex?: number;
+  /** Live Windows CH375 slot verification outcome (`matched` / `missing` / `lookup-error`). */
+  slotStatus?: 'matched' | 'missing' | 'lookup-error';
+  /** True when the preflight bridge opened the USB WCH-Link device (used to gate the post-preflight settle delay). */
+  touchedBus?: boolean;
+  /** True when preflight was aborted via `AbortSignal`. */
+  cancelled?: boolean;
+  /** True when the preflight bridge could not run on this installation (missing
+   *  `wchlink.wcfg`, `McuCompilerDll.dll`, or Windows PowerShell) — distinct from
+   *  a live slot mismatch / lookup error / bridge timeout (R18-P3-8). */
+  preflightUnavailable?: boolean;
+}
+
+/**
+ * Pure Windows CH375 preflight slot verification gate (R17-P3-1 / R18-P3-8 /
+ * R3-P3-3 — shared by VS Code `flash.ts` and MCP `tools.ts`): whenever an
+ * operation targeted a specific Windows device path (`expectedDeviceName`),
+ * preflight MUST positively confirm `slotStatus === 'matched'` with a valid slot
+ * index (`matchedIndex >= 0`). Any `missing`, `lookup-error`, bridge timeout, or
+ * parse failure fails closed instead of falling through to OpenOCD slot 0.
+ *
+ * Exception (R18-P3-8): when the installation itself lacks preflight prerequisites
+ * (`preflightUnavailable: true`, e.g. missing `wchlink.wcfg` or `McuCompilerDll.dll`)
+ * AND the operation is on the legacy OpenOCD index-0 path (`!useNativeDll`), pass
+ * through silently so older/partial installs keep zero-regression OpenOCD flashing.
+ */
+export function evaluatePreflightSlotGuard(input: {
+  platform: NodeJS.Platform;
+  expectedDeviceName?: string;
+  slotStatus?: 'matched' | 'missing' | 'lookup-error';
+  matchedIndex?: number;
+  firmwareError?: string;
+  preflightUnavailable?: boolean;
+  initState?: WlinkInitState;
+  useNativeDll?: boolean;
+  operation?: 'download' | 'power reset' | 'power rail switch' | 'firmware check';
+}):
+  | { ok: true; matchedIndex?: number }
+  | { ok: false; reason: string; kind: 'missing' | 'lookup-error' | 'verify-failed' } {
+  if (input.platform !== 'win32' || !input.expectedDeviceName) {
+    return { ok: true, matchedIndex: input.matchedIndex };
+  }
+  if (
+    input.slotStatus === 'matched' &&
+    typeof input.matchedIndex === 'number' &&
+    Number.isInteger(input.matchedIndex) &&
+    input.matchedIndex >= 0
+  ) {
+    return { ok: true, matchedIndex: input.matchedIndex };
+  }
+  if (input.slotStatus === 'missing') {
+    return {
+      ok: false,
+      kind: 'missing',
+      reason: input.firmwareError ?? 'target WCH-Link no longer present at expected device path (hotplug mismatch)',
+    };
+  }
+  if (input.slotStatus === 'lookup-error') {
+    return {
+      ok: false,
+      kind: 'lookup-error',
+      reason: input.firmwareError ?? 'could not verify target WCH-Link device path in CH375 slots (lookup error)',
+    };
+  }
+  if (input.preflightUnavailable && !input.useNativeDll) {
+    return { ok: true, matchedIndex: undefined };
+  }
+  // R22-P3-9: native power scripts (`runWlinkPower`) do not read `wchlink.wcfg`
+  // and embed their own `CH375GetDeviceName` slot verification. When `wchlink.wcfg`
+  // is absent (and slot verification could not run in preflight), let native
+  // power reset / rail switch proceed rather than fail-closing on missing wcfg.
+  if (
+    input.preflightUnavailable &&
+    input.useNativeDll &&
+    input.initState === 'missing-wcfg' &&
+    (input.operation === 'power reset' || input.operation === 'power rail switch')
+  ) {
+    return { ok: true, matchedIndex: undefined };
+  }
+  const op = input.operation ?? 'download';
+  return {
+    ok: false,
+    kind: 'verify-failed',
+    reason: input.firmwareError
+      ? `could not verify target WCH-Link device path before ${op} (${input.firmwareError})`
+      : `could not verify target WCH-Link device path before ${op} (preflight slot check unavailable)`,
+  };
+}
+
+/**
+ * Combined pre-download preflight (0.4.2): performs firmware version check AND
+ * optional target MCU family ID query in ONE bridge/DLL session (instead of
+ * two separate PowerShell + USB OpenDevice/CloseDevice round-trips). Never
+ * throws; every failure degrades to `{ firmware: { state: 'error' }, initState: 'failed' }`.
+ */
+export async function runWlinkPreflight(
+  install: MrsInstall,
+  opts: WlinkPreflightOptions & { koffiModule?: KoffiLike | null; platform?: NodeJS.Platform } = {}
+): Promise<WlinkPreflightResult> {
+  const platform = opts.platform ?? process.platform;
+  const wcfg = wchlinkFirmwareCfgPath(install);
+  // Project strictly to WlinkFirmwareCheck fields so bridge-only keys like
+  // op/init/mcuId/matchedIndex/slotStatus/touchedBus never leak into firmware (R16-nit-5).
+  const finishFw = (c: Partial<WlinkFirmwareCheck>): WlinkFirmwareCheck => {
+    const out: WlinkFirmwareCheck = { state: c.state ?? 'error' };
+    if (c.linkId !== undefined) {
+      out.linkId = c.linkId;
+      out.linkName = linkInfoFor(c.linkId).name;
+      try {
+        const exp = expectedFirmwareVersion(fs.readFileSync(wcfg, 'utf-8'), c.linkId);
+        if (exp !== undefined) out.expectedVersion = exp;
+      } catch {
+        // unreadable wcfg — expected version stays undefined
+      }
+    } else if (c.linkName !== undefined) {
+      out.linkName = c.linkName;
+    }
+    if (c.currentVersion !== undefined) out.currentVersion = c.currentVersion;
+    if (c.expectedVersion !== undefined && out.expectedVersion === undefined) out.expectedVersion = c.expectedVersion;
+    if (c.error !== undefined) out.error = c.error;
+    return out;
+  };
+  if (platform !== 'win32' && opts.linkIndex !== undefined && opts.linkIndex > 0) {
+    return {
+      firmware: {
+        state: 'error',
+        error: 'WCH CommunicationLib on Linux/macOS (libmcuupdate) does not support selecting WCH-Link index > 0',
+      },
+      initState: 'failed',
+    };
+  }
+  const wcfgExists = fs.existsSync(wcfg);
+  if (!wcfgExists && (platform !== 'win32' || !opts.expectedDeviceName)) {
+    return {
+      firmware: { state: 'error', error: 'wchlink.wcfg not found under the MounRiver installation' },
+      initState: 'missing-wcfg',
+      preflightUnavailable: true,
+    };
+  }
+
+  if (platform !== 'win32') {
+    const commLib = resolveCommLib(install, platform);
+    if (!commLib) {
+      return {
+        firmware: { state: 'error', error: `WCH CommunicationLib (${mcuLibFileName(platform)}) not found under the MounRiver installation` },
+        initState: 'failed',
+      };
+    }
+    let koffi: KoffiLike;
+    if (opts.koffiModule !== undefined) {
+      if (!opts.koffiModule) return { firmware: { state: 'error', error: 'the koffi dependency is missing from this MRVC installation' }, initState: 'failed' };
+      koffi = opts.koffiModule;
+    } else {
+      try {
+        koffi = require('koffi') as KoffiLike;
+      } catch {
+        try {
+          koffi = require('../vendor-ffi/node_modules/koffi') as KoffiLike;
+        } catch {
+          return { firmware: { state: 'error', error: 'the koffi dependency is missing from this MRVC installation' }, initState: 'failed' };
+        }
+      }
+    }
+    let opened = false;
+    try {
+      const lib = loadMcuLib(koffi, commLib.mcuDll);
+      const OpenDevice = lib.func('McuCompiler_OpenDevice', 'int', []);
+      const CloseDevice = lib.func('McuCompiler_CloseDevice', 'int', []);
+      const GetDeviceVersion = lib.func('McuCompiler_GetDeviceVersion', 'int', ['int *', 'int *']);
+      const CompareVersion = lib.func('McuCompiler_CompareVersion', 'int', ['string', 'int *', 'int *']);
+      const open = OpenDevice();
+      if (open !== 0) return { firmware: finishFw({ state: 'no-link', linkId: undefined }), initState: 'failed' };
+      opened = true;
+      let fw: WlinkFirmwareCheck;
+      let initState: WlinkInitState = 'failed';
+      try {
+        const out1 = Buffer.alloc(4);
+        const out2 = Buffer.alloc(4);
+        const c = CompareVersion(wcfg, out1, out2);
+        const linkId = out1.readInt32LE(0) & 255;
+        if (c === 0) {
+          fw = finishFw({ state: 'up-to-date', linkId });
+          initState = 'ok';
+        } else if (c === 1) {
+          const v = GetDeviceVersion(Buffer.alloc(4), Buffer.alloc(4));
+          fw = finishFw(normalizeFirmwareCheck({ state: 'upgrade-needed', linkId, currentVersion: v }));
+          initState = 'upgrade-needed';
+        } else {
+          fw = finishFw({ state: 'error', linkId, error: `CompareVersion code ${c}` });
+        }
+      } finally {
+        try {
+          CloseDevice();
+        } catch {
+          // best-effort close
+        }
+      }
+      let mcuId: number | undefined;
+      if (opts.queryChipId && initState === 'ok') {
+        try {
+          const GetLinkedMCUID = lib.func('MRSFunc_GetLinkedMCUID', 'int', []);
+          const idVal = GetLinkedMCUID();
+          if (typeof idVal === 'number') mcuId = idVal;
+        } catch {
+          // best-effort chip query
+        }
+      }
+      return { firmware: fw, mcuId, initState, touchedBus: true };
+    } catch (e) {
+      return {
+        firmware: { state: 'error', error: e instanceof Error ? e.message : String(e) },
+        initState: 'failed',
+        ...(opened ? { touchedBus: true } : {}),
+      };
+    }
+  }
+
+  const commLib = resolveCommLib(install, 'win32');
+  if (!commLib || !fs.existsSync(commLib.mcuDll)) {
+    return {
+      firmware: {
+        state: 'error',
+        error: wcfgExists
+          ? 'WCH CommunicationLib (McuCompilerDll.dll) not found under the MounRiver installation'
+          : 'wchlink.wcfg not found under the MounRiver installation',
+      },
+      initState: wcfgExists ? 'failed' : 'missing-wcfg',
+      preflightUnavailable: true,
+    };
+  }
+  const psExe = bridgePowerShell(commLib.mcuDll);
+  if (!fs.existsSync(psExe)) {
+    return {
+      firmware: {
+        state: 'error',
+        error: wcfgExists
+          ? 'Windows PowerShell not found on this system (' + psExe + ')'
+          : 'wchlink.wcfg not found under the MounRiver installation',
+      },
+      initState: wcfgExists ? 'failed' : 'missing-wcfg',
+      preflightUnavailable: true,
+    };
+  }
+  let script: string;
+  let psDir: string | undefined;
+  let ps1: string;
+  try {
+    script = buildPsPreflightScript(commLib, wcfgExists ? wcfg : undefined, opts);
+    psDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-wlink-pre-'));
+    ps1 = path.join(psDir, 'preflight.ps1');
+    fs.writeFileSync(ps1, '\uFEFF' + script, 'utf-8');
+  } catch (e) {
+    if (psDir) {
+      try {
+        fs.rmSync(psDir, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+    return {
+      firmware: { state: 'error', error: e instanceof Error ? e.message : String(e) },
+      initState: wcfgExists ? 'failed' : 'missing-wcfg',
+      preflightUnavailable: true,
+    };
+  }
+  const res = await execFileCancellable(
+    psExe,
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ps1],
+    { timeout: 15000, signal: opts.signal }
+  );
+  try {
+    fs.rmSync(path.dirname(ps1), { recursive: true, force: true });
+  } catch {
+    // best-effort cleanup
+  }
+  if (res.cancelled) {
+    return { firmware: { state: 'error', error: 'operation cancelled' }, initState: 'failed', cancelled: true };
+  }
+  // R18-nit-14: rely on structured `res.timedOut` (with error-text fallback for
+  // custom mocks) across BOTH missing-line and truncated-JSON catch paths.
+  const timedOut = Boolean(res.timedOut || (res.error && /timed out/i.test(res.error)));
+  const line = res.stdout.split(/\r?\n/).filter((l) => l.startsWith('{')).pop();
+  if (!line) {
+    return {
+      firmware: { state: 'error', error: res.error ?? 'no result from the PowerShell bridge' },
+      initState: 'failed',
+      ...(timedOut ? { touchedBus: true } : {}),
+    };
+  }
+  try {
+    const parsed = JSON.parse(line) as Partial<WlinkFirmwareCheck> & {
+      op?: string;
+      version?: number;
+      init?: WlinkInitState;
+      mcuId?: number;
+      matchedIndex?: number;
+      slotStatus?: 'matched' | 'missing' | 'lookup-error';
+      touchedBus?: boolean;
+    };
+    const initState: WlinkInitState =
+      parsed.init === 'ok' || parsed.init === 'upgrade-needed' || parsed.init === 'missing-wcfg' ? parsed.init : 'failed';
+    const mcuId = typeof parsed.mcuId === 'number' ? parsed.mcuId : undefined;
+    const matchedIndex =
+      typeof parsed.matchedIndex === 'number' && Number.isInteger(parsed.matchedIndex) && parsed.matchedIndex >= 0
+        ? parsed.matchedIndex
+        : undefined;
+    const slotStatus =
+      parsed.slotStatus === 'matched' || parsed.slotStatus === 'missing' || parsed.slotStatus === 'lookup-error'
+        ? parsed.slotStatus
+        : undefined;
+    const touchedBus = typeof parsed.touchedBus === 'boolean' ? parsed.touchedBus : undefined;
+    return {
+      firmware: finishFw(normalizeFirmwareCheck(parsed)),
+      mcuId,
+      initState,
+      ...(matchedIndex !== undefined ? { matchedIndex } : {}),
+      ...(slotStatus !== undefined ? { slotStatus } : {}),
+      ...(touchedBus !== undefined ? { touchedBus } : {}),
+      ...(!wcfgExists ? { preflightUnavailable: true } : {}),
+    };
+  } catch {
+    return {
+      firmware: { state: 'error', error: `unparsable preflight output: ${line}` },
+      initState: 'failed',
+      ...(timedOut ? { touchedBus: true } : {}),
+    };
   }
 }
 
@@ -1227,41 +1035,6 @@ export function describeResult(op: WlinkOp, r: WlinkResult): string {
 // across all 177 link-index references. Windows operations targeting linkIndex >= 1
 // route through these native DLL entry points (the same APIs MRS itself uses).
 
-export interface WlinkFlashOptions {
-  chipId: number;
-  clkSpeed: number;
-  dbgMode: number;
-  address: number;
-  firmwarePath: string;
-  erase: boolean;
-  program: boolean;
-  verify: boolean;
-  reset: boolean;
-  sdiPrint?: boolean;
-  /** optional power-on rail before flashing (power-off-reset download) */
-  powerOn?: '3v3' | '5v';
-  /** optional `.template` Flash Type ("Internal" / "External"). Native
-   *  `MRSFunc_FlashOperationExB` only supports Internal flash (0.4.1 P1-3). */
-  flashType?: string;
-  linkIndex: number;
-  /** Optional Windows CH375 kernel device path (`\\?\usb#...`) captured at
-   *  enumeration time. When set, the PowerShell bridge verifies the live CH375
-   *  slot via `CH375GetDeviceName` right before `McuCompiler_SetLinkIndex` and
-   *  re-locates the probe's current slot if a hotplug shifted indices. */
-  expectedDeviceName?: string;
-  /** Optional resolved WCHLinkDll location (from `resolveWchLinkDll`). The
-   *  slot-verification DllImport loads the DLL by full path because older
-   *  layouts keep `WCHLinkDll.dll` outside the CommunicationLib directory
-   *  (e.g. `others\LinkDrv\WCHLink`) even though `McuCompilerDll.dll` lives
-   *  in CommunicationLib. When omitted, the historical guess
-   *  (`<commLib.dir>\WCHLinkDll(.64).dll` by McuCompilerDll bitness) is used. */
-  wchLinkDll?: { dir: string; dllName: string };
-  /** optional AbortSignal to cancel the bridge subprocess cleanly (0.4.1 P1-3) */
-  signal?: AbortSignal;
-  /** optional streaming log sink for terminal task display */
-  onOutput?: (line: string) => void;
-}
-
 export interface WlinkFlashResult {
   ok: boolean;
   code?: number;
@@ -1276,18 +1049,7 @@ export interface WlinkFlashResult {
  *  the extension progress cancel button or MCP `notifications/cancelled`). */
 export const NATIVE_FLASH_TIMEOUT_MS = 300000;
 
-/** MRSFunc_FlashOperationExB flags bitmask (verified against MRS3 extension). */
-export function flashOperationFlags(opts: Pick<WlinkFlashOptions, 'reset' | 'verify' | 'program' | 'erase' | 'sdiPrint'>): number {
-  return (
-    (opts.reset ? 1 : 0) |
-    (opts.verify ? 2 : 0) |
-    (opts.program ? 4 : 0) |
-    (opts.erase ? 8 : 0) |
-    (opts.sdiPrint ? 16 : 0)
-  );
-}
-
-/** Human-readable description for common MRSFunc_FlashOperationExB return codes. */
+/** Human-readable description for MRSFunc_FlashOperationExB / McuCompilerDll return codes. */
 export function describeMrsFuncError(code: number): string {
   switch (code) {
     case 0:
@@ -1296,179 +1058,67 @@ export function describeMrsFuncError(code: number): string {
       return 'operation failed';
     case 2:
       return 'WCH-Link not found / open device failed';
+    case 100:
+      return 'failed to open WCH-Link or probe does not support this operation (code 100)';
+    case 101:
+      return 'failed to query WCH-Link firmware version (code 101)';
+    case 102:
+      return 'current WCH-Link model does not support this chip — use WCH-LinkE (code 102)';
+    case 103:
+      return 'failed to configure two-line debug clock speed (code 103)';
+    case 104:
+      return 'failed to configure target MCU — check target chip model and SWD/SDI connection (code 104)';
+    case 105:
+      return 'failed to query Code-Protect status (code 105)';
+    case 106:
+      return 'failed to disable Code-Protect (code 106)';
+    case 107:
+      return 'failed to enable Code-Protect (code 107)';
+    case 108:
+      return 'failed to reset target MCU (code 108)';
+    case 109:
+      return 'failed to erase flash (code 109)';
+    case 110:
+      return 'failed to program or verify flash (code 110)';
+    case 111:
+      return 'failed to erase all code flash (code 111)';
+    case 112:
+      return 'failed to read ROM/RAM allocation (code 112)';
+    case 113:
+      return 'failed to set ROM/RAM allocation (code 113)';
+    case 114:
+      return 'failed to disable two-line debug interface (code 114)';
+    case 115:
+      return 'current chip does not support erasing all code flash (code 115)';
+    case 116:
+      return 'failed to switch 3.3V/5V target power output (code 116)';
+    case 117:
+      return 'failed to operate RST pin output (code 117)';
+    case 118:
+      return 'failed to enable SDI printf function (code 118)';
+    case 120:
+      return 'target Code-Protect is enabled — disable Code-Protect first (code 120)';
+    case 121:
+      return 'failed to convert Intel HEX image to BIN (code 121)';
+    case 122:
+      return 'invalid firmware file (native DLL supports .hex and .bin only, code 122)';
+    case 123:
+      return 'current chip does not support 2-wire serial debug mode (code 123)';
+    case 124:
+      return 'failed to switch debug interface mode (code 124)';
     case 10001:
       return 'target MCU not connected or debug interface disabled';
+    case 10002:
+      return 'communication timeout with target MCU (code 10002)';
     case 10006:
       return 'chip type mismatch between project target and connected MCU';
+    case 10007:
+      return 'programming address exceeds target chip flash range (code 10007)';
+    case 10009:
+      return 'invalid programming address (code 10009)';
     default:
       return `MRSFunc error code ${code}`;
   }
-}
-
-/** Build an in-process Windows `CH375GetDeviceName` verification & slot
- *  re-targeting prelude so native flash/power scripts never blindly target a
- *  stale CH375 index if another WCH-Link was hotplugged between enumeration
- *  and execution. */
-function buildPsSlotVerify(
-  commLib: CommLib,
-  linkIndex: number,
-  expectedDeviceName?: string,
-  wchLinkDll?: { dir: string; dllName: string }
-): {
-  dllDecl: string;
-  prelude: string;
-  closeGuard: string;
-  idxExpr: string;
-  idxTag: string;
-} {
-  const expected = expectedDeviceName?.trim();
-  if (!expected) {
-    return {
-      dllDecl: '',
-      prelude: '',
-      closeGuard: '',
-      idxExpr: String(linkIndex),
-      idxTag: String(linkIndex),
-    };
-  }
-  assertPsSafePath(expected, 'expected WCH-Link device path');
-  // Load CH375GetDeviceName by full path: a legacy 32-bit MRS2 layout keeps
-  // WCHLinkDll.dll only under `others\LinkDrv\WCHLink` (what resolveWchLinkDll
-  // finds for enumeration), NOT beside McuCompilerDll.dll in CommunicationLib;
-  // a bare-name DllImport only searches SetDllDirectory(commLib.dir) and throws
-  // DllNotFoundException there. Fall back to the directory + bitness guess
-  // when the caller has no resolved location (or it looks invalid).
-  const resolvedWchLinkDll =
-    wchLinkDll &&
-    typeof wchLinkDll.dir === 'string' &&
-    wchLinkDll.dir.trim() !== '' &&
-    typeof wchLinkDll.dllName === 'string' &&
-    /^[A-Za-z0-9_.-]+\.dll$/i.test(wchLinkDll.dllName)
-      ? path.join(wchLinkDll.dir, wchLinkDll.dllName)
-      : path.join(commLib.dir, peMachine(commLib.mcuDll) === 0x14c ? 'WCHLinkDll.dll' : 'WCHLinkDll64.dll');
-  assertPsSafePath(resolvedWchLinkDll, 'WCHLinkDll path');
-  const wchDllLit = '@"' + resolvedWchLinkDll.replace(/"/g, '""') + '"';
-  const expectedQuoted = expected.replace(/'/g, "''");
-  const dllDecl =
-    `  [DllImport(${wchDllLit}, CallingConvention = CallingConvention.StdCall, EntryPoint = "CH375GetDeviceName")]\n` +
-    `  public static extern IntPtr CH375GetDeviceName(uint iIndex);\n`;
-  const prelude =
-    `  $idx = ${linkIndex};\n` +
-    `  $expectedDev = '${expectedQuoted}';\n` +
-    `  $matchedIdx = -1;\n` +
-    `  $curName = '';\n` +
-    `  try {\n` +
-    `    $curPtr = [McuLink]::CH375GetDeviceName([uint32]$idx);\n` +
-    `    if ($curPtr -ne [IntPtr]::Zero) { $curName = [System.Runtime.InteropServices.Marshal]::PtrToStringAnsi($curPtr); }\n` +
-    `    if ($curName -and $curName.Equals($expectedDev, [System.StringComparison]::OrdinalIgnoreCase)) {\n` +
-    `      $matchedIdx = $idx;\n` +
-    `    } else {\n` +
-    `      for ($scan = 0; $scan -lt 16; $scan++) {\n` +
-    `        $sp = [McuLink]::CH375GetDeviceName([uint32]$scan);\n` +
-    `        if ($sp -eq [IntPtr]::Zero) { continue }\n` +
-    `        $sn = [System.Runtime.InteropServices.Marshal]::PtrToStringAnsi($sp);\n` +
-    `        if ($sn -and $sn.Equals($expectedDev, [System.StringComparison]::OrdinalIgnoreCase)) {\n` +
-    `          $matchedIdx = $scan; $curName = $sn; break;\n` +
-    `        }\n` +
-    `      }\n` +
-    `    }\n` +
-    `  } catch {\n` +
-    `    $r.error = ('WCHLinkDll slot verification failed: ' + $_.Exception.Message);\n` +
-    `    Write-Output ('MRVC: ' + $r.error);\n` +
-    `    $matchedIdx = -2;\n` +
-    `  }\n` +
-    `  if ($matchedIdx -eq -1) {\n` +
-    `    $r.error = ('target WCH-Link no longer present at expected device path (hotplug mismatch): ' + $expectedDev);\n` +
-    `    Write-Output ('MRVC: ' + $r.error);\n` +
-    `  } elseif ($matchedIdx -ge 0) {\n` +
-    `    if ($matchedIdx -ne $idx) {\n` +
-    `      Write-Output ('MRVC: WCH-Link slot shifted #' + $idx + ' -> #' + $matchedIdx + ' (re-targeted by hardware device path)');\n` +
-    `      $idx = $matchedIdx;\n` +
-    `    }\n` +
-    `    Write-Output ('MRVC: [WCH-Link #' + $idx + '] Verified device: ' + $curName);\n`;
-  return {
-    dllDecl,
-    prelude,
-    closeGuard: `  }\n`,
-    idxExpr: '$idx',
-    idxTag: `' + $idx + '`,
-  };
-}
-
-export function buildPsFlashScript(commLib: CommLib, opts: WlinkFlashOptions): string {
-  assertPsInt(opts.chipId, 'chipId');
-  assertPsInt(opts.clkSpeed, 'clkSpeed');
-  assertPsInt(opts.dbgMode, 'dbgMode');
-  const addressUint32 = assertPsUint32(opts.address, 'address');
-  assertPsInt(opts.linkIndex, 'linkIndex');
-  if (opts.linkIndex < 0 || opts.linkIndex > 15) throw new Error(`linkIndex out of range (0..15): ${opts.linkIndex}`);
-  if (opts.chipId <= 0) throw new Error(`chipId must be > 0 for native WCH-Link flash (got ${opts.chipId})`);
-  if (opts.flashType && opts.flashType.trim().toLowerCase() === 'external') {
-    throw new Error(
-      'External Flash (Flash Type=External) is not supported via the Windows multi-WCH-Link native DLL channel (linkIndex >= 1) — connect only the target WCH-Link (index 0) or disable multi-device mode to use OpenOCD'
-    );
-  }
-  assertPsSafePath(commLib.dir, 'communication library directory');
-  assertPsSafePath(opts.firmwarePath, 'firmware path');
-  const verifySlot = buildPsSlotVerify(commLib, opts.linkIndex, opts.expectedDeviceName, opts.wchLinkDll);
-  const flags = flashOperationFlags(opts);
-  const decl = (name: string, entry: string, sig: string): string =>
-    `  [DllImport("McuCompilerDll.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "${entry}")]\n` +
-    `  public static extern int ${name}(${sig});\n`;
-  const fwQuoted = opts.firmwarePath.replace(/'/g, "''");
-  const powerFn = opts.powerOn === '5v' ? 'Opt50VOut' : opts.powerOn === '3v3' ? 'Opt33VOut' : '';
-  const powerOnOpen = powerFn
-    ? `    Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] Enabling target power (${opts.powerOn})...');\n` +
-      `    $pwr = [McuLink]::${powerFn}(1);\n` +
-      `    if ($pwr -ne 0) { $r.code = $pwr; $r.error = ('McuCompiler_${powerFn}(1) failed: ' + $pwr); }\n` +
-      `    else {\n` +
-      `      Start-Sleep -Milliseconds 120;\n`
-    : '';
-  const powerOnClose = powerFn ? `    }\n` : '';
-  const pad = powerFn ? '      ' : '    ';
-  const addrHex = '0x' + addressUint32.toString(16).padStart(8, '0');
-  const flagsHex = '0x' + flags.toString(16);
-  return (
-    `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);\n` +
-    `Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetDllDirectory(string path);';\n` +
-    `[void][Win32.Native]::SetDllDirectory('${commLib.dir.replace(/'/g, "''")}');\n` +
-    `$code = @'\nusing System;\nusing System.Runtime.InteropServices;\npublic static class McuLink {\n` +
-    verifySlot.dllDecl +
-    decl('SetLinkIndex', 'McuCompiler_SetLinkIndex', 'int index') +
-    decl('OpenDevice', 'McuCompiler_OpenDevice', '') +
-    decl('CloseDevice', 'McuCompiler_CloseDevice', '') +
-    decl('GetDeviceVersion', 'McuCompiler_GetDeviceVersion', 'ref int a, ref int b') +
-    decl('SetTargetChip', 'McuCompiler_SetTargetChip', 'int chipId, int dbgMode') +
-    decl('Opt33VOut', 'McuCompiler_Opt33VOut', 'int enable') +
-    decl('Opt50VOut', 'McuCompiler_Opt50VOut', 'int enable') +
-    decl('FlashOperationExB', 'MRSFunc_FlashOperationExB', 'int chipId, int clk, int flags, uint address, string path') +
-    `\n}\n'@;\n` +
-    `Add-Type -TypeDefinition $code;\n` +
-    `$r = @{op='flash'; ok=$false};\n` +
-    `$opened = $false;\n` +
-    `try {\n` +
-    verifySlot.prelude +
-    `  Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] Opening device (McuCompiler_SetLinkIndex=${verifySlot.idxTag})...');\n` +
-    `  [void][McuLink]::SetLinkIndex(${verifySlot.idxExpr});\n` +
-    `  $open = [McuLink]::OpenDevice();\n` +
-    `  if ($open -ne 0) { $r.code = $open; $r.error = ('McuCompiler_OpenDevice failed: ' + $open); Write-Output ('MRVC: OpenDevice failed (code=' + $open + ')'); }\n` +
-    `  else {\n` +
-    `    $opened = $true;\n` +
-    powerOnOpen +
-    `${pad}$ga = 0; $gb = 0; [void][McuLink]::GetDeviceVersion([ref]$ga, [ref]$gb);\n` +
-    `${pad}Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] Link version=' + $ga + '.' + $gb + '; SetTargetChip(chipId=${opts.chipId}, dbgMode=${opts.dbgMode})');\n` +
-    `${pad}[void][McuLink]::SetTargetChip(${opts.chipId}, ${opts.dbgMode});\n` +
-    `${pad}Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] MRSFunc_FlashOperationExB(chipId=${opts.chipId}, clk=${opts.clkSpeed}, flags=${flagsHex}, addr=${addrHex})');\n` +
-    `${pad}$v = [McuLink]::FlashOperationExB(${opts.chipId}, ${opts.clkSpeed}, ${flags}, [uint32]${addressUint32}, '${fwQuoted}');\n` +
-    `${pad}$r.code = $v; $r.ok = ($v -eq 0);\n` +
-    `${pad}if ($v -eq 0) { Write-Output '** Native Flash Finished (OK) **'; } else { Write-Output ('** Native Flash Failed (code=' + $v + ') **'); }\n` +
-    powerOnClose +
-    `  }\n` +
-    verifySlot.closeGuard +
-    `} catch {\n  $r.error = $_.Exception.Message; Write-Output ('MRVC: Error: ' + $r.error);\n` +
-    `} finally {\n  if ($opened) { try { [void][McuLink]::CloseDevice(); } catch { } }\n}\n` +
-    `$r | ConvertTo-Json -Compress | Write-Output;\n`
-  );
 }
 
 /** Run native McuCompilerDll flash on Windows (used for multi-WCH-Link index >= 1). */
@@ -1489,11 +1139,20 @@ export function runWlinkFlash(install: MrsInstall, opts: WlinkFlashOptions): Pro
   }
   let script: string;
   let ps1: string;
+  let psDir: string | undefined;
   try {
     script = buildPsFlashScript(commLib, opts);
-    ps1 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-wlink-flash-')), 'flash.ps1');
+    psDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-wlink-flash-'));
+    ps1 = path.join(psDir, 'flash.ps1');
     fs.writeFileSync(ps1, '\uFEFF' + script, 'utf-8');
   } catch (e) {
+    if (psDir) {
+      try {
+        fs.rmSync(psDir, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
     return Promise.resolve({ ok: false, error: e instanceof Error ? e.message : String(e) });
   }
   return execFileCancellable(
@@ -1523,7 +1182,13 @@ export function runWlinkFlash(install: MrsInstall, opts: WlinkFlashOptions): Pro
       return { ok: false, error: res.error ?? 'no result from WCH-Link flash bridge' };
     }
     try {
-      const parsed = JSON.parse(line) as { ok?: boolean; code?: number; error?: string };
+      const parsed = JSON.parse(line) as { ok?: boolean; code?: number; error?: string; slotStatus?: string };
+      if (isSlotStatusBlocked(parsed)) {
+        return {
+          ok: false,
+          error: parsed.error ?? `WCH-Link slot verification ${parsed.slotStatus}`,
+        };
+      }
       if (parsed.ok === true) {
         return { ok: true, code: 0 };
       }
@@ -1539,20 +1204,11 @@ export function runWlinkFlash(install: MrsInstall, opts: WlinkFlashOptions): Pro
   });
 }
 
-export interface WlinkPowerOptions {
-  voltage: '3v3' | '5v';
-  state: 'off' | 'on';
-  linkIndex: number;
-  /** Optional Windows CH375 kernel device path (`\\?\usb#...`) for in-process
-   *  slot verification and hotplug re-targeting before `SetLinkIndex`. */
-  expectedDeviceName?: string;
-  /** Optional resolved WCHLinkDll location (from `resolveWchLinkDll`); see
-   *  `WlinkFlashOptions.wchLinkDll`. */
-  wchLinkDll?: { dir: string; dllName: string };
-  /** optional AbortSignal to cancel the bridge subprocess cleanly (0.4.1 P1-3) */
-  signal?: AbortSignal;
-  /** optional streaming log sink for terminal task display */
-  onOutput?: (line: string) => void;
+/** Fail-closed result guard: a bridge result whose CH375 slot verification did
+ *  not confirm the expected probe can never count as success, even if a script
+ *  or bridge reported ok:true alongside slotStatus missing/lookup-error. */
+export function isSlotStatusBlocked(parsed: { slotStatus?: unknown } | null | undefined): boolean {
+  return Boolean(parsed && (parsed.slotStatus === 'missing' || parsed.slotStatus === 'lookup-error'));
 }
 
 export interface WlinkPowerResult {
@@ -1562,53 +1218,6 @@ export interface WlinkPowerResult {
   /** the PowerShell bridge itself hit its hard timeout (no DLL result at all) */
   timedOut?: boolean;
   error?: string;
-}
-
-export function buildPsPowerScript(commLib: CommLib, opts: WlinkPowerOptions): string {
-  assertPsInt(opts.linkIndex, 'linkIndex');
-  if (opts.linkIndex < 0 || opts.linkIndex > 15) throw new Error(`linkIndex out of range (0..15): ${opts.linkIndex}`);
-  if (opts.voltage !== '3v3' && opts.voltage !== '5v') throw new Error(`invalid voltage: ${opts.voltage}`);
-  if (opts.state !== 'off' && opts.state !== 'on') throw new Error(`invalid power state: ${opts.state}`);
-  assertPsSafePath(commLib.dir, 'communication library directory');
-  const verifySlot = buildPsSlotVerify(commLib, opts.linkIndex, opts.expectedDeviceName, opts.wchLinkDll);
-  const decl = (name: string, entry: string, sig: string): string =>
-    `  [DllImport("McuCompilerDll.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "${entry}")]\n` +
-    `  public static extern int ${name}(${sig});\n`;
-  const fn = opts.voltage === '5v' ? 'Opt50VOut' : 'Opt33VOut';
-  const arg = opts.state === 'on' ? 1 : 0;
-  return (
-    `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);\n` +
-    `Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetDllDirectory(string path);';\n` +
-    `[void][Win32.Native]::SetDllDirectory('${commLib.dir.replace(/'/g, "''")}');\n` +
-    `$code = @'\nusing System;\nusing System.Runtime.InteropServices;\npublic static class McuLink {\n` +
-    verifySlot.dllDecl +
-    decl('SetLinkIndex', 'McuCompiler_SetLinkIndex', 'int index') +
-    decl('OpenDevice', 'McuCompiler_OpenDevice', '') +
-    decl('CloseDevice', 'McuCompiler_CloseDevice', '') +
-    decl('Opt33VOut', 'McuCompiler_Opt33VOut', 'int enable') +
-    decl('Opt50VOut', 'McuCompiler_Opt50VOut', 'int enable') +
-    `\n}\n'@;\n` +
-    `Add-Type -TypeDefinition $code;\n` +
-    `$r = @{op='power'; ok=$false};\n` +
-    `$opened = $false;\n` +
-    `try {\n` +
-    verifySlot.prelude +
-    `  Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] Opening device for power ${opts.state} (${opts.voltage})...');\n` +
-    `  [void][McuLink]::SetLinkIndex(${verifySlot.idxExpr});\n` +
-    `  $open = [McuLink]::OpenDevice();\n` +
-    `  if ($open -ne 0) { $r.code = $open; $r.error = ('McuCompiler_OpenDevice failed: ' + $open); Write-Output ('MRVC: OpenDevice failed (code=' + $open + ')'); }\n` +
-    `  else {\n` +
-    `    $opened = $true;\n` +
-    `    Write-Output ('MRVC: [WCH-Link #${verifySlot.idxTag}] McuCompiler_${fn}(${arg})');\n` +
-    `    $v = [McuLink]::${fn}(${arg});\n` +
-    `    $r.code = $v; $r.ok = ($v -eq 0);\n` +
-    `    if ($v -eq 0) { Write-Output '** Power ${opts.state} OK **'; } else { Write-Output ('** Power ${opts.state} Failed (code=' + $v + ') **'); }\n` +
-    `  }\n` +
-    verifySlot.closeGuard +
-    `} catch {\n  $r.error = $_.Exception.Message; Write-Output ('MRVC: Error: ' + $r.error);\n` +
-    `} finally {\n  if ($opened) { try { [void][McuLink]::CloseDevice(); } catch { } }\n}\n` +
-    `$r | ConvertTo-Json -Compress | Write-Output;\n`
-  );
 }
 
 /** Run native McuCompilerDll 3.3V/5V rail switch on Windows (used for multi-WCH-Link index >= 1). */
@@ -1629,11 +1238,20 @@ export function runWlinkPower(install: MrsInstall, opts: WlinkPowerOptions): Pro
   }
   let script: string;
   let ps1: string;
+  let psDir: string | undefined;
   try {
     script = buildPsPowerScript(commLib, opts);
-    ps1 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-wlink-pwr-')), 'power.ps1');
+    psDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-wlink-pwr-'));
+    ps1 = path.join(psDir, 'power.ps1');
     fs.writeFileSync(ps1, '\uFEFF' + script, 'utf-8');
   } catch (e) {
+    if (psDir) {
+      try {
+        fs.rmSync(psDir, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
     return Promise.resolve({ ok: false, error: e instanceof Error ? e.message : String(e) });
   }
   return execFileCancellable(
@@ -1661,7 +1279,13 @@ export function runWlinkPower(install: MrsInstall, opts: WlinkPowerOptions): Pro
       return { ok: false, error: res.error ?? 'no result from WCH-Link power bridge' };
     }
     try {
-      const parsed = JSON.parse(line) as { ok?: boolean; code?: number; error?: string };
+      const parsed = JSON.parse(line) as { ok?: boolean; code?: number; error?: string; slotStatus?: string };
+      if (isSlotStatusBlocked(parsed)) {
+        return {
+          ok: false,
+          error: parsed.error ?? `WCH-Link slot verification ${parsed.slotStatus}`,
+        };
+      }
       if (parsed.ok === true) {
         return { ok: true, code: 0 };
       }
@@ -1698,60 +1322,7 @@ export interface WlinkSwitchDapToRvResult {
   error?: string;
 }
 
-export function buildPsSwitchDapToRvScript(commLib: CommLib): string {
-  assertPsSafePath(commLib.dir, 'communication library directory');
-  const decl = (name: string, entry: string, sig: string): string =>
-    `  [DllImport("McuCompilerDll.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "${entry}")]\n` +
-    `  public static extern int ${name}(${sig});\n`;
-  return (
-    `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);\n` +
-    `Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetDllDirectory(string path);';\n` +
-    `[void][Win32.Native]::SetDllDirectory('${commLib.dir.replace(/'/g, "''")}');\n` +
-    `$code = @'\nusing System;\nusing System.Runtime.InteropServices;\npublic static class McuLink {\n` +
-    decl('OpenDeviceDap', 'McuCompiler_OpenDevice_DAP', '') +
-    decl('CloseDeviceDap', 'McuCompiler_CloseDevice_DAP', '') +
-    decl('CloseDevice', 'McuCompiler_CloseDevice', '') +
-    decl('GetDeviceVersionDap', 'McuCompiler_GetDeviceVersion_DAP', 'ref int a, ref int b') +
-    decl('SetDeviceToRvDap', 'McuCompiler_SetDeviceToRV_DAP', '') +
-    `\n}\n'@;\n` +
-    `Add-Type -TypeDefinition $code;\n` +
-    `$r = @{op='switchDapToRv'; ok=$false};\n` +
-    `$opened = $false;\n` +
-    `try {\n` +
-    `  $open = [McuLink]::OpenDeviceDap();\n` +
-    `  if ($open -ne 0) { $r.code = $open; $r.error = ('McuCompiler_OpenDevice_DAP failed: ' + $open); }\n` +
-    `  else {\n` +
-    `    $opened = $true;\n` +
-    `    $a = 0; $b = 0;\n` +
-    `    $ver = [McuLink]::GetDeviceVersionDap([ref]$a, [ref]$b);\n` +
-    `    if ($ver -le 10) {\n` +
-    `      $r.code = $ver;\n` +
-    `      $r.error = ('McuCompiler_GetDeviceVersion_DAP failed: ' + $ver);\n` +
-    `    } else {\n` +
-    `      $linkId = ($a -band 255); $mode = ($b -band 255);\n` +
-    `      $r.linkId = $linkId; $r.mode = $mode;\n` +
-    `      if ($linkId -eq 0 -or $linkId -eq 1) {\n` +
-    `        $r.unsupportedCh549 = $true;\n` +
-    `        $r.error = 'legacy CH549 WCH-Link requires firmware reflash in MounRiver Studio to switch modes';\n` +
-    `      } elseif ($mode -eq 0) {\n` +
-    `        $r.ok = $true; $r.switched = $false;\n` +
-    `      } else {\n` +
-    `        $v = [McuLink]::SetDeviceToRvDap();\n` +
-    `        $r.code = $v; $r.ok = ($v -eq 0); $r.switched = ($v -eq 0);\n` +
-    `        if ($v -ne 0) { $r.error = ('McuCompiler_SetDeviceToRV_DAP failed: ' + $v); }\n` +
-    `      }\n` +
-    `    }\n` +
-    `  }\n` +
-    `} catch {\n  $r.error = $_.Exception.Message;\n` +
-    `} finally {\n` +
-    `  if ($opened) {\n` +
-    `    try { [void][McuLink]::CloseDeviceDap(); } catch { }\n` +
-    `    if ($r.switched -eq $true) { try { [void][McuLink]::CloseDevice(); } catch { } }\n` +
-    `  }\n` +
-    `}\n` +
-    `$r | ConvertTo-Json -Compress | Write-Output;\n`
-  );
-}
+
 
 /** Switch a connected DAP-mode (1a86:8012) WCH-Link to RV mode (1a86:8010)
  *  using MRS's native CommunicationLib `McuCompiler_SetDeviceToRV_DAP` API.
@@ -1869,11 +1440,20 @@ export async function switchWchLinkDapToRv(
   }
   let script: string;
   let ps1: string;
+  let psDir: string | undefined;
   try {
     script = buildPsSwitchDapToRvScript(commLib);
-    ps1 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-wlink-dap-')), 'switch-rv.ps1');
+    psDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mrvc-wlink-dap-'));
+    ps1 = path.join(psDir, 'switch-rv.ps1');
     fs.writeFileSync(ps1, '\uFEFF' + script, 'utf-8');
   } catch (e) {
+    if (psDir) {
+      try {
+        fs.rmSync(psDir, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
   const res = await execFileCancellable(

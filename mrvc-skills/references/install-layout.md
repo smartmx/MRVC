@@ -1,17 +1,16 @@
 # MRS2/MRS3 安装目录结构与工具链解析
 
-所有工具组件都在 `<安装根>/resources/app/resources/<平台层>/` 下（MounRiver 本体是 VSCode
-内核套壳，这一层是它的资源目录）。平台层目录名：Windows `win32`、Linux `linux`、macOS `darwin`
-（macOS 在 `.app/Contents/Resources/app/resources/darwin`）。**MRS2 与 MRS3 的 IDE 目录结构
-同构**——下面整棵树对两代、三平台都成立，工具链前缀、make、OpenOCD、芯片库全套通用；区分点
-只有品牌/版本判定、POSIX 组件缺席与个别组件位数（见「平台形态」「代次判定」与树内标注）。
-`<安装根>` 指定位到的 MounRiver Studio 2/3 安装目录或纯工具链根（来源见下方「安装路径的来源」）。
+MounRiver Studio 存在两种 IDE 目录布局：
+- **经典布局（`classic`，MRS2 及 MRS3 ≤ 3.1.0，Linux/macOS 同构）**：所有工具组件都在 `<安装根>/resources/app/resources/<平台层>/` 下（平台层目录名：Windows `win32`、Linux `linux`、macOS `darwin`，macOS 在 `.app/Contents/Resources/app/resources/darwin`）。
+- **MRS 3.2.0+ Windows 拆分布局（`mrs3.2`）**：安装根拆分为 `<安装根>/IDE/`（IDE 本体、`registry.json` 与 `resources/app/resources/win32/others/Build_Tools/Make` 等 `others/` 工具）与 `<安装根>/MRSResources/`（由 `IDE/registry.json` 的 `external_resources_path` / `components_folder` 指向；`components/WCH/` 下的 `CommunicationLib`、`Firmware_Link`、`LinkUtility`、`ISPTool`、`WCHToolKit`、`WCHGUIDesigner`、`WCHTouchKeyTool`、`IQMath`、`Agent` 扁平存放，不再嵌套 `Others/`，且 `SDK/default/RISC-V/<系列>/SRC/` 存放去重后的公共源码，可选工具链未下载时在 `sub_manifest.json` 标记 `status < 0`）。精确版本号以 `<appDir>/extensions/mrs-team.mrs-vscode/update/version.txt` 为准（`product.json` 的 `mrsVersion` 仍可能写 `3.0.0`）。
+
+`<安装根>` 指定位到的 MounRiver Studio 2/3 安装目录或纯工具链根（来源见下方「安装路径的来源」；传入 `IDE/` 或 `MRSResources/` 子目录也会自动归约到安装根）。
 
 > **实证版本**：本篇结论核对于 **MRS2 `2.0.0`**（Windows 安装的 `product.json mrsVersion`；
-> 另核对 `V240`/2.4.0 纯工具链包）与 **MRS3 `3.0.0`**（Windows 安装 + Linux tar.xz/.deb +
-> macOS V300 包；两代 VSCode 内核同为 1.80.2）。**其余版本未验证，未来版本的目录结构未知**
+> 另核对 `V240`/2.4.0 纯工具链包）、**MRS3 `3.0.0`**（Windows 安装 + Linux tar.xz/.deb +
+> macOS V300 包）与 **MRS3 `3.2.0`**（Windows `IDE/` + `MRSResources/` 拆分布局）。**其余版本未验证，未来版本的目录结构未知**
 > ——降级顺序：①先按所属**大版本**（MRS2/MRS3）的已知结构尝试本篇路径；②对不上时退回
-> **实际探测**：重读 `product.json` / 平台层 manifest 定位安装，再按需实测所需组件
+> **实际探测**：重读 `update/version.txt` / `product.json` / `IDE/registry.json` / `components/WCH/manifest.json` 定位安装，再按需实测所需组件
 > （`sub_manifest.json`、OpenOCD `bin/`、`SDK/default`、make、芯片库 JSON）后继续。
 
 ## 平台形态（先看这张表）
@@ -74,14 +73,45 @@
     │       ├── [MRS3 额外] WCHToolKit\default\WCHToolKit.exe  ← "WCH 工具集"（Electron，工具统一入口）
     │       ├── [MRS3 额外] WCHAgent\default\opencode.exe      ← "WCH Agent"（内置 AI 助手的 OpenCode 运行时，见下节）
     │       │                                  另有 opencode\{AGENTS.md, opencode.json, mcp.json, skills\}
+    │       ├── WCHLinkEJtagUpdTool\default\WCHLinkEJtagUpdTool.exe  ← LinkE→JTAG SPI 的 GUI 转换器（非 CLI）
     │       └── Firmware_Link\default\        ← WCH-Link 固件 payload：FIRMWARE_<chip>.bin
-    │                                          + wchlink.wcfg（期望版本表）；WCHLinkEJtagUpdTool.exe
-    │                                          = LinkE→JTAG SPI 的 GUI 转换器（非 CLI）
+    │                                          + firmware_version.txt + wchlink.wcfg（期望版本表）
     └── others\
         ├── Build_Tools\Make\bin\make.exe   ← 还有 sh.exe rm.exe mkdir.exe echo.exe busybox.exe
         ├── COMTransmit\COMTransmit.exe     ← 串口调试
         ├── HexBinStudio\HexBinStudio.exe
         └── AssociateTool\  DemoLib\  ExTool\ KeilConvert\ LinkDrv\
+```
+
+### Windows MRS 3.2.0+ 拆分目录布局（`layout = "mrs3.2"`）
+
+```
+<安装根>\                                   ← 如 C:\MounRiver\MounRiver_Studio3
+├── IDE\
+│   ├── MounRiver Studio 3.exe              ← IDE 启动器
+│   ├── registry.json                       ← { external_resources_path, components_folder }
+│   └── resources\app\
+│       ├── product.json                    ← nameShort / mrsVersion（可能仍为 3.0.0）
+│       ├── extensions\mrs-team.mrs-vscode\update\version.txt  ← 精确版本（如 3.2.0）
+│       └── resources\win32\others\
+│           ├── Build_Tools\Make\bin\make.exe
+│           ├── HexBinStudio\HexBinStudio.exe
+│           └── AssociateTool\  DemoLib\  ExTool\  KeilConvert\  LinkDrv\
+└── MRSResources\
+    └── components\WCH\                     ← 扁平布局，不再嵌套 Others\（共 14 个组件目录）
+        ├── manifest.json
+        ├── Toolchain\                      ← sub_manifest.json 中未装可选工具链标 status < 0（如 -2）
+        ├── OpenOCD\OpenOCD\bin\            ← openocd.exe（0.11.0+dev-snapshot，组件包 v2.16+，含 wlink_set_index）
+        ├── SDK\default\RISC-V\<系列>\
+        │   ├── SRC\                        ← 3.2.0 去重公共源码，新建工程解压后须合并补齐
+        │   └── <RTOS>\<型号>.zip / <系列>-flash.json / <系列>xx.svd
+        ├── CommunicationLib\default\       ← McuCompilerDll.dll（64 位 v2.12+）+ WCHLinkDll64.dll
+        ├── Firmware_Link\default\          ← wchlink.wcfg + firmware_version.txt + FIRMWARE_*.bin
+        ├── LinkUtility\default\            ← WCH-LinkUtility.exe（原 Others\SWDTool）
+        ├── LinkEJtagUpdTool\default\       ← WCHLinkEJtagUpdTool.exe（原 Others\WCHLinkEJtagUpdTool）
+        ├── ISPTool\default\                ← WchIspStudio.exe（原 Others\WCHISPTool）
+        ├── Python\default\                 ← 内置 Python 运行时组件（python.exe）
+        └── WCHToolKit\default\ / WCHGUIDesigner\default\ / WCHTouchKeyTool\default\ / IQMath\default\ / Agent\default\
 ```
 
 ### Linux / macOS 平台层差异
@@ -128,27 +158,30 @@
   新建工程模板只能用 MRS3 IDE 的 `SDK/default` 或 Windows 安装。
 - `PAXHeaders` / `__MACOSX` 之类解包残留忽略，不影响识别。
 
-**行为逆向的权威来源**：`<安装根>/resources/app/extensions/mrs-team.mrs-vscode/out/extension.js`
-（macOS：`<.app>/Contents/Resources/app/extensions/...`）——MRS IDE 功能的实现 bundle
+**行为逆向的权威来源**：经典布局 `<安装根>/resources/app/extensions/mrs-team.mrs-vscode/out/extension.js`
+（Windows MRS 3.2.0+ 为 `<安装根>/IDE/resources/app/extensions/mrs-team.mrs-vscode/out/extension.js`，
+macOS 为 `<.app>/Contents/Resources/app/extensions/...`）——MRS IDE 功能的实现 bundle
 （webpack 压缩单行 JS，约 3.6MB，阅读前先格式化/搜串定位；两代/三平台同构）。工程读写行为、引号/宏处理（`EPMacroStrResolve`）、C/C++ 类型判定
-（`getEclipseProperties` 认 `ccnature`）等结论都出自它——遇到"MRS2 到底怎么处理 X"的疑问，
+（`getEclipseProperties` 认 `ccnature`）等结论都出自它——遇到"MRS 到底怎么处理 X"的疑问，
 直接查它比猜测可靠。
 
-## 代次判定（MRS2 vs MRS3）
+## 代次判定（MRS2 vs MRS3）与版本判定
 
-布局同构，探测靠品牌文件（优先级从高到低，与 MRVC `detectFlavor` 一致）：
+MRS2 与 MRS3 ≤ 3.1.0 布局同构；Windows MRS 3.2.0+ 把 IDE 本体移入 `<安装根>/IDE/` 并将组件移入外部 `<安装根>/MRSResources/components/WCH/`（由 `IDE/registry.json` 的 `external_resources_path` / `components_folder` 指向）。探测靠品牌与版本文件（优先级从高到低，与 MRVC `detectFlavor` 一致）：
 
-1. `<安装根>/resources/app/product.json` 的 `mrsVersion` **主版本号**——`"2.x"` → MRS2，
-   `"3.x"` → MRS3。两代都带这个键，是权威来源（MRS3 三平台实测 `"3.0.0"`）。macOS 的路径是
+1. **精确发布版本**：`<IDE根>/resources/app/extensions/mrs-team.mrs-vscode/update/version.txt`
+   （macOS 在 `<.app>/Contents/Resources/app/...`）记录精确版本（如 `"3.2.0"`），用于区分 3.1.0 与 3.2.0+。
+2. `<IDE根>/resources/app/product.json` 的 `mrsVersion` **主版本号**——`"2.x"` → MRS2，
+   `"3.x"` → MRS3。两代都带这个键，是代次权威来源（MRS3 实测仍可能标 `"3.0.0"`，故精确版本以上一步 `version.txt` 为准）。macOS 的路径是
    `<.app>/Contents/Resources/app/product.json`；Linux 的 tar 与 .deb 布局相同。
-2. 同文件的 `nameShort` / `applicationName` 品牌串（含 `Studio 3`/`studio-3` → MRS3）。
-3. 安装根下**启动器**是否存在（仅作兜底）：
-   - Windows：`MounRiver Studio 3.exe` / `MounRiver Studio 2.exe`；
+3. 同文件的 `nameShort` / `applicationName` 品牌串（含 `Studio 3`/`studio-3` → MRS3）。
+4. `<IDE根>` 下**启动器**是否存在（仅作兜底）：
+   - Windows：`MounRiver Studio 3.exe` / `MounRiver Studio 2.exe`（MRS 3.2.0+ 位于 `<安装根>/IDE/`）；
    - Linux：`mounriver-studio 3` / `mounriver-studio 2`（根目录 ELF；.deb/tar 的 `bin/` 下
      另有一个同名 shell 包装脚本，两种布局都认）；
    - macOS：`Contents/MacOS/Electron`（`CFBundleExecutable=Electron`），**名字不带代次**，
      只能靠 product.json——macOS 上启动器探测返回 null，不要据此判代。
-4. 全无 → 记为 unknown（手工拼装的安装）；`manifest.json` 两代通用，不能用来区分代次。
+5. 全无 → 记为 unknown（手工拼装的安装）；`manifest.json` 两代通用，不能用来区分代次。
 
 **启动器参数**：`-m <绝对路径 .wvproj>` 直接打开该工程（MRS 自家 Linux 包装脚本同款参数）；
 **必须绝对路径**——相对路径 MRS 直接报 "not absolute"。带空格的路径注意各 shell 的引号
@@ -169,8 +202,9 @@
    请提供路径**。MounRiver Studio 1 的安装目录没有这一层资源结构，会被判定标志自然排除。
 
 判定：
-- **IDE**：`<候选>/resources/app/resources/<win32|linux|darwin>/components/WCH/manifest.json`
+- **经典 IDE（MRS2 / MRS3 ≤ 3.1.0 / Linux & macOS）**：`<候选>/resources/app/resources/<win32|linux|darwin>/components/WCH/manifest.json`
   存在即命中；macOS 也接受直接给 `.app` 或 `.app/Contents`。
+- **Windows MRS 3.2.0+ 拆分 IDE**：`<候选>/IDE/registry.json`（或 `<候选>/IDE/resources/app`）配合 `<候选>/MRSResources/components/WCH/manifest.json`（或 `registry.json` 指向的外部资源根）存在即命中；直接指向 `<安装根>/IDE`、`<安装根>/MRSResources` 或 `<安装根>/IDE/resources/app/resources/win32` 也会自动归一到顶层 `<安装根>`。
 - **纯工具链**：`<候选>/Toolchain/sub_manifest.json` + `<候选>/OpenOCD/` + 至少一个真实存在的
   gcc（仅有清单条目不算）。
 - 允许用户指到深层目录（平台层 `.../resources/<layer>`、`resources/app`、`Contents` 等）：
@@ -285,12 +319,19 @@ SDK，其 `<系列>-flash.json` / `<系列>-targetProcessor.json` 结构与 Wind
 
 ## MRS Tools 菜单的 GUI 工具（启动器路径）
 
-WCH-LinkUtility（`Others\SWDTool\default\WCH-LinkUtility.exe`）、WchIspStudio
-（`Others\WCHISPTool\default\`）、WCHTouchKeyTool（`Others\WCHTouchKeyTool\default\`）、
-WCHGUIDesigner（`Others\WCHGUIDesigner\default\`）、HexBinStudio（`others\HexBinStudio\`）、
-COMTransmit（`others\COMTransmit\`）——六项两代同路径，均可分离进程直接启动。
-**MRS3 另有第七项「WCH 工具集」**（`Others\WCHToolKit\default\WCHToolKit.exe`，Electron 应用，
-WCH 工具的统一入口）——MRS2 没有该组件，菜单里也不出现（调用方按生效代次门控）。
+以下为 **经典布局（MRS2 与 MRS3 ≤ 3.1.0）** 与 **Windows MRS 3.2.0+ 扁平布局** 的组件路径对照（均可分离进程直接启动）：
+
+| 工具 | 经典布局（`<win32>/` 基准） | Windows MRS 3.2.0+ 拆分布局 |
+|---|---|---|
+| WCH-LinkUtility | `components/WCH/Others/SWDTool/default/WCH-LinkUtility.exe` | `MRSResources/components/WCH/LinkUtility/default/WCH-LinkUtility.exe` |
+| WchIspStudio | `components/WCH/Others/WCHISPTool/default/WchIspStudio.exe` | `MRSResources/components/WCH/ISPTool/default/WchIspStudio.exe` |
+| WCHTouchKeyTool | `components/WCH/Others/WCHTouchKeyTool/default/WCHTouchKeyTool.exe` | `MRSResources/components/WCH/WCHTouchKeyTool/default/WCHTouchKeyTool.exe` |
+| WCHGUIDesigner | `components/WCH/Others/WCHGUIDesigner/default/WCHGUIDesigner.exe` | `MRSResources/components/WCH/WCHGUIDesigner/default/WCHGUIDesigner.exe` |
+| WCHToolKit（仅 MRS3） | `components/WCH/Others/WCHToolKit/default/WCHToolKit.exe` | `MRSResources/components/WCH/WCHToolKit/default/WCHToolKit.exe` |
+| HexBinStudio | `others/HexBinStudio/HexBinStudio.exe` | `IDE/resources/app/resources/win32/others/HexBinStudio/HexBinStudio.exe` |
+| COMTransmit | `others/COMTransmit/COMTransmit.exe` | **MRS 3.2.0 未随包附带**：先查 `IDE/resources/app/resources/win32/others/COMTransmit/COMTransmit.exe`，再回退查找 `C:\WCH.CN\App\COMTransmit*\COMTransmit.exe`，均不存在时隐藏 |
+
+**MRS3 另有「WCH 工具集」**（`WCHToolKit.exe`，Electron 应用，WCH 工具的统一入口）——MRS2 没有该组件，菜单里也不出现（调用方按磁盘存在性与生效代次门控）。
 **以上 GUI 工具全部只在 Windows 安装里提供**：Linux/macOS 的 `Others/` 只有
 `CommunicationLib` / `Firmware_Link` / `IQMath` / `WCHAgent`，WCH-LinkUtility、WCHISPTool、
 WCHTouchKeyTool、WCHGUIDesigner、WCHToolKit、HexBinStudio、COMTransmit 全部缺席；调用方按
@@ -299,29 +340,38 @@ WCHTouchKeyTool、WCHGUIDesigner、WCHToolKit、HexBinStudio、COMTransmit 全�
 
 ## WCHAgent：MRS3 的 AI/MCP 子系统（MRS3 独有，MRS2 无）
 
-> 本节结论取自 **MRS3 `3.0.0`**（Windows 安装 + Linux/macOS V300 解包树，三平台逐项核对）。
+> 本节结论取自 **MRS3 `3.0.0`**（Windows 安装 + Linux/macOS V300 解包树，三平台逐项核对），
+> 并补充 Windows **MRS3 `3.2.0`** 的扁平组件路径（`MRSResources/components/WCH/Agent/default/`）。
 > AI 子系统的结构（组件布局、mcp.json、捆绑技能集）**在后续版本完全可能变化**，按 3.0.0 结论
 > 直接套用时先重验。
 
 MRS3 内置 AI 助手 = IDE 侧 webview（`mrs-team.mrs-vscode` 扩展的 mrs-assistant）+
-**OpenCode 运行时**（WCHAgent 组件）+ 两个 MCP 服务器。组件布局（三平台同构，二进制名随平台）：
+**OpenCode 运行时**（WCHAgent 组件）+ 两个 MCP 服务器。组件布局（三平台同构，二进制名随平台；Windows MRS 3.2.0+ 位于 `MRSResources/components/WCH/Agent/default/`）：
 
 ```
-components/WCH/Others/WCHAgent/default/
+# MRS 3.0.0 经典路径：components/WCH/Others/WCHAgent/default/
 ├── opencode.exe (Windows, ~139MB) / opencode_linux (~144MB) / opencode_mac (~104MB)
 ├── opencode/                        ← 配置与技能（三平台都带）
 │   ├── AGENTS.md                    ← 代理行为规则（工程创建规则、模板代码流程）
 │   ├── opencode.json                ← 模型网关配置
-│   ├── mcp.json                     ← 预置 MCP 注册表
-│   └── skills/                      ← 捆绑技能（Windows 8 个；Linux/mac 6 个）
+│   ├── mcp.json                     ← 预置 MCP 注册表（仅 3.0.0 随包自带）
+│   └── skills/                      ← 捆绑技能（3.0.0：Windows 8 个 / Linux/mac 6 个）
 └── mrs-agent-todowrite-instructions.md
+
+# Windows MRS 3.2.0 扁平路径：MRSResources/components/WCH/Agent/default/
+├── opencode.exe (Windows, ~148MB)
+├── opencode/                        ← AGENTS.md、modeInfo.json、opencode.json、skills/（24 个技能目录；不含 mcp.json）
+├── mrs-agent-todowrite-instructions.md
+└── LICENSE / package.json / node_modules/ / wch_toolkit/ / version.txt
 ```
 
 - **opencode.json**：OpenAI 兼容 provider `default`（`@ai-sdk/openai-compatible`），baseURL 指向
   WCH 内网网关（随包默认 `http://192.168.111.15/v1`），API key 走环境变量 `MRS_AGENT_API_KEY`
-  （`{env:...}` 引用，含 Authorization 头）；模型 `default/deepseek-flash`（512K 上下文 / 128K
-  输出），auto compaction 开启。**网关不可达（离线/非 WCH 网）时助手不可用**——这与本技能
-  无关，本技能不依赖该服务。
+  （`{env:...}` 引用，含 Authorization 头）；模型 `default/deepseek-flash`，auto compaction 开启：
+  - **MRS 3.0.0**：`limit = { context: 524288, output: 131072 }`（512K 上下文 / 128K 输出）。
+  - **MRS 3.2.0**：`limit = { context: 1000000, input: 868928, output: 131072 }`，并新增
+    `modalities.input = ["text", "image"]`、`variants`（`low` / `medium(disabled)` / `high` / `max`）与细粒度 `compaction` 参数。
+  **网关不可达（离线/非 WCH 网）时助手不可用**——这与本技能无关，本技能不依赖该服务。
 - **MCP ① `mrs-ide-tools`**：`mrs-team.mrs-vscode` 扩展**进程内**自实现的 MCP JSON-RPC 服务器
   （协议版本 `2024-11-05`，serverInfo `mrs-ide-tools` v1.0.0），动态端口；扩展按工作区把条目
   自动写进 OpenCode 的 `mcp.json`（并清理陈旧条目）。数十个 `ide-*` 工具覆盖：工程上下文

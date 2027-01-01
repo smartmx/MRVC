@@ -35,10 +35,12 @@ function filledLabel(gen: 'mrs2' | 'mrs3', root: string): string {
 
 export async function autoFillInstalls(context: vscode.ExtensionContext): Promise<void> {
   const cfg = vscode.workspace.getConfiguration('mrvc');
+  // R18-P3-15: guard non-string user settings so malformed values never abort autoFillInstalls
+  const asStr = (v: unknown, fb: string): string => (typeof v === 'string' ? v : fb);
   const state: InstallFillState = {
-    mrs2Path: cfg.get<string>('mrs2InstallPath', ''),
-    mrs3Path: cfg.get<string>('mrs3InstallPath', ''),
-    version: cfg.get<string>('mrsVersion', 'auto'),
+    mrs2Path: asStr(cfg.get<unknown>('mrs2InstallPath', ''), ''),
+    mrs3Path: asStr(cfg.get<unknown>('mrs3InstallPath', ''), ''),
+    version: asStr(cfg.get<unknown>('mrsVersion', 'auto'), 'auto'),
   };
   const conv = conventionalInstalls();
   const found: InstallFillFound = {};

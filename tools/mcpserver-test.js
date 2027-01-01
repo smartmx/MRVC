@@ -91,7 +91,7 @@ function makeFakeInstall(name) {
   fs.writeFileSync(inside(res, 'components/WCH/OpenOCD/OpenOCD/bin/openocd.exe'), '');
   const bin = inside(res, 'components/WCH/Toolchain/RISC-V Embedded GCC12/bin');
   fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(inside(bin, 'riscv-wch-elf-gcc'), elfBytes('x64'));
+  fs.writeFileSync(inside(bin, process.platform === 'win32' ? 'riscv-wch-elf-gcc.exe' : 'riscv-wch-elf-gcc'), elfBytes('x64'));
   fs.writeFileSync(
     inside(res, 'components/WCH/Toolchain/sub_manifest.json'),
     JSON.stringify({
@@ -3047,6 +3047,31 @@ async function withServer(label, fn) {
             !!delBody.linkOpBusyBy && delBody.linkOpBusyBy.owner === 'external-test' && typeof delBody.linkOpBusyBy.pid === 'number',
           JSON.stringify(delBody)
         );
+        // R17-P3-7 / R17-P3-18: strictly read-only inspection actions (`manage_configurations:list`
+        // and `set_build_exclusion:check`) bypass SERIALIZED_TOOLS/link-lock while mutating actions
+        // (`add`, `exclude`) are refused with `linkOpBusyBy`.
+        const cfgListHeld = await server.rpc('tools/call', { name: 'mrvc_manage_configurations', arguments: { root: projDb, action: 'list' } });
+        const cfgListHeldBody = resultJson(cfgListHeld);
+        const exclCheckHeld = await server.rpc('tools/call', { name: 'mrvc_set_build_exclusion', arguments: { root: projDb, action: 'check', path: 'src' } });
+        const exclCheckHeldBody = resultJson(exclCheckHeld);
+        const cfgAddHeld = await server.rpc('tools/call', { name: 'mrvc_manage_configurations', arguments: { root: projDb, action: 'add', name: 'locktest' } });
+        const cfgAddHeldBody = resultJson(cfgAddHeld);
+        const exclMutHeld = await server.rpc('tools/call', { name: 'mrvc_set_build_exclusion', arguments: { root: projDb, action: 'exclude', path: 'src' } });
+        const exclMutHeldBody = resultJson(exclMutHeld);
+        check(
+          'R17-P3-7 / R17-P3-18 / R18-P3-16: read-only manage_configurations(list) and set_build_exclusion(check) succeed while link lock is held, while mutating add/exclude are refused',
+          cfgListHeld.result.isError !== true &&
+            cfgListHeldBody?.ok === true &&
+            Array.isArray(cfgListHeldBody?.names) &&
+            cfgListHeldBody.names.length >= 1 &&
+            exclCheckHeld.result.isError !== true &&
+            exclCheckHeldBody?.ok === true &&
+            cfgAddHeld.result.isError === true &&
+            !!cfgAddHeldBody?.linkOpBusyBy &&
+            exclMutHeld.result.isError === true &&
+            !!exclMutHeldBody?.linkOpBusyBy,
+          JSON.stringify({ cfgListHeldBody, exclCheckHeldBody, cfgAddHeldBody, exclMutHeldBody })
+        );
         held.handle.release();
         check('round14 #7: lock file removed after release', !fs.existsSync(TEST_LOCK_PATH));
         // round16 #17/#43: the WCH-LinkUtility owner is exempt — its GUI holds
@@ -3066,6 +3091,824 @@ async function withServer(label, fn) {
         check('round14 #7: stale dead-PID lock is reclaimed atomically', reclaimed.acquired === true);
         if (reclaimed.acquired) reclaimed.handle.release();
       }
+
+      // R16-nit-8 / R17-P3-5 / R17-P3-23: in-process mrvc_build (single & configs:'all') memoryUsage extraction
+      // from full `run.output` even when >60 trailing post-build lines push the size table out of `run.tail`,
+      // plus safe name-based config lookup if `.cproject` reorders configurations mid-loop.
+      {
+        const Module = require('module');
+        const memFake = makeFakeInstall('fake-mrs2-mem');
+        const makeDir = inside(memFake, 'resources/app/resources/win32/others/Build_Tools/Make/bin');
+        fs.mkdirSync(makeDir, { recursive: true });
+        fs.writeFileSync(inside(makeDir, process.platform === 'win32' ? 'make.exe' : 'make'), '');
+        const memProj = makeProject('memproj');
+        fs.writeFileSync(
+          inside(memProj, 'Link.ld'),
+          'MEMORY { FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 64K\n RAM (xrw) : ORIGIN = 0x20000000, LENGTH = 20K }\n'
+        );
+        fs.writeFileSync(
+          inside(memProj, '.cproject'),
+          '<?xml version="1.0" encoding="UTF-8"?>\n<cproject><storageModule moduleId="org.eclipse.cdt.core.settings">\n' +
+            '<cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="obj" artifactName="${ProjName}"><folderInfo><toolChain>' +
+            '<tool superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.tool.c.linker"><option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.c.linker.scriptfile" valueType="stringList"><listOptionValue value="&quot;../Link.ld&quot;"/></option></tool>' +
+            '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>\n' +
+            '<cconfiguration id="c2"><storageModule moduleId="cdtBuildSystem"><configuration name="dbg" artifactName="${ProjName}"><folderInfo><toolChain>' +
+            '<tool superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.tool.c.linker"><option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.c.linker.scriptfile" valueType="stringList"><listOptionValue value="&quot;../Link.ld&quot;"/></option></tool>' +
+            '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>\n' +
+            '</storageModule></cproject>'
+        );
+        const trailingLines = Array.from({ length: 70 }, (_, idx) => `post-build step line ${idx + 1}`).join('\n');
+        const sizeHeader = '   text    data     bss     dec     hex filename\n  12345     256     512   13113    3339 memproj.elf\n';
+        const fullOut = sizeHeader + trailingLines + '\n';
+        const tailOnly = trailingLines.split('\n').slice(-60).join('\n');
+        const origLoadMem = Module._load;
+        const toolsModPath = require.resolve('../out/mcp/tools.js');
+        const tpModPath = require.resolve('../out/mcp/toolProcess.js');
+        const savedSnapEnv = process.env['MRVC_MEMORY_SNAPSHOT_PATH'];
+        const savedLockEnv = process.env['MRVC_LINK_LOCK_PATH'];
+        process.env['MRVC_MEMORY_SNAPSHOT_PATH'] = inside(ROOT, 'mcp-mem-snaps.json');
+        process.env['MRVC_LINK_LOCK_PATH'] = TEST_LOCK_PATH;
+        delete require.cache[toolsModPath];
+        const realTp = require(tpModPath);
+        let reorderTriggered = false;
+        const builtCwds = [];
+        const memCprojPath = inside(memProj, '.cproject');
+        const memCprojReordered =
+          '<?xml version="1.0" encoding="UTF-8"?>\n<cproject><storageModule moduleId="org.eclipse.cdt.core.settings">\n' +
+          '<cconfiguration id="c2"><storageModule moduleId="cdtBuildSystem"><configuration name="dbg" artifactName="${ProjName}"><folderInfo><toolChain>' +
+          '<tool superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.tool.c.linker"><option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.c.linker.scriptfile" valueType="stringList"><listOptionValue value="&quot;../Link.ld&quot;"/></option></tool>' +
+          '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>\n' +
+          '<cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="obj" artifactName="${ProjName}"><folderInfo><toolChain>' +
+          '<tool superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.tool.c.linker"><option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.c.linker.scriptfile" valueType="stringList"><listOptionValue value="&quot;../Link.ld&quot;"/></option></tool>' +
+          '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>\n' +
+          '</storageModule></cproject>';
+        Module._load = function (req, parent, isMain) {
+          if (req === './toolProcess') {
+            return {
+              ...realTp,
+              runProcess: async (_exe, _args, cwd) => {
+                builtCwds.push(path.basename(cwd));
+                // R17-P3-23 / R18-nit-7: reorder .cproject mid-configs:'all' loop after `obj` finishes
+                // so `dbg` moves from index 1 -> index 0 and MUST still resolve `dbg` (never rebuild `obj`)!
+                if (reorderTriggered && path.basename(cwd) === 'obj') {
+                  fs.writeFileSync(memCprojPath, memCprojReordered, 'utf-8');
+                }
+                return { exitCode: 0, timedOut: false, output: fullOut, tail: tailOnly, truncated: false };
+              },
+            };
+          }
+          return origLoadMem.call(this, req, parent, isMain);
+        };
+        try {
+          const { callTool } = require(toolsModPath);
+          const singleRes = await callTool('mrvc_build', { root: memProj, mrsInstallPath: memFake });
+          const singleBody = JSON.parse(singleRes.content[0].text);
+          builtCwds.length = 0;
+          reorderTriggered = true;
+          const allRes = await callTool('mrvc_build', { root: memProj, configs: 'all', mrsInstallPath: memFake });
+          const allBody = JSON.parse(allRes.content[0].text);
+          check(
+            'R16-nit-8 / R17-P3-5 / R17-P3-23 / R18-nit-7: mrvc_build (single & configs:"all") parses memoryUsage from full output AND survives mid-loop .cproject reorder',
+            singleRes.isError !== true &&
+              singleBody.memoryUsage?.flashUsed === 12601 &&
+              singleBody.memoryUsage?.flashTotal === 65536 &&
+              typeof singleBody.memorySummary === 'string' &&
+              allRes.isError !== true &&
+              Array.isArray(allBody.configs) &&
+              allBody.configs.length === 2 &&
+              JSON.stringify(builtCwds) === JSON.stringify(['obj', 'dbg']) &&
+              allBody.configs.every((c) => c.memoryUsage?.flashUsed === 12601 && typeof c.memorySummary === 'string'),
+            JSON.stringify({ builtCwds, singleMem: singleBody.memoryUsage, allMems: allBody.configs?.map((c) => c.memoryUsage) })
+          );
+        } finally {
+          Module._load = origLoadMem;
+          delete require.cache[toolsModPath];
+          if (savedSnapEnv === undefined) delete process.env['MRVC_MEMORY_SNAPSHOT_PATH'];
+          else process.env['MRVC_MEMORY_SNAPSHOT_PATH'] = savedSnapEnv;
+          if (savedLockEnv === undefined) delete process.env['MRVC_LINK_LOCK_PATH'];
+          else process.env['MRVC_LINK_LOCK_PATH'] = savedLockEnv;
+        }
+      }
+
+      // MRS 3.2.0 split layout (IDE/ + MRSResources/ + registry.json) through MCP mrvc_get_install_info
+      if (process.platform === 'win32') {
+        const mrs32Root = inside(ROOT, 'fake-mrs320-mcp');
+        const ide32 = inside(mrs32Root, 'IDE');
+        const app32 = inside(ide32, 'resources/app');
+        const appRes32 = inside(app32, 'resources/win32');
+        const extRes32 = inside(mrs32Root, 'MRSResources');
+        const wch32 = inside(extRes32, 'components/WCH');
+        fs.mkdirSync(inside(app32, 'extensions/mrs-team.mrs-vscode/update'), { recursive: true });
+        fs.writeFileSync(inside(app32, 'product.json'), JSON.stringify({ nameShort: 'MounRiver Studio 3', mrsVersion: '3.0.0' }));
+        fs.writeFileSync(inside(app32, 'extensions/mrs-team.mrs-vscode/update/version.txt'), JSON.stringify({ version: '3.2.0' }));
+        fs.writeFileSync(inside(ide32, 'MounRiver Studio 3.exe'), '');
+        fs.writeFileSync(
+          inside(ide32, 'registry.json'),
+          JSON.stringify({ components_folder: 'components', extension_folder: 'builtIn', external_resources_path: extRes32.replace(/\\/g, '/') })
+        );
+        fs.mkdirSync(inside(appRes32, 'others/Build_Tools/Make/bin'), { recursive: true });
+        fs.writeFileSync(inside(appRes32, 'others/Build_Tools/Make/bin/make.exe'), '');
+        fs.mkdirSync(inside(wch32, 'OpenOCD/OpenOCD/bin'), { recursive: true });
+        fs.writeFileSync(inside(wch32, 'OpenOCD/OpenOCD/bin/openocd.exe'), '');
+        fs.mkdirSync(inside(wch32, 'Toolchain/RISC-V Embedded GCC15/bin'), { recursive: true });
+        fs.writeFileSync(inside(wch32, 'Toolchain/RISC-V Embedded GCC15/bin/riscv32-wch-elf-gcc.exe'), '');
+        fs.writeFileSync(
+          inside(wch32, 'manifest.json'),
+          JSON.stringify({ version: '1.0', components: [{ id: 'OpenOCD', path: './OpenOCD' }, { id: 'Toolchain', path: './Toolchain' }] })
+        );
+        fs.writeFileSync(
+          inside(wch32, 'Toolchain/sub_manifest.json'),
+          JSON.stringify({
+            details: [
+              { name: 'GCC15', type: 'RISC-V', status: 2, path: './RISC-V Embedded GCC15', other_tool_dir: 'bin', other_tool_prefix: 'riscv32-wch-elf-' },
+              { name: 'GCC12', type: 'RISC-V', status: -2, path: './RISC-V Embedded GCC12', other_tool_dir: 'bin', other_tool_prefix: 'riscv-wch-elf-' },
+            ],
+          })
+        );
+        const r32 = await server.rpc('tools/call', { name: 'mrvc_get_install_info', arguments: { mrsInstallPath: mrs32Root } });
+        const b32 = resultJson(r32);
+        const r32Ide = await server.rpc('tools/call', { name: 'mrvc_get_install_info', arguments: { mrsInstallPath: ide32 } });
+        const b32Ide = resultJson(r32Ide);
+        const r32Res = await server.rpc('tools/call', { name: 'mrvc_get_install_info', arguments: { mrsInstallPath: extRes32 } });
+        const b32Res = resultJson(r32Res);
+        check(
+          'MRS 3.2.0: mrvc_get_install_info reports version=3.2.0 layout=mrs3.2, skips uninstalled status=-2 GCC12, and accepts IDE/ & MRSResources/ sub-paths',
+          r32.result.isError !== true &&
+            b32?.ok === true &&
+            b32.version === '3.2.0' &&
+            b32.layout === 'mrs3.2' &&
+            b32.ideRoot === ide32 &&
+            b32.resourcesDir === extRes32 &&
+            b32.appResourcesDir === appRes32 &&
+            JSON.stringify(b32.toolchains) === '["GCC15"]' &&
+            r32Ide.result.isError !== true &&
+            b32Ide?.root === mrs32Root &&
+            r32Res.result.isError !== true &&
+            b32Res?.root === mrs32Root,
+          JSON.stringify({ b32, b32Ide: b32Ide?.root, b32Res: b32Res?.root })
+        );
+
+        // MRS 3.2.0 missing-toolchain gate in MCP mrvc_build (active & configs:"all",
+        // build/rebuild) and mrvc_compile_file; clean stays exempt; rebuild never
+        // cleans outputs before refusing; installing GCC12 on disk unblocks immediately.
+        const projTc = inside(ROOT, 'ws/proj-mcp-missing-tc');
+        fs.mkdirSync(inside(projTc, 'src'), { recursive: true });
+        fs.writeFileSync(inside(projTc, 'main.c'), 'int main(){return 0;}\n');
+        fs.writeFileSync(inside(projTc, 'proj-mcp-missing-tc.wvproj'), '<?xml version="1.0" encoding="UTF-8"?><project/>');
+        fs.writeFileSync(
+          inside(projTc, '.project'),
+          '<?xml version="1.0" encoding="UTF-8"?><projectDescription><name>proj-mcp-missing-tc</name></projectDescription>'
+        );
+        const cprojGcc12 = (activeVer, dbgVer) =>
+          '<?xml version="1.0" encoding="UTF-8"?>\n<cproject>\n' +
+          `<cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration id="c1" artifactName="\${ProjName}" name="obj"><folderInfo><toolChain id="t1">` +
+          (activeVer ? `<option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc" value="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.${activeVer}" valueType="enumerated"/>` : '') +
+          '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>\n' +
+          `<cconfiguration id="c2"><storageModule moduleId="cdtBuildSystem"><configuration id="c2" artifactName="\${ProjName}" name="dbg"><folderInfo><toolChain id="t2">` +
+          (dbgVer ? `<option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc" value="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.${dbgVer}" valueType="enumerated"/>` : '') +
+          '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>\n</cproject>';
+        // Case 1: active config requests GCC12 (not installed; only GCC15 installed)
+        fs.writeFileSync(inside(projTc, '.cproject'), cprojGcc12('12', '15'));
+        const bMiss = await server.rpc('tools/call', { name: 'mrvc_build', arguments: { root: projTc, target: 'build', mrsInstallPath: mrs32Root } });
+        const bMissJ = resultJson(bMiss);
+        check(
+          'MCP missing toolchain: mrvc_build (active build) refuses with reason=toolchain-not-installed without writing makefile',
+          bMiss.result.isError === true &&
+            bMissJ?.ok === false &&
+            bMissJ.reason === 'toolchain-not-installed' &&
+            bMissJ.requestedToolchain === 'GCC12' &&
+            JSON.stringify(bMissJ.availableToolchains) === '["GCC15"]' &&
+            bMissJ.config === 'obj' &&
+            !fs.existsSync(inside(projTc, 'obj/makefile')),
+          JSON.stringify(bMissJ)
+        );
+        // Case 2: active rebuild refuses BEFORE running make clean (empty make.exe would
+        // have failed in phase:'clean' if clean had run; sentinel also survives)
+        fs.mkdirSync(inside(projTc, 'obj'), { recursive: true });
+        fs.writeFileSync(inside(projTc, 'obj/makefile'), 'clean:\n\t@echo should-not-run\n');
+        fs.writeFileSync(inside(projTc, 'obj/keep.o'), 'existing-obj');
+        const rbMiss = await server.rpc('tools/call', { name: 'mrvc_build', arguments: { root: projTc, target: 'rebuild', mrsInstallPath: mrs32Root } });
+        const rbMissJ = resultJson(rbMiss);
+        check(
+          'MCP missing toolchain: mrvc_build (active rebuild) refuses BEFORE clean phase',
+          rbMiss.result.isError === true &&
+            rbMissJ?.reason === 'toolchain-not-installed' &&
+            rbMissJ.phase !== 'clean' &&
+            rbMissJ.requestedToolchain === 'GCC12' &&
+            fs.existsSync(inside(projTc, 'obj/keep.o')),
+          JSON.stringify(rbMissJ)
+        );
+        // Case 3: clean stays exempt on missing toolchain (active & configs:"all")
+        fs.unlinkSync(inside(projTc, 'obj/makefile'));
+        const clMiss = await server.rpc('tools/call', { name: 'mrvc_build', arguments: { root: projTc, target: 'clean', mrsInstallPath: mrs32Root } });
+        const clAllMiss = await server.rpc('tools/call', { name: 'mrvc_build', arguments: { root: projTc, configs: 'all', target: 'clean', mrsInstallPath: mrs32Root } });
+        check(
+          'MCP missing toolchain: mrvc_build clean (active & configs:"all") is not blocked',
+          clMiss.result.isError !== true &&
+            resultJson(clMiss)?.ok === true &&
+            clAllMiss.result.isError !== true &&
+            resultJson(clAllMiss)?.ok === true,
+          JSON.stringify({ cl: resultJson(clMiss), clAll: resultJson(clAllMiss) })
+        );
+        // Case 4: mrvc_compile_file refuses missing toolchain (active & legacy storedPrefix)
+        const cfMiss = await server.rpc('tools/call', { name: 'mrvc_compile_file', arguments: { root: projTc, file: 'main.c', mrsInstallPath: mrs32Root } });
+        const cfMissJ = resultJson(cfMiss);
+        check(
+          'MCP missing toolchain: mrvc_compile_file refuses with reason=toolchain-not-installed without writing makefile',
+          cfMiss.result.isError === true &&
+            cfMissJ?.reason === 'toolchain-not-installed' &&
+            cfMissJ.requestedToolchain === 'GCC12' &&
+            JSON.stringify(cfMissJ.availableToolchains) === '["GCC15"]' &&
+            cfMissJ.config === 'obj' &&
+            !fs.existsSync(inside(projTc, 'obj/makefile')),
+          JSON.stringify(cfMissJ)
+        );
+        // Case 4b: legacy .cproject with explicit command.prefix="riscv-none-embed-" (and no rvGcc)
+        // still refuses as missing GCC8, whereas omitting both rvGcc and command.prefix does NOT falsely demand GCC8.
+        fs.writeFileSync(
+          inside(projTc, '.cproject'),
+          '<?xml version="1.0" encoding="UTF-8"?>\n<cproject>\n' +
+            '<cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration id="c1" artifactName="${ProjName}" name="obj"><folderInfo><toolChain id="t1">' +
+            '<option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.command.prefix" value="riscv-none-embed-" valueType="string"/>' +
+            '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>\n</cproject>'
+        );
+        const prefMiss = await server.rpc('tools/call', { name: 'mrvc_build', arguments: { root: projTc, target: 'build', mrsInstallPath: mrs32Root } });
+        const prefMissJ = resultJson(prefMiss);
+        check(
+          'MCP missing toolchain: explicit command.prefix="riscv-none-embed-" refuses missing GCC8',
+          prefMiss.result.isError === true &&
+            prefMissJ?.reason === 'toolchain-not-installed' &&
+            prefMissJ.requestedToolchain === 'GCC8' &&
+            JSON.stringify(prefMissJ.availableToolchains) === '["GCC15"]',
+          JSON.stringify(prefMissJ)
+        );
+        // Case 4c (R20-nit-20): omitting BOTH rvGcc and command.prefix must NOT falsely demand GCC8
+        // (regression guard: replacing `cp.explicitStoredPrefix` with `cp.storedPrefix` fails here).
+        fs.writeFileSync(
+          inside(projTc, '.cproject'),
+          '<?xml version="1.0" encoding="UTF-8"?>\n<cproject>\n' +
+            '<cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration id="c1" artifactName="${ProjName}" name="obj"><folderInfo><toolChain id="t1">' +
+            '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>\n</cproject>'
+        );
+        const noPrefBuild = await server.rpc('tools/call', { name: 'mrvc_build', arguments: { root: projTc, target: 'build', mrsInstallPath: mrs32Root } });
+        const noPrefBuildJ = resultJson(noPrefBuild);
+        check(
+          'R20-nit-20: omitting both rvGcc and command.prefix does NOT report toolchain-not-installed for GCC8',
+          noPrefBuildJ?.reason !== 'toolchain-not-installed',
+          JSON.stringify(noPrefBuildJ)
+        );
+        // Clean up obj/makefile generated by Case 4c so Case 5 verifies pre-flight refusal writes no makefile
+        fs.rmSync(inside(projTc, 'obj/makefile'), { force: true });
+        // R20-nit-10: classic layout with status:2 pre-listed uninstalled GCC8 lists only disk-installed toolchains
+        // in `toolchains` and surfaces absent ones in `missingToolchains`.
+        const classicPreRoot = makeFakeInstall('fake-mrs2-r20-classic-pre');
+        const classicTcManifest = inside(classicPreRoot, 'resources/app/resources/win32/components/WCH/Toolchain/sub_manifest.json');
+        fs.writeFileSync(
+          classicTcManifest,
+          JSON.stringify({
+            details: [
+              { name: 'GCC12', type: 'RISC-V', status: 2, path: './RISC-V Embedded GCC12', compiler_c_executable: { folder: './bin', name: 'riscv-wch-elf-gcc' } },
+              { name: 'GCC8', type: 'RISC-V', status: 2, path: './RISC-V Embedded GCC', compiler_c_executable: { folder: './bin', name: 'riscv-none-embed-gcc' } },
+            ],
+          })
+        );
+        const classicInfo = await server.rpc('tools/call', { name: 'mrvc_get_install_info', arguments: { mrsInstallPath: classicPreRoot } });
+        const classicInfoJ = resultJson(classicInfo);
+        check(
+          'R20-nit-10: mrvc_get_install_info filters classic status:2 uninstalled toolchains and reports missingToolchains',
+          classicInfo.result.isError !== true &&
+            JSON.stringify(classicInfoJ?.toolchains) === '["GCC12"]' &&
+            JSON.stringify(classicInfoJ?.missingToolchains) === '["GCC8"]',
+          JSON.stringify(classicInfoJ)
+        );
+        // Case 5: configs:"all" build & rebuild where obj=GCC15 (installed) and dbg=GCC12 (missing)
+        // pre-flight refuses dbg BEFORE phase 1 clean or obj makefile generation; compile_file configIndex:1 also refuses dbg.
+        fs.writeFileSync(inside(projTc, '.cproject'), cprojGcc12('15', '12'));
+        const allBuildMiss = await server.rpc('tools/call', { name: 'mrvc_build', arguments: { root: projTc, configs: 'all', target: 'build', mrsInstallPath: mrs32Root } });
+        const allBuildMissJ = resultJson(allBuildMiss);
+        const objMkAfterAllBuild = fs.existsSync(inside(projTc, 'obj/makefile'));
+        fs.writeFileSync(inside(projTc, 'obj/makefile'), 'clean:\n\t@echo should-not-run\n');
+        fs.mkdirSync(inside(projTc, 'dbg'), { recursive: true });
+        fs.writeFileSync(inside(projTc, 'dbg/makefile'), 'clean:\n\t@echo should-not-run\n');
+        const allRbMiss = await server.rpc('tools/call', { name: 'mrvc_build', arguments: { root: projTc, configs: 'all', target: 'rebuild', mrsInstallPath: mrs32Root } });
+        const allRbMissJ = resultJson(allRbMiss);
+        const cfDbgMiss = await server.rpc('tools/call', { name: 'mrvc_compile_file', arguments: { root: projTc, file: 'main.c', configIndex: 1, mrsInstallPath: mrs32Root } });
+        const cfDbgMissJ = resultJson(cfDbgMiss);
+        check(
+          'MCP missing toolchain: configs:"all" build/rebuild pre-flight dbg BEFORE clean/gen and compile_file(configIndex:1) refuses dbg',
+          allBuildMiss.result.isError === true &&
+            allBuildMissJ?.reason === 'toolchain-not-installed' &&
+            allBuildMissJ.config === 'dbg' &&
+            !objMkAfterAllBuild &&
+            allRbMiss.result.isError === true &&
+            allRbMissJ?.reason === 'toolchain-not-installed' &&
+            allRbMissJ.requestedToolchain === 'GCC12' &&
+            allRbMissJ.config === 'dbg' &&
+            fs.existsSync(inside(projTc, 'obj/keep.o')) &&
+            cfDbgMiss.result.isError === true &&
+            cfDbgMissJ?.reason === 'toolchain-not-installed' &&
+            cfDbgMissJ.requestedToolchain === 'GCC12' &&
+            cfDbgMissJ.config === 'dbg',
+          JSON.stringify({ allBuildMissJ, objMkAfterAllBuild, allRbMissJ, cfDbgMissJ })
+        );
+        // Case 5b: an unloadable NON-ACTIVE configuration (no <toolChain>) must fail closed
+        // BEFORE any clean/generate/build when configs:"all" (parity with the extension).
+        fs.writeFileSync(
+          inside(projTc, '.cproject'),
+          '<?xml version="1.0" encoding="UTF-8"?>\n<cproject>\n' +
+            '<cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration id="c1" artifactName="${ProjName}" name="obj"><folderInfo><toolChain id="t1">' +
+            '<option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc" value="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.15" valueType="enumerated"/>' +
+            '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>\n' +
+            '<cconfiguration id="c2"><storageModule moduleId="cdtBuildSystem"><configuration id="c2" artifactName="${ProjName}" name="dbg"><folderInfo></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>\n' +
+            '</cproject>'
+        );
+        fs.mkdirSync(inside(projTc, 'obj'), { recursive: true });
+        fs.mkdirSync(inside(projTc, 'dbg'), { recursive: true });
+        fs.writeFileSync(inside(projTc, 'obj/makefile'), '# sentinel-obj-makefile\n');
+        fs.writeFileSync(inside(projTc, 'obj/keep.o'), 'existing-obj');
+        fs.writeFileSync(inside(projTc, 'dbg/makefile'), '# sentinel-dbg-makefile\n');
+        const badCfgAllRb = await server.rpc('tools/call', {
+          name: 'mrvc_build',
+          arguments: { root: projTc, configs: 'all', target: 'rebuild', mrsInstallPath: mrs32Root },
+        });
+        const badCfgAllRbJ = resultJson(badCfgAllRb);
+        const objMkAfterBad = fs.readFileSync(inside(projTc, 'obj/makefile'), 'utf-8');
+        const dbgMkAfterBad = fs.readFileSync(inside(projTc, 'dbg/makefile'), 'utf-8');
+        check(
+          'B2 follow-up: MCP mrvc_build configs:"all" fails closed before cleanup when a non-active configuration has no <toolChain>',
+          badCfgAllRb.result.isError === true &&
+            badCfgAllRbJ?.ok === false &&
+            /configuration \[dbg\]: .*<toolChain>/.test(String(badCfgAllRbJ?.error)) &&
+            objMkAfterBad.includes('sentinel-obj-makefile') &&
+            dbgMkAfterBad.includes('sentinel-dbg-makefile') &&
+            fs.existsSync(inside(projTc, 'obj/keep.o')),
+          JSON.stringify({ err: badCfgAllRbJ, objMkAfterBad, dbgMkAfterBad })
+        );
+        // restore the valid two-config fixture expected by Case 6
+        fs.writeFileSync(inside(projTc, '.cproject'), cprojGcc12('15', '12'));
+        // Case 6: installing GCC12 on disk unblocks immediately in the same MCP server session
+        // (no server restart needed — fresh dbg/makefile generated with riscv-wch-elf- confirms toolchain gate passed)
+        fs.unlinkSync(inside(projTc, 'dbg/makefile'));
+        fs.mkdirSync(inside(wch32, 'Toolchain/RISC-V Embedded GCC12/bin'), { recursive: true });
+        fs.writeFileSync(inside(wch32, 'Toolchain/RISC-V Embedded GCC12/bin/riscv-wch-elf-gcc.exe'), '');
+        const afterInstall = await server.rpc('tools/call', { name: 'mrvc_compile_file', arguments: { root: projTc, file: 'main.c', configIndex: 1, mrsInstallPath: mrs32Root } });
+        const afterInstallJ = resultJson(afterInstall);
+        const dbgMk = fs.existsSync(inside(projTc, 'dbg/makefile')) ? fs.readFileSync(inside(projTc, 'dbg/makefile'), 'utf8') : '';
+        check(
+          'MCP missing toolchain: installing GCC12 on disk unblocks immediately without restarting MCP server',
+          afterInstallJ?.reason !== 'toolchain-not-installed' &&
+            dbgMk.includes('riscv-wch-elf-'),
+          JSON.stringify({ afterInstallJ, hasDbgMk: dbgMk.length > 0 })
+        );
+      }
+
+      // R19-P3-4 / R19-P3-11 / R19-nit-5: Windows native DLL chipId resolution in MCP mrvc_flash
+      // runs live hardware preflight BEFORE `.template` Target Path hints, fails closed on
+      // `initState:'ok'` + `mcuId:0`, and translates `mcuId >= 10000` via `describeMrsFuncError`.
+      if (process.platform === 'win32') {
+        const Module = require('module');
+        const flFake = makeFakeInstall('fake-mrs2-r19-fl');
+        const ocdDir = inside(flFake, 'resources/app/resources/win32/components/WCH/OpenOCD/OpenOCD/bin');
+        fs.mkdirSync(ocdDir, { recursive: true });
+        fs.writeFileSync(inside(ocdDir, 'wch-riscv.cfg'), '# dummy board cfg\n');
+        fs.writeFileSync(inside(ocdDir, 'openocd.exe'), '');
+        const sdkV307 = inside(flFake, 'resources/app/resources/win32/components/WCH/SDK/default/RISC-V/CH32V307/NoneOS');
+        const sdkV317 = inside(flFake, 'resources/app/resources/win32/components/WCH/SDK/default/RISC-V/CH32V317/NoneOS');
+        fs.mkdirSync(sdkV307, { recursive: true });
+        fs.mkdirSync(sdkV317, { recursive: true });
+        fs.writeFileSync(inside(sdkV307, 'CH32V307VCT6.zip'), '');
+        fs.writeFileSync(inside(sdkV307, 'CH32V307-flash.json'), JSON.stringify({ type: 'CH32V30x', id: 6, flash_address: '0x08000000' }));
+        fs.writeFileSync(inside(sdkV317, 'CH32V317VCT6.zip'), '');
+        fs.writeFileSync(inside(sdkV317, 'CH32V317-flash.json'), JSON.stringify({ type: 'CH32V317', id: 134, flash_address: '0x08000000' }));
+        const flProj = makeProject('r19flproj');
+        fs.mkdirSync(inside(flProj, 'obj'), { recursive: true });
+        fs.writeFileSync(inside(flProj, 'obj/CH32V307VCT6.hex'), ':0400000001020304F2\n:00000001FF\n');
+        // `.template` has NO Series/MCU/Mcu Type, only Target Path mentioning CH32V307VCT6
+        fs.writeFileSync(
+          inside(flProj, '.template'),
+          'Address=0x08000000\nTarget Path=obj/CH32V307VCT6.hex\nErase All=true\nVerify=true\nReset=true\n'
+        );
+        const origLoadFl = Module._load;
+        const toolsModP = require.resolve('../out/mcp/tools.js');
+        const wlinkModP = require.resolve('../out/core/wlink.js');
+        const wdevModP = require.resolve('../out/core/wlinkDevices.js');
+        const realWlink = require(wlinkModP);
+        const realWdev = require(wdevModP);
+        const savedLockEnv2 = process.env['MRVC_LINK_LOCK_PATH'];
+        process.env['MRVC_LINK_LOCK_PATH'] = TEST_LOCK_PATH;
+        delete require.cache[toolsModP];
+        let preMode = 'live134';
+        let flashedChipId = 0;
+        let flashedOpts = null;
+        let powerCalls = [];
+        let ocdPowerRuns = 0;
+        let enumSingleSlot0 = false;
+        let preCalled = 0;
+        let lastPreReturnedAt = 0;
+        const realToolProc = require('../out/mcp/toolProcess.js');
+        Module._load = function (req, parent, isMain) {
+          if (req === './toolProcess') {
+            return {
+              ...realToolProc,
+              runProcess: async (cmd, args, cwd, extraEnv, timeoutMs, maxBytes) => {
+                if (typeof cmd === 'string' && /openocd(?:\.exe)?$/i.test(cmd)) {
+                  ocdPowerRuns++;
+                  const logIdx = Array.isArray(args) ? args.indexOf('-l') : -1;
+                  if (logIdx >= 0 && typeof args[logIdx + 1] === 'string') {
+                    fs.writeFileSync(args[logIdx + 1], 'MRVC_POWER_OFF_OK\nMRVC_POWER_ON_OK\n', 'utf-8');
+                  }
+                  return { exitCode: 0, timedOut: false, tail: 'OK', truncated: false };
+                }
+                return realToolProc.runProcess(cmd, args, cwd, extraEnv, timeoutMs, maxBytes);
+              },
+            };
+          }
+          if (req === '../core/wlink') {
+            return {
+              ...realWlink,
+              runWlinkPreflight: async (_inst, opts) => {
+                preCalled++;
+                if (preMode === 'cancel-mid-pre') {
+                  await new Promise((r) => setTimeout(r, 15));
+                  return { firmware: { state: 'error', error: 'cancelled' }, initState: 'failed', cancelled: true };
+                }
+                lastPreReturnedAt = Date.now();
+                if (preMode === 'live134') return { firmware: { state: 'up-to-date', linkId: 2, linkName: 'WCH-LinkE' }, initState: 'ok', mcuId: 134, slotStatus: 'matched', matchedIndex: 1 };
+                if (preMode === 'zero') return { firmware: { state: 'up-to-date', linkId: 2, linkName: 'WCH-LinkE' }, initState: 'ok', mcuId: 0, slotStatus: 'matched', matchedIndex: 1 };
+                if (preMode === 'slot-missing') return { firmware: { state: 'error', error: 'probe gone' }, initState: 'failed', slotStatus: 'missing' };
+                if (preMode === 'slot-drift-1') return { firmware: { state: 'up-to-date', linkId: 2, linkName: 'WCH-LinkE' }, initState: 'ok', mcuId: 134, slotStatus: 'matched', matchedIndex: 1, touchedBus: true };
+                if (preMode === 'slot-retarget-0') return { firmware: { state: 'up-to-date', linkId: 2, linkName: 'WCH-LinkE' }, initState: 'ok', mcuId: 134, slotStatus: 'matched', matchedIndex: 0, touchedBus: true };
+                if (preMode === 'slot-linkid-0') return { firmware: { state: 'up-to-date', linkId: 0, linkName: 'WCH-Link' }, initState: 'ok', slotStatus: 'matched', matchedIndex: 0, touchedBus: true };
+                if (preMode === 'slot-unavail') return { firmware: { state: 'error', error: 'no cfg' }, initState: 'failed', preflightUnavailable: true };
+                if (preMode === 'slot-missing-wcfg') return { firmware: { state: 'error', error: 'wchlink.wcfg not found under the MounRiver installation' }, initState: 'missing-wcfg', preflightUnavailable: true };
+                return { firmware: { state: 'up-to-date', linkId: 2, linkName: 'WCH-LinkE' }, initState: 'ok', mcuId: 10001, slotStatus: 'matched', matchedIndex: 1 };
+              },
+              runWlinkFlash: async (_inst, opts) => {
+                flashedChipId = opts.chipId;
+                flashedOpts = opts;
+                return { ok: true, code: 0, stdout: 'OK' };
+              },
+              runWlinkPower: async (_inst, opts) => {
+                powerCalls.push({
+                  state: opts.state,
+                  voltage: opts.voltage,
+                  linkIndex: opts.linkIndex,
+                  expectedDeviceName: opts.expectedDeviceName,
+                  elapsedSincePre: Date.now() - lastPreReturnedAt,
+                });
+                return { ok: true, code: 0 };
+              },
+            };
+          }
+          if (req === '../core/wlinkDevices') {
+            return {
+              ...realWdev,
+              enumerateWchLinks: async () => ({
+                devices: enumSingleSlot0
+                  ? [{ deviceId: 'sn:PROBE0', serial: 'PROBE0', index: 0, label: '#0', deviceName: '\\\\?\\usb#0' }]
+                  : [
+                      { deviceId: 'sn:PROBE0', serial: 'PROBE0', index: 0, label: '#0', deviceName: '\\\\?\\usb#0' },
+                      { deviceId: 'sn:PROBE1', serial: 'PROBE1', index: 1, label: '#1', deviceName: '\\\\?\\usb#1' },
+                    ],
+                dapDevices: [],
+              }),
+            };
+          }
+          return origLoadFl.call(this, req, parent, isMain);
+        };
+        try {
+          const { callTool } = require(toolsModP);
+          // 1. Live hardware returns 134 (CH32V317) -> must beat Target Path hint CH32V307 (6)
+          const rLive = await callTool('mrvc_flash', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE1', force: true });
+          const liveChipId = flashedChipId;
+          // 2. Live hardware returns initState:'ok' + mcuId:0 -> must fail closed (never guess 6)
+          preMode = 'zero';
+          flashedChipId = 0;
+          const rZero = await callTool('mrvc_flash', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE1', force: true });
+          const rZeroText = rZero.content?.[0]?.text || '';
+          // 3. Live hardware returns mcuId:10001 -> must report target MCU not connected (describeMrsFuncError)
+          preMode = 'err10001';
+          const r10001 = await callTool('mrvc_flash', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE1', force: true });
+          const r10001Text = r10001.content?.[0]?.text || '';
+          check(
+            'R19-P3-4 / R19-P3-11 / R19-nit-5: MCP native flash runs preflight before Target Path hint (134 beats 6), fails closed on mcuId=0, and translates mcuId=10001',
+            rLive.isError !== true &&
+              liveChipId === 134 &&
+              preCalled === 3 &&
+              rZero.isError === true &&
+              flashedChipId === 0 &&
+              /could not be identified/i.test(rZeroText) &&
+              r10001.isError === true &&
+              /target MCU|not connected|10001/i.test(r10001Text) &&
+              !/not present in the MRS chip database/i.test(r10001Text),
+            JSON.stringify({ preCalled, liveChipId, rLiveErr: rLive.isError, rZeroText, r10001Text })
+          );
+
+          // R3-P3-3: Windows slot-0 live CH375GetDeviceName verification in MCP mrvc_flash
+          // & mrvc_check_wchlink_firmware (hotplug missing fails closed; drift 0->1 promotes to native-dll)
+          preMode = 'slot-missing';
+          flashedChipId = 0;
+          const rSlot0Miss = await callTool('mrvc_flash', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE0', force: true });
+          const rSlot0MissJ = JSON.parse(rSlot0Miss.content[0].text);
+          const rFwMiss = await callTool('mrvc_check_wchlink_firmware', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE0' });
+          const rFwMissJ = JSON.parse(rFwMiss.content[0].text);
+          preMode = 'slot-drift-1';
+          flashedChipId = 0;
+          const rSlot0Drift = await callTool('mrvc_flash', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE0', force: true });
+          const rSlot0DriftJ = JSON.parse(rSlot0Drift.content[0].text);
+          check(
+            'R3-P3-3: MCP Windows slot-0 mrvc_flash & mrvc_check_wchlink_firmware fail closed on missing slot and promote slot 0->1 drift to native-dll',
+            rSlot0Miss.isError === true &&
+              rSlot0MissJ?.reason === 'wchlink-slot-mismatch' &&
+              rFwMissJ?.ok === false &&
+              rFwMissJ?.state === 'error' &&
+              /probe gone/i.test(rFwMissJ?.error || '') &&
+              rSlot0Drift.isError !== true &&
+              rSlot0DriftJ?.ok === true &&
+              rSlot0DriftJ?.transport === 'native-dll' &&
+              rSlot0DriftJ?.linkIndex === 1 &&
+              flashedChipId === 134,
+            JSON.stringify({ rSlot0MissJ, rFwMissJ, rSlot0DriftJ, flashedChipId })
+          );
+
+          // R20-P3-13: mrvc_flash_all_wchlinks with a SINGLE slot-0 probe that drifts to slot 1
+          // must still resolve `.template` CLKSpeed / DebugInterfaceMode / Address / chipId (not 1/0/0)
+          fs.writeFileSync(
+            inside(flProj, '.template'),
+            'Series=CH32V307\nMCU=CH32V307VCT6\nAddress=0x08001000\nCLKSpeed=2\nDebugInterfaceMode=1\nTarget Path=obj/CH32V307VCT6.hex\nErase All=true\nVerify=true\nReset=true\n'
+          );
+          enumSingleSlot0 = true;
+          preMode = 'slot-drift-1';
+          flashedOpts = null;
+          const rBatchDrift = await callTool('mrvc_flash_all_wchlinks', { root: flProj, mrsInstallPath: flFake, force: true });
+          const rBatchDriftJ = JSON.parse(rBatchDrift.content[0].text);
+          check(
+            'R20-P3-13: mrvc_flash_all_wchlinks single slot-0 drift resolves .template CLKSpeed/DebugInterfaceMode/Address/chipId',
+            rBatchDrift.isError !== true &&
+              rBatchDriftJ?.succeeded === 1 &&
+              flashedOpts?.chipId === 6 &&
+              flashedOpts?.clkSpeed === 2 &&
+              flashedOpts?.dbgMode === 1 &&
+              flashedOpts?.address === 0x08001000 &&
+              flashedOpts?.linkIndex === 1,
+            JSON.stringify({ rBatchDriftJ, flashedOpts })
+          );
+
+          // R20-P3-14: MCP mrvc_power_off_reset & mrvc_set_power_output run Windows slot-0 CH375 guard
+          // (fail closed on missing slot; promote slot 0->1 drift to native runWlinkPower)
+          const { writePowerAck, fingerprintPowerPlan } = require('../out/core/flashAck.js');
+          const pBoardCfg = inside(ocdDir, 'wch-riscv.cfg');
+          const pOcdExe = inside(ocdDir, 'openocd.exe');
+          writePowerAck(
+            flProj,
+            fingerprintPowerPlan({
+              voltage: '3v3',
+              delayMs: 100,
+              boardCfg: pBoardCfg,
+              openocdExe: pOcdExe,
+              deviceId: 'sn:PROBE0',
+              linkMode: 'multi',
+            })
+          );
+          enumSingleSlot0 = false;
+          preMode = 'slot-missing';
+          powerCalls = [];
+          const rPowMiss = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE0', voltage: '3v3', delayMs: 100 });
+          const rPowMissJ = JSON.parse(rPowMiss.content[0].text);
+          const rRailMiss = await callTool('mrvc_set_power_output', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE0', rail: '3v3', delayMs: 100 });
+          const rRailMissJ = JSON.parse(rRailMiss.content[0].text);
+          preMode = 'slot-drift-1';
+          powerCalls = [];
+          const rPowDrift = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE0', voltage: '3v3', delayMs: 100 });
+          const rPowDriftJ = JSON.parse(rPowDrift.content[0].text);
+          const rRailDrift = await callTool('mrvc_set_power_output', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE0', rail: '3v3', delayMs: 100 });
+          const rRailDriftJ = JSON.parse(rRailDrift.content[0].text);
+          check(
+            'R20-P3-14: MCP mrvc_power_off_reset & mrvc_set_power_output enforce Windows slot-0 CH375 guard and promote slot 0->1 drift to native DLL',
+            rPowMiss.isError === true &&
+              rPowMissJ?.reason === 'wchlink-slot-mismatch' &&
+              rRailMiss.isError === true &&
+              rRailMissJ?.reason === 'wchlink-slot-mismatch' &&
+              rPowDrift.isError !== true &&
+              rPowDriftJ?.linkIndex === 1 &&
+              rRailDrift.isError !== true &&
+              rRailDriftJ?.linkIndex === 1 &&
+              powerCalls.length === 4 &&
+              powerCalls.every((c) => c.linkIndex === 1),
+            JSON.stringify({ rPowMissJ, rRailMissJ, rPowDriftJ, rRailDriftJ, powerCalls })
+          );
+
+          // R21-P3-13 / R21-P3-14 / R21-nit-9: default legacy single slot-0 probe (NO deviceId,
+          // multiDevice: false & legacy receipt) STILL enforces Windows CH375 guard across
+          // mrvc_power_off_reset, mrvc_set_power_output, mrvc_flash, mrvc_check_wchlink_firmware;
+          // also verifies touchedBus >= 90ms settle, linkId=0 rejection, preflightUnavailable pass-through, and cancellation.
+          writePowerAck(
+            flProj,
+            fingerprintPowerPlan({
+              voltage: '3v3',
+              delayMs: 100,
+              boardCfg: pBoardCfg,
+              openocdExe: pOcdExe,
+              linkMode: 'legacy',
+            })
+          );
+          enumSingleSlot0 = true;
+          preMode = 'slot-missing';
+          powerCalls = [];
+          const rLegPowMiss = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, multiDevice: false, voltage: '3v3', delayMs: 100 });
+          const rLegPowMissJ = JSON.parse(rLegPowMiss.content[0].text);
+          const rLegRailMiss = await callTool('mrvc_set_power_output', { root: flProj, mrsInstallPath: flFake, multiDevice: false, rail: '3v3', delayMs: 100 });
+          const rLegRailMissJ = JSON.parse(rLegRailMiss.content[0].text);
+          const rLegFlMiss = await callTool('mrvc_flash', { root: flProj, mrsInstallPath: flFake, multiDevice: false, force: true });
+          const rLegFlMissJ = JSON.parse(rLegFlMiss.content[0].text);
+          const rLegFwMiss = await callTool('mrvc_check_wchlink_firmware', { mrsInstallPath: flFake, multiDevice: false });
+          const rLegFwMissJ = JSON.parse(rLegFwMiss.content[0].text);
+
+          preMode = 'slot-drift-1';
+          powerCalls = [];
+          flashedOpts = null;
+          const rLegPowDrift = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, multiDevice: false, voltage: '3v3', delayMs: 100 });
+          const rLegPowDriftJ = JSON.parse(rLegPowDrift.content[0].text);
+          const legPowDriftCalls = [...powerCalls];
+          const legPowSettleMs = legPowDriftCalls[0]?.elapsedSincePre ?? 0;
+          const rLegFlDrift = await callTool('mrvc_flash', { root: flProj, mrsInstallPath: flFake, multiDevice: false, force: true });
+          const rLegFlDriftJ = JSON.parse(rLegFlDrift.content[0].text);
+
+          // R21-nit-9 / R22-nit-16: linkId=0 rejected; preflightUnavailable genuinely runs OpenOCD passes (ok:true); cancelled preflight stops before power
+          preMode = 'slot-linkid-0';
+          const rLegLink0 = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, multiDevice: false, voltage: '3v3', delayMs: 100 });
+          const rLegLink0Txt = rLegLink0.content?.[0]?.text || '';
+          preMode = 'slot-unavail';
+          ocdPowerRuns = 0;
+          const rLegUnavail = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, multiDevice: false, voltage: '3v3', delayMs: 100 });
+          const rLegUnavailJ = JSON.parse(rLegUnavail.content[0].text);
+          const unavailOcdRuns = ocdPowerRuns;
+          preMode = 'cancel-mid-pre';
+          powerCalls = [];
+          const rLegCancel = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, multiDevice: false, voltage: '3v3', delayMs: 100 });
+          const rLegCancelTxt = rLegCancel.content?.[0]?.text || '';
+
+          check(
+            'R21-P3-13 / R21-P3-14 / R21-nit-9 / R22-nit-10 / R22-nit-16: legacy single slot-0 probe enforces CH375 guard, promotes drift with structured transport/linkIndex & touchedBus settle, rejects linkId=0, genuinely runs OpenOCD on preflightUnavailable, and honors cancel',
+            rLegPowMiss.isError === true &&
+              rLegPowMissJ?.reason === 'wchlink-slot-mismatch' &&
+              rLegRailMiss.isError === true &&
+              rLegRailMissJ?.reason === 'wchlink-slot-mismatch' &&
+              rLegFlMiss.isError === true &&
+              rLegFlMissJ?.reason === 'wchlink-slot-mismatch' &&
+              rLegFwMissJ?.ok === false &&
+              rLegFwMissJ?.state === 'error' &&
+              rLegPowDrift.isError !== true &&
+              rLegPowDriftJ?.linkIndex === 1 &&
+              rLegPowDriftJ?.transport === 'native-dll' &&
+              legPowDriftCalls.length === 2 &&
+              legPowDriftCalls.every((c) => c.linkIndex === 1 && c.expectedDeviceName === '\\\\?\\usb#0') &&
+              legPowSettleMs >= 90 &&
+              rLegFlDrift.isError !== true &&
+              rLegFlDriftJ?.linkIndex === 1 &&
+              rLegFlDriftJ?.transport === 'native-dll' &&
+              flashedOpts?.linkIndex === 1 &&
+              flashedOpts?.expectedDeviceName === '\\\\?\\usb#0' &&
+              rLegLink0.isError === true &&
+              /cannot switch the target power rail/i.test(rLegLink0Txt) &&
+              rLegUnavail.isError !== true &&
+              rLegUnavailJ?.ok === true &&
+              unavailOcdRuns === 2 &&
+              rLegCancel.isError === true &&
+              /cancel/i.test(rLegCancelTxt) &&
+              powerCalls.length === 0,
+            JSON.stringify({
+              rLegPowMissJ,
+              rLegRailMissJ,
+              rLegFlMissJ,
+              rLegFwMissJ,
+              rLegPowDriftJ,
+              legPowDriftCalls,
+              legPowSettleMs,
+              rLegFlDriftJ,
+              flashedLinkIndex: flashedOpts?.linkIndex,
+              flashedExpected: flashedOpts?.expectedDeviceName,
+              rLegLink0Txt,
+              rLegUnavailJ,
+              unavailOcdRuns,
+              rLegCancelTxt,
+              powerCallsAfterCancel: powerCalls.length,
+            })
+          );
+
+          // 2027-01-01 P2-1 & P3-3 + R22-P3-9 + R22-nit-16:
+          // (1) P2-1: Windows linkIndex >= 1 (`useNativeDll: true`, deviceId='sn:PROBE1') on
+          //     mrvc_power_off_reset & mrvc_set_power_output MUST run runWlinkPreflight
+          //     (fail closed on missing slot; wait >= 90ms after touchedBus before runWlinkPower;
+          //     assert expectedDeviceName & linkIndex; re-target 1->0 back to OpenOCD).
+          // (2) R22-P3-9: missing wchlink.wcfg on native power does NOT fail-close on wcfg absence.
+          // (3) P3-3: Windows multiDevice=false with >= 2 RV probes connected MUST retain
+          //     slot-0 probe's `guardDeviceName` and fail closed on slot-missing!
+          writePowerAck(
+            flProj,
+            fingerprintPowerPlan({
+              voltage: '3v3',
+              delayMs: 100,
+              boardCfg: pBoardCfg,
+              openocdExe: pOcdExe,
+              deviceId: 'sn:PROBE1',
+              linkMode: 'multi',
+            })
+          );
+          enumSingleSlot0 = false; // 2 RV probes attached: PROBE0 (#0) and PROBE1 (#1)
+          preMode = 'slot-missing';
+          powerCalls = [];
+          const rIdx1PowMiss = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE1', voltage: '3v3', delayMs: 100 });
+          const rIdx1PowMissJ = JSON.parse(rIdx1PowMiss.content[0].text);
+          const rIdx1RailMiss = await callTool('mrvc_set_power_output', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE1', rail: '3v3', delayMs: 100 });
+          const rIdx1RailMissJ = JSON.parse(rIdx1RailMiss.content[0].text);
+          const idx1MissZeroPower = powerCalls.length === 0;
+
+          preMode = 'slot-drift-1'; // matchedIndex=1, touchedBus=true
+          powerCalls = [];
+          const rIdx1PowOk = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE1', voltage: '3v3', delayMs: 100 });
+          const idx1SettleMs = powerCalls[0]?.elapsedSincePre ?? 0;
+          const idx1PowOkCalls = [...powerCalls];
+
+          // R22-nit-16: 1 -> 0 re-target switches back to OpenOCD (0 native power calls, 2 OpenOCD passes)
+          preMode = 'slot-retarget-0';
+          powerCalls = [];
+          ocdPowerRuns = 0;
+          const rIdx1To0 = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE1', voltage: '3v3', delayMs: 100 });
+          const rIdx1To0J = JSON.parse(rIdx1To0.content[0].text);
+          const idx1To0Ok =
+            rIdx1To0.isError !== true &&
+            rIdx1To0J?.linkIndex === 0 &&
+            rIdx1To0J?.transport === 'openocd' &&
+            powerCalls.length === 0 &&
+            ocdPowerRuns === 2;
+
+          // R22-P3-9: missing wchlink.wcfg allows native power reset & rail switch to proceed
+          preMode = 'slot-missing-wcfg';
+          powerCalls = [];
+          const rIdx1NoWcfgPow = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE1', voltage: '3v3', delayMs: 100 });
+          const rIdx1NoWcfgRail = await callTool('mrvc_set_power_output', { root: flProj, mrsInstallPath: flFake, deviceId: 'sn:PROBE1', rail: '3v3', delayMs: 100 });
+          const idx1NoWcfgOk =
+            rIdx1NoWcfgPow.isError !== true &&
+            rIdx1NoWcfgRail.isError !== true &&
+            powerCalls.length === 4 &&
+            powerCalls.every((c) => c.linkIndex === 1 && c.expectedDeviceName === '\\\\?\\usb#1');
+
+          // P3-3: >= 2 RV probes attached, legacy multiDevice: false -> slot-0 guard active!
+          writePowerAck(
+            flProj,
+            fingerprintPowerPlan({
+              voltage: '3v3',
+              delayMs: 100,
+              boardCfg: pBoardCfg,
+              openocdExe: pOcdExe,
+              linkMode: 'legacy',
+            })
+          );
+          preMode = 'slot-missing';
+          powerCalls = [];
+          const r2pLegPowMiss = await callTool('mrvc_power_off_reset', { root: flProj, mrsInstallPath: flFake, multiDevice: false, voltage: '3v3', delayMs: 100 });
+          const r2pLegPowMissJ = JSON.parse(r2pLegPowMiss.content[0].text);
+          const r2pLegFlMiss = await callTool('mrvc_flash', { root: flProj, mrsInstallPath: flFake, multiDevice: false, force: true });
+          const r2pLegFlMissJ = JSON.parse(r2pLegFlMiss.content[0].text);
+          check(
+            '2027-01-01 P2-1 / P3-3 / R22-P3-9 / R22-nit-16: MCP linkIndex>=1 power enforces preflight guard, expectedDeviceName, touchedBus settle, 1->0 re-target, missing-wcfg passthrough, and >=2-probe legacy slot-0 guard',
+            rIdx1PowMiss.isError === true &&
+              rIdx1PowMissJ?.reason === 'wchlink-slot-mismatch' &&
+              rIdx1RailMiss.isError === true &&
+              rIdx1RailMissJ?.reason === 'wchlink-slot-mismatch' &&
+              idx1MissZeroPower &&
+              rIdx1PowOk.isError !== true &&
+              idx1PowOkCalls.length === 2 &&
+              idx1PowOkCalls.every((c) => c.linkIndex === 1 && c.expectedDeviceName === '\\\\?\\usb#1') &&
+              idx1SettleMs >= 90 &&
+              idx1To0Ok &&
+              idx1NoWcfgOk &&
+              r2pLegPowMiss.isError === true &&
+              r2pLegPowMissJ?.reason === 'wchlink-slot-mismatch' &&
+              r2pLegFlMiss.isError === true &&
+              r2pLegFlMissJ?.reason === 'wchlink-slot-mismatch',
+            JSON.stringify({
+              rIdx1PowMissJ,
+              rIdx1RailMissJ,
+              idx1MissZeroPower,
+              rIdx1PowOkErr: rIdx1PowOk.isError,
+              idx1PowOkCalls,
+              idx1SettleMs,
+              idx1To0Ok,
+              rIdx1To0J,
+              idx1NoWcfgOk,
+              r2pLegPowMissJ,
+              r2pLegFlMissJ,
+            })
+          );
+        } finally {
+          Module._load = origLoadFl;
+          delete require.cache[toolsModP];
+          if (savedLockEnv2 === undefined) delete process.env['MRVC_LINK_LOCK_PATH'];
+          else process.env['MRVC_LINK_LOCK_PATH'] = savedLockEnv2;
+        }
+      }
     });
   } finally {
     if (hadEnv) {
@@ -3081,7 +3924,7 @@ async function withServer(label, fn) {
   // or a doc edit that drops the count fails here instead of drifting silently
   {
     const rootDir = path.join(__dirname, '..');
-    const toolsSrc = fs.readFileSync(path.join(rootDir, 'src', 'mcp', 'tools.ts'), 'utf8');
+    const toolsSrc = fs.readFileSync(path.join(rootDir, 'src', 'mcp', 'toolSchemas.ts'), 'utf8');
     const m = toolsSrc.match(/export const TOOL_NAMES = \[([\s\S]*?)\] as const;/);
     const names = m ? [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]) : [];
     check('docs: TOOL_NAMES declares thirty-one tools', names.length === 31, String(names.length));

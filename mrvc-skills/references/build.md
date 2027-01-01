@@ -5,15 +5,16 @@
 MounRiver/CDT 的 managed build（MRS2/MRS3 同机制）：**首次构建时**根据 `.cproject` 在构建目录
 （配置名，即 `obj/`）生成 CDT 风格 makefile（`makefile` / `sources.mk` / `objects.mk` /
 `<子目录>/subdir.mk`），之后执行 `make -jN all`（make 用安装目录自带的
-`others/Build_Tools/Make/bin/make`；Windows 是 `make.exe`，纯工具链包没有自带 make，用系统
+`others/Build_Tools/Make/bin/make`——经典布局在 `$MRS/resources/app/resources/<平台层>/others/Build_Tools/Make/bin/make`，Windows MRS 3.2.0+ 在 `$MRS/IDE/resources/app/resources/win32/others/Build_Tools/Make/bin/make.exe`；Windows 是 `make.exe`，纯工具链包没有自带 make，用系统
 PATH 里的 GNU make）。所以：
 
 - obj/ 里出现 makefile 是正常产物；手工改它们会在下次重新生成时被覆盖。
 - 配置改变后 IDE 会重新生成 makefile——命令行复现构建时要么照抄生成规则，要么绕开 makefile
   直接调工具链（见下"直接编译配方"）。
 - **优先复用已有 makefile**：工程构建过一次后（MRS2/MRS3/MRVC 构建过），obj/ 里有完整 makefile 集合，
-  增量/全量构建直接 `make -C obj -jN all`（make 用
-  `$MRS/resources/app/resources/<平台层>/others/Build_Tools/Make/bin/make`；Windows `make.exe`），
+  增量/全量构建直接 `make -C obj -jN all`（make 位于经典布局
+  `$MRS/resources/app/resources/<平台层>/others/Build_Tools/Make/bin/make` 或 Windows MRS 3.2.0+
+  `$MRS/IDE/resources/app/resources/win32/others/Build_Tools/Make/bin/make.exe`），
   不必重新推导 flags。只有从未构建过、或刚改过 `.cproject` 时才需要手动组装命令。
 - **代次风格行为（MRS 2.3.0+ / MRS3）**：`objects.mk` 的 `LIBS` 会在配置列表后**自动追加 `-lm`**
   （配置里没写 m 也加；缺了它，--whole-archive 进来的归档调 fabs/sqrt 会 undefined reference）；
@@ -146,14 +147,12 @@ riscv-wch-elf-gcc -march=... -mabi=...
 产物（按 addtools 开关）：`objcopy -O ihex <elf> obj/<名>.hex`、`objcopy -O binary <elf>
 obj/<名>.bin`、`objdump -d -C -x <elf> > obj/<名>.lst`、`size <elf>`（Berkeley 格式）。
 
-### -march 组装规则（按序拼接）
+### -march 与 -mabi 组装规则（按序拼接）
 
-基座（`isa.base` 枚举，如 `rv32i`）→ `m`（multiply）→ `a`（atomic）→ 浮点后缀（fpAbi=single
-加 `f`，double 加 `fd`）→ `c`（compressed）→ XW 扩展：
-- GCC8：直接接 `xw` → `rv32imacxw`
-- GCC12/GCC15：接 `_xw`；且 `rvb` → `_zba_zbb_zbc_zbs`、`zmmul` → `_zmmul`
-
-`-mabi` = integerAbi（`ilp32`/`ilp32f`/`ilp32d`）+ 浮点后缀同上。
+- **`-march`**（跟随 `target.isa.fp`，与 `target.abi.fp` 独立）：基座（`isa.base` 枚举，如 `rv32i`）→ `m`（multiply）→ `a`（atomic）→ 浮点扩展（`target.isa.fp`：`single` 加 `f`，`double` 加 `fd`，`quad` 加 `fdq`）→ `c`（compressed）→ XW / 扩展：
+  - GCC8：直接接 `xw` → `rv32imacxw`
+  - GCC12/GCC15：接 `_xw`；且 `rvb` → `_zba_zbb_zbc_zbs`、`zmmul` → `_zmmul`
+- **`-mabi`**（跟随 `target.abi.fp`，与 `target.isa.fp` 独立）：`target.abi.integer`（`ilp32` / `ilp32e` / `lp64`）+ 浮点后缀（`target.abi.fp`：`single` 加 `f`，`double` 加 `d`；例如 `ilp32` + `double` → `ilp32d`，**不是** `ilp32fd`）。
 其余 target 旗标（`readTargetProcessor` 语义）：`-mtune=<tuning>`（default 省略）、
 `-mcmodel=med<any>`（code_model 非 default 时）、`-msmall-data-limit=<N>`（默认 8）、
 `-mstrict-align`/`-mno-strict-align`（align=strict/nostrict）、`-msave-restore`（模板默认 true）。

@@ -6,11 +6,7 @@ description: MRS2/MRS3（MounRiver Studio 2/3）与 MRVC（VSCode 扩展 + mrvc-
 # MRS2/MRS3 与 MRVC 单片机工程操作（`mrvc-skills`）
 
 WCH（南京沁恒）官方 IDE 为 MounRiver Studio 2/3（MRS2/MRS3），社区开源 VS Code 扩展为 **MRVC**（含独立的 `mrvc-mcp` stdio MCP 服务器），共同覆盖 CH32 / CH56x / CH57x / CH58x / CH59x 等 RISC-V 与 ARM 内核 MCU。
-**MRS2 与 MRS3 目录结构同构**：资源层 `resources/app/resources/<平台层>/`（Windows `win32`、
-Linux `linux`、macOS `darwin`；mac 在 `.app/Contents/Resources/app/resources/darwin`）下的
-组件树一致——工具链与前缀、make、OpenOCD、芯片库全套通用；工程格式也是同一套 Eclipse CDT
-（`.project`/`.cproject`）+ MRS 新增标记 `<工程名>.wvproj`、solution 文本 `.wvsln`、下载配置
-`.template`。**本文档两代通用**，个别差异在 install-layout.md 与 flash-debug.md 标注。
+**MRS2 与 MRS3 ≤ 3.1.0 目录结构同构**（`classic` 布局：组件位于 `resources/app/resources/<平台层>/components/WCH/`，macOS 在 `.app/Contents/Resources/app/resources/darwin`）；**Windows MRS 3.2.0+** 升级为拆分目录（`mrs3.2` 布局：`<安装根>/IDE/` 存放 IDE 本体、`registry.json` 与 `others/Build_Tools/Make`，`<安装根>/MRSResources/components/WCH/` 扁平存放 `Toolchain`、`OpenOCD`、`SDK`、`CommunicationLib`、`Firmware_Link`、`LinkUtility` 等组件，不再嵌套 `Others/`）。工具链前缀、make、OpenOCD、芯片库与工程格式（Eclipse CDT `.project`/`.cproject` + `<工程名>.wvproj` + `.wvsln` + `.template`）全套通用。**本文档两代与两种布局通用**，差异在 `install-layout.md`、`build.md` 与 `flash-debug.md` 标注。
 
 ## 工作路径选择（MCP 优先，无 MCP 回退）
 
@@ -34,14 +30,12 @@ Linux `linux`、macOS `darwin`；mac 在 `.app/Contents/Resources/app/resources/
   **纯工具链包没有惯例位置**，必须显式提供或设环境变量。
 - 以上都不存在时：**提示"需要已安装 MounRiver Studio 2/3 或解包 MRS_Toolchain_*，并提供路径"**，
   不要再枚举其他目录；脚本也会以同样的提示报错。
-- 判定标志：IDE 为 `<根>/resources/app/resources/<平台层>/components/WCH/manifest.json`
-  （macOS 在 `.app/Contents/Resources/...`）；纯工具链根为 `Toolchain/sub_manifest.json` +
-  `OpenOCD/`。代次由 `.../app/product.json` 的 `mrsVersion` 判定（见 install-layout.md「代次判定」）。
+- 判定标志：经典 IDE（MRS2 / MRS3 ≤ 3.1.0）为 `<根>/resources/app/resources/<平台层>/components/WCH/manifest.json`（macOS 在 `.app/Contents/Resources/...`）；Windows MRS 3.2.0+ 为 `<根>/IDE/registry.json`（指向外部资源根）与 `<根>/MRSResources/components/WCH/manifest.json`；纯工具链根为 `Toolchain/sub_manifest.json` + `OpenOCD/`。精确版本优先读 `extensions/mrs-team.mrs-vscode/update/version.txt`，代次兜底看 `.../app/product.json` 的 `mrsVersion`（见 `install-layout.md`「代次判定」）。
 - 脚本：`python <skill目录>/scripts/mrs2.py [--mrs2 <安装根>] <子命令>`（`--mrs2` 是顶层参数，
   必须在子命令之前），Python 3.8+ 纯标准库。
 - **版本依据**：本 skill 的结构性结论实证于 **MRS2 `2.0.0`**（Windows 安装，product.json
-  `mrsVersion`；另核对 `V240`/2.4.0 纯工具链包）与 **MRS3 `3.0.0`**（Windows 安装 + Linux
-  tar.xz/.deb + macOS V300 包）。其余历史版本未验证；**未来版本的目录结构、组件与行为均未知**
+  `mrsVersion`；另核对 `V240`/2.4.0 纯工具链包）、**MRS3 `3.0.0`**（Windows 安装 + Linux
+  tar.xz/.deb + macOS V300 包）与 **MRS3 `3.2.0`**（Windows `IDE/` + `MRSResources/` 拆分布局）。其余历史版本未验证；**未来版本的目录结构、组件与行为均未知**
   ——遇到新版本先按上面的判定标志重核（product.json / 平台层 manifest / 启动器名），不要假定
   结论继续成立；各篇 references 开头也标了各自的实证版本。
   **非实证版本的降级顺序**：①先按所属**大版本**（MRS2 或 MRS3）的已知结构尝试（平台层路径、

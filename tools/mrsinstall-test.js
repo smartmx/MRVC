@@ -708,6 +708,547 @@ try {
         MRS3_DEFAULT_PATHS[3].endsWith('resources\\app\\resources\\win32')
     );
   }
+
+  // ============ MRS 3.1.0 vs MRS 3.2.0 automatic version & layout detection ============
+  {
+    const {
+      parseMrsVersion,
+      isMrsVersionAtLeast,
+      resolveWchComponentDir,
+      resolvesToInstallRoot,
+      selectToolchain,
+      findMissingRequestedToolchain,
+    } = require('../out/core/toolchain.js');
+    const { resolveMrsTools } = require('../out/core/mrsTools.js');
+    const { resolveCommLib } = require('../out/core/wlinkBridge.js');
+    const { wchlinkFirmwareCfgPath } = require('../out/core/wlink.js');
+    const { resolveWchLinkDll } = require('../out/core/wlinkDevices.js');
+    const { chipDbRoot } = require('../out/core/chipdb.js');
+    const { sdkRoot } = require('../out/core/newProject.js');
+    const { findSvdFile } = require('../out/core/debugConfig.js');
+
+    check(
+      'version helpers: parseMrsVersion & isMrsVersionAtLeast distinguish 3.1.0 vs 3.2.0',
+      JSON.stringify(parseMrsVersion('3.2.0')) === '[3,2,0]' &&
+        isMrsVersionAtLeast('3.2.0', 3, 2, 0) === true &&
+        isMrsVersionAtLeast('3.2.1', 3, 2, 0) === true &&
+        isMrsVersionAtLeast('3.1.0', 3, 2, 0) === false &&
+        isMrsVersionAtLeast('2.5.0', 3, 2, 0) === false &&
+        isMrsVersionAtLeast(undefined, 3, 2, 0) === false
+    );
+
+    // 1. Windows MRS 3.1.0 classic layout
+    setHostPlatformForTests('win32');
+    const mrs31 = inside(ROOT, 'fake-mrs310');
+    const app31 = inside(mrs31, path.join('resources', 'app'));
+    const res31 = inside(app31, path.join('resources', 'win32'));
+    const wch31 = inside(res31, path.join('components', 'WCH'));
+    fs.mkdirSync(inside(app31, path.join('extensions', 'mrs-team.mrs-vscode', 'update')), { recursive: true });
+    fs.writeFileSync(inside(app31, 'product.json'), JSON.stringify({ nameShort: 'MounRiver Studio 3', mrsVersion: '3.0.0' }));
+    fs.writeFileSync(inside(app31, path.join('extensions', 'mrs-team.mrs-vscode', 'update', 'version.txt')), JSON.stringify({ version: '3.1.0' }));
+    fs.writeFileSync(inside(mrs31, 'MounRiver Studio 3.exe'), '');
+    fs.mkdirSync(wch31, { recursive: true });
+    fs.writeFileSync(inside(wch31, 'manifest.json'), JSON.stringify({ version: '1.0', components: [{ id: 'OpenOCD', path: './OpenOCD' }] }));
+    const put31 = (rel, content = '') => {
+      const f = inside(res31, rel);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, content);
+    };
+    put31('others/Build_Tools/Make/bin/make.exe');
+    put31('others/HexBinStudio/HexBinStudio.exe');
+    put31('others/COMTransmit/COMTransmit.exe');
+    put31('components/WCH/Others/SWDTool/default/WCH-LinkUtility.exe');
+    put31('components/WCH/Others/WCHISPTool/default/WchIspStudio.exe');
+    put31('components/WCH/Others/WCHTouchKeyTool/default/WCHTouchKeyTool.exe');
+    put31('components/WCH/Others/WCHGUIDesigner/default/WCHGUIDesigner.exe');
+    put31('components/WCH/Others/WCHToolKit/default/WCHToolKit.exe');
+    put31('components/WCH/Others/CommunicationLib/default/load.wcfg', 'mcudll=McuCompilerDll.dll\nlibdll=libusb-1.0.dll\n');
+    put31('components/WCH/Others/CommunicationLib/default/McuCompilerDll.dll');
+    put31('components/WCH/Others/Firmware_Link/default/wchlink.wcfg', '[Default]\n');
+
+    const chk31 = checkInstallPath(mrs31, 'mrs3');
+    const tools31 = chk31.install ? resolveMrsTools(chk31.install) : null;
+    const comm31 = chk31.install ? resolveCommLib(chk31.install, 'win32') : null;
+    const wcfg31 = chk31.install ? wchlinkFirmwareCfgPath(chk31.install) : '';
+    check(
+      'MRS 3.1.0 (win32): detects version=3.1.0 layout=classic, launcher at root, tools/CommLib/Firmware_Link under Others/',
+      chk31.ok &&
+        chk31.install.mrsVersion === '3.1.0' &&
+        chk31.install.layout === 'classic' &&
+        chk31.install.ideRoot === mrs31 &&
+        installLauncherPath(chk31.install) === path.join(mrs31, 'MounRiver Studio 3.exe') &&
+        !!tools31?.linkUtility &&
+        tools31.linkUtility.includes(path.join('Others', 'SWDTool')) &&
+        !!tools31.ispStudio &&
+        !!tools31.hexBinStudio &&
+        !!tools31.comTransmit &&
+        !!tools31.wchToolKit &&
+        !!comm31 &&
+        comm31.dir.includes(path.join('Others', 'CommunicationLib')) &&
+        wcfg31.includes(path.join('Others', 'Firmware_Link'))
+    );
+
+    // 2. Windows MRS 3.2.0 split layout (IDE/ + MRSResources/ + registry.json + flat components + status=-2 toolchains)
+    const mrs32 = inside(ROOT, 'fake-mrs320');
+    const ide32 = inside(mrs32, 'IDE');
+    const app32 = inside(ide32, path.join('resources', 'app'));
+    const appRes32 = inside(app32, path.join('resources', 'win32'));
+    const extRes32 = inside(mrs32, 'MRSResources');
+    const wch32 = inside(extRes32, path.join('components', 'WCH'));
+    fs.mkdirSync(inside(app32, path.join('extensions', 'mrs-team.mrs-vscode', 'update')), { recursive: true });
+    fs.writeFileSync(inside(app32, 'product.json'), JSON.stringify({ nameShort: 'MounRiver Studio 3', mrsVersion: '3.0.0' }));
+    fs.writeFileSync(inside(app32, path.join('extensions', 'mrs-team.mrs-vscode', 'update', 'version.txt')), JSON.stringify({ version: '3.2.0', date: '2026/12/29' }));
+    fs.writeFileSync(inside(ide32, 'MounRiver Studio 3.exe'), '');
+    fs.writeFileSync(
+      inside(ide32, 'registry.json'),
+      JSON.stringify({ components_folder: 'components', extension_folder: 'builtIn', external_resources_path: extRes32.replace(/\\/g, '/') })
+    );
+    fs.mkdirSync(wch32, { recursive: true });
+    fs.writeFileSync(
+      inside(wch32, 'manifest.json'),
+      JSON.stringify({
+        version: '1.0',
+        components: [
+          { id: 'OpenOCD', path: './OpenOCD' },
+          { id: 'SDK', path: './SDK' },
+          { id: 'Toolchain', path: './Toolchain' },
+          { id: 'CommunicationLib', path: './CommunicationLib' },
+          { id: 'Firmware_Link', path: './Firmware_Link' },
+          { id: 'LinkUtility', path: './LinkUtility' },
+          { id: 'ISPTool', path: './ISPTool' },
+          { id: 'WCHToolKit', path: './WCHToolKit' },
+          { id: 'WCHGUIDesigner', path: './WCHGUIDesigner' },
+          { id: 'WCHTouchKeyTool', path: './WCHTouchKeyTool' },
+        ],
+      })
+    );
+    const put32App = (rel, content = '') => {
+      const f = inside(appRes32, rel);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, content);
+    };
+    const put32Wch = (rel, content = '') => {
+      const f = inside(wch32, rel);
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, content);
+    };
+    put32App('others/Build_Tools/Make/bin/make.exe');
+    put32App('others/HexBinStudio/HexBinStudio.exe');
+    put32App('others/LinkDrv/WCHLink/WCHLinkDll.dll');
+    put32Wch('OpenOCD/OpenOCD/bin/openocd.exe');
+    put32Wch('OpenOCD/OpenOCD/bin/wch-riscv.cfg');
+    put32Wch('LinkUtility/default/WCH-LinkUtility.exe');
+    put32Wch('ISPTool/default/WchIspStudio.exe');
+    put32Wch('WCHTouchKeyTool/default/WCHTouchKeyTool.exe');
+    put32Wch('WCHGUIDesigner/default/WCHGUIDesigner.exe');
+    put32Wch('WCHToolKit/default/WCHToolKit.exe');
+    put32Wch('CommunicationLib/default/load.wcfg', 'mcudll=McuCompilerDll.dll\nlibdll=libusb-1.0.dll\n');
+    put32Wch('CommunicationLib/default/McuCompilerDll.dll');
+    put32Wch('CommunicationLib/default/WCHLinkDll64.dll');
+    put32Wch('Firmware_Link/default/wchlink.wcfg', '[Default]\nCH32V307Ver=44\n');
+    put32Wch('SDK/default/RISC-V/CH32V307/NoneOS/CH32V307xx.svd', '<device/>');
+    put32Wch('SDK/default/RISC-V/CH32V307/NoneOS/CH32V307-flash.json', JSON.stringify({ type: 'CH32V30x', id: 6 }));
+    put32Wch('Toolchain/RISC-V Embedded GCC15/bin/riscv32-wch-elf-gcc.exe');
+    // optional 3.2.0 toolchains may exist as empty skeletons (bin/ pre-created,
+    // no compiler binary): status<0 must still count as NOT installed
+    put32Wch('Toolchain/RISC-V Embedded GCC12/bin/.keep');
+    put32Wch('Toolchain/RISC-V Embedded GCC/bin/.keep');
+    put32Wch(
+      'Toolchain/sub_manifest.json',
+      JSON.stringify({
+        details: [
+          { name: 'GCC15', type: 'RISC-V', status: 2, path: './RISC-V Embedded GCC15', other_tool_dir: 'bin', other_tool_prefix: 'riscv32-wch-elf-', compiler_c_executable: { folder: './bin', name: 'riscv32-wch-elf-gcc' } },
+          { name: 'GCC12', type: 'RISC-V', status: -2, path: './RISC-V Embedded GCC12', other_tool_dir: 'bin', other_tool_prefix: 'riscv-wch-elf-', compiler_c_executable: { folder: './bin', name: 'riscv-wch-elf-gcc' } },
+          { name: 'GCC8', type: 'RISC-V', status: -2, path: './RISC-V Embedded GCC', other_tool_dir: 'bin', other_tool_prefix: 'riscv-none-embed-', compiler_c_executable: { folder: './bin', name: 'riscv-none-embed-gcc' } },
+        ],
+      })
+    );
+
+    const chk32 = checkInstallPath(mrs32, 'mrs3');
+    const i32 = chk32.install;
+    const extWchApp = inside(ROOT, 'fake-wch-cn-app');
+    fs.mkdirSync(inside(extWchApp, 'COMTransmit_v1'), { recursive: true });
+    fs.writeFileSync(inside(extWchApp, path.join('COMTransmit_v1', 'COMTransmit.exe')), '');
+    const tools32 = i32 ? resolveMrsTools(i32, { externalAppBase: extWchApp }) : null;
+    const comm32 = i32 ? resolveCommLib(i32, 'win32') : null;
+    const wcfg32 = i32 ? wchlinkFirmwareCfgPath(i32) : '';
+    const dll32 = i32 ? resolveWchLinkDll(i32) : null;
+    const svd32 = i32 ? findSvdFile(i32, 'CH32V307', 'CH32V307VCT6', 'CH32V30x') : undefined;
+    const picked32ForGcc12Proj = i32 ? selectToolchain(i32, 'auto', '12', 'riscv-wch-elf-') : null;
+    check(
+      'MRS 3.2.0 (win32): detects version=3.2.0 layout=mrs3.2, IDE launcher, split MRSResources, flat tools/CommLib/Firmware_Link/SDK/SVD, skips status=-2 GCC8/GCC12',
+      chk32.ok &&
+        i32.root === mrs32 &&
+        i32.ideRoot === ide32 &&
+        i32.resourcesDir === extRes32 &&
+        i32.appResourcesDir === appRes32 &&
+        i32.mrsVersion === '3.2.0' &&
+        i32.layout === 'mrs3.2' &&
+        installLauncherPath(i32) === path.join(ide32, 'MounRiver Studio 3.exe') &&
+        i32.makeBin === path.join(appRes32, 'others', 'Build_Tools', 'Make', 'bin') &&
+        i32.linkUtilityExe === path.join(wch32, 'LinkUtility', 'default', 'WCH-LinkUtility.exe') &&
+        !!tools32?.linkUtility &&
+        !!tools32.ispStudio &&
+        tools32.ispStudio.endsWith(path.join('ISPTool', 'default', 'WchIspStudio.exe')) &&
+        !!tools32.touchkeyTool &&
+        !!tools32.uiDesigner &&
+        !!tools32.hexBinStudio &&
+        !!tools32.wchToolKit &&
+        tools32.comTransmit.endsWith(path.join('COMTransmit_v1', 'COMTransmit.exe')) &&
+        !!comm32 &&
+        comm32.dir === path.join(wch32, 'CommunicationLib', 'default') &&
+        wcfg32 === path.join(wch32, 'Firmware_Link', 'default', 'wchlink.wcfg') &&
+        !!dll32 &&
+        chipDbRoot(i32) === path.join(wch32, 'SDK', 'default') &&
+        sdkRoot(i32) === path.join(wch32, 'SDK', 'default') &&
+        svd32 === path.join(wch32, 'SDK', 'default', 'RISC-V', 'CH32V307', 'NoneOS', 'CH32V307xx.svd') &&
+        i32.toolchains.map((t) => t.name).join(',') === 'GCC15' &&
+        picked32ForGcc12Proj?.name === 'GCC15'
+    );
+
+    // 3. MRS 3.2.0 sub-path normalization: IDE/, MRSResources/, IDE/resources/app/resources/win32 all normalize to mrs32
+    const chk32Ide = checkInstallPath(ide32, 'mrs3');
+    const chk32Res = checkInstallPath(extRes32, 'mrs3');
+    const chk32AppRes = checkInstallPath(appRes32, 'mrs3');
+    check(
+      'MRS 3.2.0 sub-paths (IDE/, MRSResources/, IDE/resources/app/resources/win32) all validate and normalize to top root',
+      chk32Ide.ok &&
+        chk32Ide.install.root === mrs32 &&
+        chk32Res.ok &&
+        chk32Res.install.root === mrs32 &&
+        chk32AppRes.ok &&
+        chk32AppRes.install.root === mrs32 &&
+        resolvesToInstallRoot(ide32, mrs32) &&
+        resolvesToInstallRoot(extRes32, mrs32) &&
+        resolvesToInstallRoot(appRes32, mrs32)
+    );
+
+    // 4. Moved MRS 3.2.0 copy where registry.json still points to a non-existent old drive -> falls back to co-located MRSResources
+    const moved32 = inside(ROOT, 'moved-mrs320');
+    const movedIde = inside(moved32, 'IDE');
+    const movedApp = inside(movedIde, path.join('resources', 'app'));
+    const movedWch = inside(moved32, path.join('MRSResources', 'components', 'WCH'));
+    fs.mkdirSync(movedApp, { recursive: true });
+    fs.mkdirSync(movedWch, { recursive: true });
+    fs.writeFileSync(inside(movedApp, 'product.json'), JSON.stringify({ nameShort: 'MounRiver Studio 3', mrsVersion: '3.0.0' }));
+    fs.writeFileSync(inside(movedIde, 'MounRiver Studio 3.exe'), '');
+    fs.writeFileSync(
+      inside(movedIde, 'registry.json'),
+      JSON.stringify({ components_folder: 'components', external_resources_path: 'Z:/DeletedDrive/MRSResources' })
+    );
+    fs.writeFileSync(inside(movedWch, 'manifest.json'), JSON.stringify({ version: '1.0', components: [{ id: 'LinkUtility', path: './LinkUtility' }] }));
+    const chkMoved = checkInstallPath(moved32, 'mrs3');
+    check(
+      'MRS 3.2.0 moved/portable copy falls back to co-located MRSResources when registry.json target is gone',
+      chkMoved.ok &&
+        chkMoved.install.layout === 'mrs3.2' &&
+        chkMoved.install.resourcesDir === inside(moved32, 'MRSResources') &&
+        resolveWchComponentDir(chkMoved.install, 'LinkUtility') === path.join(movedWch, 'LinkUtility', 'default')
+    );
+
+    // 5. Linux MRS 3.2.0 (non-split resources/app/resources/linux, flat components/WCH/CommunicationLib & Firmware_Link)
+    setHostPlatformForTests('linux');
+    const lin32 = fakeIde('fake-mrs320-linux', { host: 'linux', flavor: 'mrs3' });
+    const lin32App = inside(lin32.root, path.join('resources', 'app'));
+    fs.mkdirSync(inside(lin32App, path.join('extensions', 'mrs-team.mrs-vscode', 'update')), { recursive: true });
+    fs.writeFileSync(inside(lin32App, path.join('extensions', 'mrs-team.mrs-vscode', 'update', 'version.txt')), JSON.stringify({ version: '3.2.0' }));
+    const lin32Wch = inside(lin32.res, path.join('components', 'WCH'));
+    fs.writeFileSync(
+      inside(lin32Wch, 'manifest.json'),
+      JSON.stringify({ version: '1.0', components: [{ id: 'CommunicationLib', path: './CommunicationLib' }, { id: 'Firmware_Link', path: './Firmware_Link' }] })
+    );
+    fs.mkdirSync(inside(lin32Wch, path.join('CommunicationLib', 'default')), { recursive: true });
+    fs.writeFileSync(inside(lin32Wch, path.join('CommunicationLib', 'default', 'libmcuupdate.so')), '');
+    fs.mkdirSync(inside(lin32Wch, path.join('Firmware_Link', 'default')), { recursive: true });
+    fs.writeFileSync(inside(lin32Wch, path.join('Firmware_Link', 'default', 'wchlink.wcfg')), '[Default]\n');
+    const chkLin32 = checkInstallPath(lin32.root, 'mrs3');
+    const linComm32 = chkLin32.install ? resolveCommLib(chkLin32.install, 'linux') : null;
+    const linWcfg32 = chkLin32.install ? wchlinkFirmwareCfgPath(chkLin32.install) : '';
+    check(
+      'MRS 3.2.0 (linux): detects version=3.2.0 layout=mrs3.2 and resolves flat libmcuupdate.so & wchlink.wcfg',
+      chkLin32.ok &&
+        chkLin32.install.mrsVersion === '3.2.0' &&
+        chkLin32.install.layout === 'mrs3.2' &&
+        !!linComm32 &&
+        linComm32.mcuDll === path.join(lin32Wch, 'CommunicationLib', 'default', 'libmcuupdate.so') &&
+        linWcfg32 === path.join(lin32Wch, 'Firmware_Link', 'default', 'wchlink.wcfg')
+    );
+
+    // 6. MRS 3.2.0 custom components_folder + UTF-8 BOM registry + relative external path
+    setHostPlatformForTests('win32');
+    const mrs32Custom = inside(ROOT, 'fake-mrs320-custom');
+    const ideC = inside(mrs32Custom, 'IDE');
+    const appC = inside(ideC, 'resources/app');
+    const appResC = inside(appC, 'resources/win32');
+    const extC = inside(mrs32Custom, 'MRSResources');
+    const wchC = inside(extC, 'wchcomp/WCH');
+    fs.mkdirSync(inside(appC, 'extensions/mrs-team.mrs-vscode/update'), { recursive: true });
+    fs.writeFileSync(inside(appC, 'product.json'), JSON.stringify({ nameShort: 'MounRiver Studio 3', mrsVersion: '3.0.0' }));
+    fs.writeFileSync(inside(appC, 'extensions/mrs-team.mrs-vscode/update/version.txt'), JSON.stringify({ version: '3.2.0' }));
+    fs.writeFileSync(inside(ideC, 'MounRiver Studio 3.exe'), '');
+    fs.writeFileSync(
+      inside(ideC, 'registry.json'),
+      '\uFEFF' + JSON.stringify({ components_folder: 'wchcomp', external_resources_path: '../MRSResources' })
+    );
+    fs.mkdirSync(inside(appResC, 'others/Build_Tools/Make/bin'), { recursive: true });
+    fs.writeFileSync(inside(appResC, 'others/Build_Tools/Make/bin/make.exe'), '');
+    fs.mkdirSync(inside(wchC, 'OpenOCD/OpenOCD/bin'), { recursive: true });
+    fs.writeFileSync(inside(wchC, 'OpenOCD/OpenOCD/bin/openocd.exe'), '');
+    fs.writeFileSync(
+      inside(wchC, 'manifest.json'),
+      JSON.stringify({
+        version: '1.0',
+        components: [
+          { id: 'OpenOCD', path: './OpenOCD' },
+          { id: 'LinkUtility', path: './LinkUtility' },
+          { id: 'CommunicationLib', path: './CommunicationLib' },
+        ],
+      })
+    );
+    fs.mkdirSync(inside(wchC, 'LinkUtility/default'), { recursive: true });
+    fs.writeFileSync(inside(wchC, 'LinkUtility/default/WCH-LinkUtility.exe'), '');
+    fs.mkdirSync(inside(wchC, 'CommunicationLib/default'), { recursive: true });
+    fs.writeFileSync(inside(wchC, 'CommunicationLib/default/load.wcfg'), 'mcudll=McuCompilerDll.dll\nlibdll=libusb-1.0.dll\n');
+    fs.writeFileSync(inside(wchC, 'CommunicationLib/default/McuCompilerDll.dll'), '');
+    const chkC = checkInstallPath(mrs32Custom, 'mrs3');
+    const chkCIde = checkInstallPath(ideC, 'mrs3');
+    const chkCRes = checkInstallPath(extC, 'mrs3');
+    const chkCApp = checkInstallPath(appResC, 'mrs3');
+    const toolsC = chkC.install ? resolveMrsTools(chkC.install) : null;
+    const commC = chkC.install ? resolveCommLib(chkC.install, 'win32') : null;
+    check(
+      'MRS 3.2.0 custom components_folder + BOM registry + relative external path: root/IDE/MRSResources/layer sub-paths normalize to one top root',
+      chkC.ok &&
+        chkC.install.root === mrs32Custom &&
+        chkC.install.layout === 'mrs3.2' &&
+        chkC.install.mrsVersion === '3.2.0' &&
+        chkC.install.components === wchC &&
+        chkCIde.ok &&
+        chkCIde.install.root === mrs32Custom &&
+        chkCRes.ok &&
+        chkCRes.install.root === mrs32Custom &&
+        chkCApp.ok &&
+        chkCApp.install.root === mrs32Custom &&
+        resolvesToInstallRoot(ideC, mrs32Custom) &&
+        resolvesToInstallRoot(extC, mrs32Custom) &&
+        resolvesToInstallRoot(appResC, mrs32Custom) &&
+        !!toolsC?.linkUtility &&
+        toolsC.linkUtility === inside(wchC, 'LinkUtility/default/WCH-LinkUtility.exe') &&
+        !!commC &&
+        commC.dir === inside(wchC, 'CommunicationLib/default')
+    );
+
+    // 7. external resources outside the install parent: every supported sub-path keeps the same root
+    const mrs32Ext = inside(ROOT, 'fake-mrs320-ext');
+    const ideE = inside(mrs32Ext, 'IDE');
+    const appE = inside(ideE, 'resources/app');
+    const appResE = inside(appE, 'resources/win32');
+    const sharedE = inside(ROOT, 'fake-mrs320-shared');
+    const wchE = inside(sharedE, 'components/WCH');
+    fs.mkdirSync(inside(appE, 'extensions/mrs-team.mrs-vscode/update'), { recursive: true });
+    fs.writeFileSync(inside(appE, 'product.json'), JSON.stringify({ nameShort: 'MounRiver Studio 3', mrsVersion: '3.0.0' }));
+    fs.writeFileSync(inside(appE, 'extensions/mrs-team.mrs-vscode/update/version.txt'), JSON.stringify({ version: '3.2.0' }));
+    fs.writeFileSync(inside(ideE, 'MounRiver Studio 3.exe'), '');
+    fs.writeFileSync(
+      inside(ideE, 'registry.json'),
+      JSON.stringify({ components_folder: 'components', external_resources_path: sharedE.replace(/\\/g, '/') })
+    );
+    fs.mkdirSync(inside(appResE, 'others/Build_Tools/Make/bin'), { recursive: true });
+    fs.writeFileSync(inside(appResE, 'others/Build_Tools/Make/bin/make.exe'), '');
+    fs.mkdirSync(inside(wchE, 'OpenOCD/OpenOCD/bin'), { recursive: true });
+    fs.writeFileSync(inside(wchE, 'OpenOCD/OpenOCD/bin/openocd.exe'), '');
+    fs.writeFileSync(inside(wchE, 'manifest.json'), JSON.stringify({ version: '1.0', components: [{ id: 'OpenOCD', path: './OpenOCD' }] }));
+    const chkE = checkInstallPath(mrs32Ext, 'mrs3');
+    const chkEIde = checkInstallPath(ideE, 'mrs3');
+    const chkEApp = checkInstallPath(appResE, 'mrs3');
+    check(
+      'MRS 3.2.0 resources outside the install parent: top/IDE/layer sub-paths all normalize to the same top root',
+      chkE.ok &&
+        chkE.install.root === mrs32Ext &&
+        chkE.install.resourcesDir === sharedE &&
+        chkEIde.ok &&
+        chkEIde.install.root === mrs32Ext &&
+        chkEIde.install.ideRoot === ideE &&
+        chkEIde.install.resourcesDir === sharedE &&
+        chkEApp.ok &&
+        chkEApp.install.root === mrs32Ext &&
+        resolvesToInstallRoot(ideE, mrs32Ext) &&
+        resolvesToInstallRoot(appResE, mrs32Ext)
+    );
+
+    // 8. in-place upgrade leftovers: stale classic files at the same root must not shadow the 3.2 split tree
+    const mixed = inside(ROOT, 'fake-mrs320-mixed');
+    const oldWch = inside(mixed, 'resources/app/resources/win32/components/WCH');
+    const ideM = inside(mixed, 'IDE');
+    const appM = inside(ideM, 'resources/app');
+    const appResM = inside(appM, 'resources/win32');
+    const extM = inside(mixed, 'MRSResources');
+    const wchM = inside(extM, 'components/WCH');
+    fs.mkdirSync(inside(oldWch, 'Others/CommunicationLib/default'), { recursive: true });
+    fs.writeFileSync(
+      inside(oldWch, 'manifest.json'),
+      JSON.stringify({ version: '1.0', components: [{ id: 'CommunicationLib', path: './Others/CommunicationLib' }] })
+    );
+    fs.writeFileSync(inside(oldWch, 'Others/CommunicationLib/default/load.wcfg'), 'mcudll=McuCompilerDll.dll\nlibdll=libusb-1.0.dll\n');
+    fs.writeFileSync(inside(oldWch, 'Others/CommunicationLib/default/McuCompilerDll.dll'), '');
+    fs.mkdirSync(inside(appM, 'extensions/mrs-team.mrs-vscode/update'), { recursive: true });
+    fs.writeFileSync(inside(appM, 'product.json'), JSON.stringify({ nameShort: 'MounRiver Studio 3', mrsVersion: '3.0.0' }));
+    fs.writeFileSync(inside(appM, 'extensions/mrs-team.mrs-vscode/update/version.txt'), JSON.stringify({ version: '3.2.0' }));
+    fs.writeFileSync(inside(ideM, 'MounRiver Studio 3.exe'), '');
+    fs.writeFileSync(inside(ideM, 'registry.json'), JSON.stringify({ components_folder: 'components', external_resources_path: '../MRSResources' }));
+    fs.mkdirSync(inside(appResM, 'others/Build_Tools/Make/bin'), { recursive: true });
+    fs.writeFileSync(inside(appResM, 'others/Build_Tools/Make/bin/make.exe'), '');
+    fs.mkdirSync(inside(wchM, 'OpenOCD/OpenOCD/bin'), { recursive: true });
+    fs.writeFileSync(inside(wchM, 'OpenOCD/OpenOCD/bin/openocd.exe'), '');
+    fs.mkdirSync(inside(wchM, 'CommunicationLib/default'), { recursive: true });
+    fs.writeFileSync(inside(wchM, 'CommunicationLib/default/load.wcfg'), 'mcudll=McuCompilerDll.dll\nlibdll=libusb-1.0.dll\n');
+    fs.writeFileSync(inside(wchM, 'CommunicationLib/default/McuCompilerDll.dll'), '');
+    fs.writeFileSync(
+      inside(wchM, 'manifest.json'),
+      JSON.stringify({ version: '1.0', components: [{ id: 'OpenOCD', path: './OpenOCD' }, { id: 'CommunicationLib', path: './CommunicationLib' }] })
+    );
+    const chkM = checkInstallPath(mixed, 'mrs3');
+    const chkMIde = checkInstallPath(ideM, 'mrs3');
+    const commM = chkM.install ? resolveCommLib(chkM.install, 'win32') : null;
+    check(
+      'MRS 3.2.0 in-place upgrade leftovers: split tree wins over stale classic components at the same root (layout/version consistent for top and IDE sub-path)',
+      chkM.ok &&
+        chkM.install.layout === 'mrs3.2' &&
+        chkM.install.mrsVersion === '3.2.0' &&
+        chkM.install.root === mixed &&
+        chkM.install.resourcesDir === extM &&
+        chkM.install.components === wchM &&
+        !!commM &&
+        commM.dir === inside(wchM, 'CommunicationLib/default') &&
+        chkMIde.ok &&
+        chkMIde.install.root === mixed &&
+        chkMIde.install.layout === 'mrs3.2' &&
+        chkMIde.install.mrsVersion === '3.2.0' &&
+        chkMIde.install.resourcesDir === extM
+    );
+
+    // 9. findMissingRequestedToolchain: detects uninstalled GCC12/GCC8 vs installed GCC15 & respects setting override
+    {
+      const missProj12 = findMissingRequestedToolchain(i32, 'auto', '12', 'riscv-wch-elf-');
+      const okProj15 = findMissingRequestedToolchain(i32, 'auto', '15', 'riscv32-wch-elf-');
+      const okSetting15 = findMissingRequestedToolchain(i32, 'GCC15', '12', 'riscv-wch-elf-');
+      const missSetting8 = findMissingRequestedToolchain(i32, 'GCC8', '15', 'riscv32-wch-elf-');
+      const missPrefix12 = findMissingRequestedToolchain(i32, 'auto', '', 'riscv-wch-elf-');
+      const missEmpty = findMissingRequestedToolchain({ ...i32, toolchains: [] }, 'auto', '12', '');
+      check(
+        'findMissingRequestedToolchain: flags missing GCC12/GCC8 (project & setting), allows installed GCC15 & setting override',
+        missProj12?.requested === 'GCC12' &&
+          missProj12.source === 'project' &&
+          JSON.stringify(missProj12.available) === '["GCC15"]' &&
+          okProj15 === null &&
+          okSetting15 === null &&
+          missSetting8?.requested === 'GCC8' &&
+          missSetting8.source === 'setting' &&
+          missPrefix12?.requested === 'GCC12' &&
+          missEmpty?.requested === 'GCC12' &&
+          JSON.stringify(missEmpty.available) === '[]'
+      );
+    }
+    setHostPlatformForTests('win32');
+
+    // R20-P3-24 / R20-nit-13 / R20-nit-14 / R20-nit-22 / R20-nit-9
+    {
+      const {
+        isToolchainInstalledOnDisk,
+        findMissingRequestedToolchain,
+        resolveWchComponentDir,
+      } = require('../out/core/toolchain.js');
+
+      // R20-P3-24: macOS .app path with trailing separator is accepted
+      setHostPlatformForTests('darwin');
+      const macApp = path.join(ROOT, 'MounRiver Studio 3.app');
+      const macRes = path.join(macApp, 'Contents', 'Resources', 'app', 'resources', 'darwin');
+      fs.mkdirSync(path.join(macRes, 'components', 'WCH', 'Toolchain', 'RISC-V Embedded GCC12', 'bin'), { recursive: true });
+      fs.mkdirSync(path.join(macApp, 'Contents', 'MacOS'), { recursive: true });
+      fs.writeFileSync(path.join(macApp, 'Contents', 'MacOS', 'Electron'), '');
+      fs.writeFileSync(path.join(macApp, 'Contents', 'Resources', 'app', 'product.json'), JSON.stringify({ mrsVersion: '3.0.0', nameShort: 'MounRiver Studio 3' }));
+      fs.writeFileSync(path.join(macRes, 'components', 'WCH', 'manifest.json'), '{}');
+      fs.writeFileSync(
+        path.join(macRes, 'components', 'WCH', 'Toolchain', 'sub_manifest.json'),
+        JSON.stringify({ details: [{ name: 'GCC12', type: 'RISC-V', path: './RISC-V Embedded GCC12', compiler_c_executable: { folder: './bin', name: 'riscv-wch-elf-gcc' } }] })
+      );
+      fs.writeFileSync(path.join(macRes, 'components', 'WCH', 'Toolchain', 'RISC-V Embedded GCC12', 'bin', 'riscv-wch-elf-gcc'), '');
+      const macSlashCheck = checkInstallPath(macApp + '/', 'mrs3');
+      check(
+        'R20-P3-24: macOS .app/ path with trailing slash is recognized by checkInstallPath',
+        macSlashCheck.ok === true && macSlashCheck.install?.root === path.resolve(macApp),
+        JSON.stringify({ ok: macSlashCheck.ok, problem: macSlashCheck.problem, root: macSlashCheck.install?.root })
+      );
+
+      // R20-nit-13: trailing slash / mixed separators normalize cleanly on InstallInfo fields
+      setHostPlatformForTests('win32');
+      const normRoot = path.join(ROOT, 'Norm32');
+      const normIde = path.join(normRoot, 'IDE');
+      const normRes = path.join(normRoot, 'MRSResources');
+      fs.mkdirSync(path.join(normIde, 'resources', 'app', 'resources', 'win32'), { recursive: true });
+      fs.mkdirSync(path.join(normRes, 'components', 'WCH', 'SWDTool', 'default'), { recursive: true });
+      fs.writeFileSync(path.join(normIde, 'MounRiver Studio 3.exe'), '');
+      fs.writeFileSync(path.join(normIde, 'registry.json'), JSON.stringify({ external_resources_path: '../MRSResources' }));
+      fs.writeFileSync(path.join(normIde, 'resources', 'app', 'product.json'), JSON.stringify({ mrsVersion: '3.0.0', nameShort: 'MounRiver Studio 3' }));
+      // R20-nit-22: manifest path already ending in `/default` must NOT double-append `/default/default`
+      // R21-P3-8: manifest `{ id: 'OpenOCD', path: './OpenOCD' }` with nested `OpenOCD/OpenOCD` on disk
+      // MUST still resolve to `.../OpenOCD/OpenOCD` (not parent `.../WCH/OpenOCD`)!
+      fs.mkdirSync(path.join(normRes, 'components', 'WCH', 'OpenOCD', 'OpenOCD', 'bin'), { recursive: true });
+      fs.writeFileSync(
+        path.join(normRes, 'components', 'WCH', 'manifest.json'),
+        JSON.stringify({
+          components: [
+            { id: 'LinkUtility', path: './SWDTool/default' },
+            { id: 'OpenOCD', path: './OpenOCD' },
+          ],
+        })
+      );
+      const mixedInput = normRoot.replace(/\\/g, '/') + '/';
+      const normChk = checkInstallPath(mixedInput, 'mrs3');
+      const resolvedLu = normChk.install ? resolveWchComponentDir(normChk.install, 'LinkUtility') : '';
+      const resolvedOcd = normChk.install ? resolveWchComponentDir(normChk.install, 'OpenOCD') : '';
+      check(
+        'R20-nit-13 / R20-nit-22 / R21-P3-8: checkInstallPath normalizes paths; resolveWchComponentDir avoids doubling /default while preserving nested OpenOCD/OpenOCD',
+        normChk.ok === true &&
+          normChk.install?.root === path.resolve(normRoot) &&
+          normChk.install?.ideRoot === path.resolve(normIde) &&
+          normChk.install?.resourcesDir === path.resolve(normRes) &&
+          !/[\\/]$/.test(normChk.install?.root || '') &&
+          resolvedLu === path.resolve(normRes, 'components', 'WCH', 'SWDTool', 'default') &&
+          resolvedOcd === path.resolve(normRes, 'components', 'WCH', 'OpenOCD', 'OpenOCD'),
+        JSON.stringify({ ok: normChk.ok, root: normChk.install?.root, resolvedLu, resolvedOcd })
+      );
+
+      // R20-nit-14: Windows isToolchainInstalledOnDisk rejects bare POSIX file without .exe, accepts .exe
+      const bareDir = path.join(ROOT, 'win-bare-tc', 'bin');
+      fs.mkdirSync(bareDir, { recursive: true });
+      const bareGcc = path.join(bareDir, 'riscv-wch-elf-gcc');
+      fs.writeFileSync(bareGcc, '');
+      const bareRejected = isToolchainInstalledOnDisk({ name: 'GCC12', dir: path.dirname(bareDir), compilerC: bareGcc }) === false;
+      fs.writeFileSync(bareGcc + '.exe', '');
+      const exeAccepted =
+        isToolchainInstalledOnDisk({ name: 'GCC12', dir: path.dirname(bareDir), compilerC: bareGcc }) === true &&
+        isToolchainInstalledOnDisk({ name: 'GCC12', dir: path.dirname(bareDir), compilerC: bareGcc + '.exe' }) === true;
+      check(
+        'R20-nit-14: Windows isToolchainInstalledOnDisk rejects bare extensionless POSIX file and accepts .exe',
+        bareRejected && exeAccepted,
+        JSON.stringify({ bareRejected, exeAccepted })
+      );
+
+      // R20-nit-9: unrecognized numeric rvGcc (e.g. "14") is reported missing as GCC14 instead of silently falling back
+      const miss14 = findMissingRequestedToolchain(
+        { root: '', toolchains: [{ name: 'GCC15', dir: '/fake/15', compilerC: '/fake/15/bin/gcc' }] },
+        'auto',
+        '14',
+        'riscv-none-embed-'
+      );
+      check(
+        'R20-nit-9: unknown numeric rvGccVersion ("14") reports missing GCC14 instead of bypassing gate via prefix/first-installed',
+        miss14?.requested === 'GCC14' && miss14?.source === 'project',
+        JSON.stringify(miss14)
+      );
+    }
+  }
 } finally {
   setHostPlatformForTests(REAL_HOST);
 }

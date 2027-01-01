@@ -204,8 +204,10 @@ taskWrapper.writeBuildTaskWrapper = (_root, spec) => {
   return '/tmp/mrvc-build.cmd';
 };
 const cprojectMod = require_(path.join(DEVELOP_DIR, 'out', 'core', 'cproject.js'));
+const realLoadConfigAt = cprojectMod.Cproject.loadConfigAt.bind(cprojectMod.Cproject);
 let scopeConfigs = [];
-cprojectMod.Cproject.loadConfigAt = (_root, i) => scopeConfigs[i];
+const loadConfigAtStub = (_root, i) => scopeConfigs[i];
+cprojectMod.Cproject.loadConfigAt = loadConfigAtStub;
 require_(path.join(DEVELOP_DIR, 'out', 'core', 'i18n.js')).setLanguage('en');
 
 const { BuildManager } = require_(path.join(DEVELOP_DIR, 'out', 'vscode', 'tasks.js'));
@@ -302,6 +304,14 @@ const taskNames = (type) => executed.filter((t) => t.definition.type === type).m
     `${realBuildRecordFile(path.join(scratchRoot, 'projA'))} | ${realBuildRecordFile(path.join(scratchRoot, 'projB'))}`
   );
   check('two cfg: task names carry the configuration', taskNames('mrvc-build')[0].includes('[obj1]') && taskNames('mrvc-build')[1].includes('[obj]'), taskNames('mrvc-build').join(' | '));
+  // R18-P3-16: verify clean & build TaskDefinition carry distinct configName / configIndex
+  const cleanDefs = executed.filter((t) => t.definition.type === 'mrvc-clean').map((t) => t.definition.configName);
+  const buildDefs = executed.filter((t) => t.definition.type === 'mrvc-build').map((t) => `${t.definition.configName}@${t.definition.configIndex}`);
+  check(
+    'two cfg (R18-P3-16): clean and build task definitions carry distinct configName and configIndex',
+    cleanDefs.join(',') === 'obj1,obj' && buildDefs.join(',') === 'obj1@0,obj@1',
+    `clean=${cleanDefs.join(',')} build=${buildDefs.join(',')}`
+  );
   check('two cfg: finished message counts the configurations', messages.some((m) => m.includes('rebuilt 2 configuration')), messages.join(' | '));
   check('two cfg: the guard is released', manager.buildInFlightForTests(project.root) === false);
   check(
@@ -661,6 +671,100 @@ const taskNames = (type) => executed.filter((t) => t.definition.type === type).m
     'R12-P3-9 / R14-P3-3 / R14-P3-6 / R14-nit-4 / R15-nit-1: cleanAllConfigs preserves first real reason across null/empty, emits 1 message, and settles cleanly on revoked Proxy',
     cleanAll3Ok && cleanProxyOk && cleanFirstRealOk,
     `${messages.join(' | ')} (cleanAll3Ok=${cleanAll3Ok}, cleanProxyOk=${cleanProxyOk}, cleanFirstRealOk=${cleanFirstRealOk}, cleanAttemptsC=${cleanAttemptsC})`
+  );
+}
+
+// 0.4.2 missing-toolchain preflight: Rebuild All Configurations must not clean any
+// configuration when one config's toolchain is not installed (all configs are
+// checked before phase 1; the prompt names the offending configuration)
+{
+  const namesTc = ['obj', 'dbg'];
+  reset(namesTc);
+  const projTc = makeProject(namesTc, namesTc); // both config dirs carry a makefile -> phase1 WOULD clean
+  const tcRoot = path.join(scratchRoot, 'fake-mrs32-tc');
+  const gcc15Bin = path.join(tcRoot, 'GCC15', 'bin');
+  fs.mkdirSync(gcc15Bin, { recursive: true });
+  const gccExe = path.join(gcc15Bin, process.platform === 'win32' ? 'riscv32-wch-elf-gcc.exe' : 'riscv32-wch-elf-gcc');
+  fs.writeFileSync(gccExe, '');
+  scopeConfigs = [
+    { configName: namesTc[0], rvGccVersion: undefined, storedPrefix: '', artifactType: 'exe', targetName: 'AllCfgProbe' },
+    { configName: namesTc[1], rvGccVersion: '12', storedPrefix: 'riscv-wch-elf-', artifactType: 'exe', targetName: 'AllCfgProbe' },
+  ];
+  const origGetInstTc = projects.getInstall;
+  const origWarnTc = vscodeStub.window.showWarningMessage;
+  const warnTc = [];
+  vscodeStub.window.showWarningMessage = (m, ...btns) => {
+    warnTc.push({ message: String(m), buttons: btns });
+    return Promise.resolve(undefined);
+  };
+  projects.getInstall = () => ({
+    root: tcRoot,
+    makeBin: path.join(tcRoot, 'bin'),
+    label: 'Fake MRS 3.2',
+    resourcesDir: tcRoot,
+    toolchains: [{ name: 'GCC15', dir: path.join(tcRoot, 'GCC15'), compilerC: gccExe, prefix: 'riscv32-wch-elf-' }],
+  });
+  try {
+    await manager.rebuildAllConfigs({ project: projTc });
+  } finally {
+    projects.getInstall = origGetInstTc;
+    vscodeStub.window.showWarningMessage = origWarnTc;
+  }
+  check(
+    '0.4.2: rebuildAllConfigs missing-toolchain preflight aborts before phase1 clean (config "dbg" wants GCC12; installed GCC15 only) and offers Open Project Properties',
+    executed.length === 0 &&
+      warnTc.length === 1 &&
+      warnTc[0].message.includes('GCC12') &&
+      warnTc[0].message.includes('dbg') &&
+      warnTc[0].buttons[0] === 'Open Project Properties',
+    JSON.stringify({ executed: executed.length, warn: warnTc.map((w) => w.buttons) })
+  );
+}
+
+// R20-nit-19: exercise real on-disk `.cproject` branch of `readLiveConfigNames()`
+// when `<cconfiguration>` list mutates on disk during phase 1 clean
+{
+  const namesDisk = ['obj', 'oldcfg'];
+  reset(namesDisk);
+  const diskProj = makeProject(namesDisk, namesDisk);
+  const makeCprojXml = (cfgNames) =>
+    '<?xml version="1.0" encoding="UTF-8"?>\n<cproject><storageModule moduleId="org.eclipse.cdt.core.settings">' +
+    cfgNames
+      .map(
+        (n, idx) =>
+          `<cconfiguration id="c${idx}"><storageModule moduleId="cdtBuildSystem"><configuration id="c${idx}" name="${n}" artifactName="\${ProjName}"><folderInfo><toolChain id="t${idx}"/></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>`
+      )
+      .join('') +
+    '</storageModule></cproject>';
+  fs.writeFileSync(path.join(diskProj.root, '.project'), '<?xml version="1.0"?><projectDescription><name>DiskLive</name></projectDescription>');
+  fs.writeFileSync(path.join(diskProj.root, '.cproject'), makeCprojXml(['obj', 'oldcfg']));
+  // Replace stub loadConfigAt with real Cproject.loadConfigAt for this disk-backed test
+  cprojectMod.Cproject.loadConfigAt = realLoadConfigAt;
+  let mutatedOnDisk = false;
+  const origExecDisk = vscodeStub.tasks.executeTask;
+  vscodeStub.tasks.executeTask = (task) => {
+    if (!mutatedOnDisk && task.definition.type === 'mrvc-clean') {
+      mutatedOnDisk = true;
+      // Mutate `.cproject` on disk mid-Phase-1: drop `oldcfg`, add `rel`
+      fs.writeFileSync(path.join(diskProj.root, '.cproject'), makeCprojXml(['obj', 'rel']));
+      fs.mkdirSync(path.join(diskProj.root, 'rel'), { recursive: true });
+    }
+    return origExecDisk(task);
+  };
+  try {
+    await manager.rebuildAllConfigs({ project: diskProj });
+  } finally {
+    vscodeStub.tasks.executeTask = origExecDisk;
+    cprojectMod.Cproject.loadConfigAt = loadConfigAtStub;
+  }
+  const builtDirs = executed.filter((e) => e.definition.type === 'mrvc-build').map((e) => e.definition.configName);
+  check(
+    'R20-nit-19: rebuildAllConfigs reads live on-disk .cproject (not fallback) when configurations mutate during Phase 1',
+    mutatedOnDisk &&
+      JSON.stringify(builtDirs) === JSON.stringify(['obj', 'rel']) &&
+      !builtDirs.includes('oldcfg') &&
+      messages.some((m) => /2/.test(m)),
+    JSON.stringify({ mutatedOnDisk, builtDirs, messages })
   );
 }
 

@@ -86,13 +86,79 @@ function envList(name) {
   return v ? v.split(path.delimiter).map((s) => s.trim()).filter(Boolean) : [];
 }
 
-/** <install>/resources/app/resources/<layer> (macOS .app nests under Contents/Resources/app/resources/darwin) */
+/** Resolve MRS 3.2.0+ split `MRSResources` (via IDE/registry.json or sibling MRSResources) when present.
+ *  Returns { res, compFolder } so callers can locate the WCH components dir too. */
+function splitExternalResourcesInfo(installRoot) {
+  if (!installRoot) return undefined;
+  const ideDir = path.join(installRoot, 'IDE');
+  const regPath = path.join(ideDir, 'registry.json');
+  let compFolder = 'components';
+  if (isFile(regPath)) {
+    try {
+      const regText = fs.readFileSync(regPath, 'utf-8').replace(/^\uFEFF/, '');
+      const reg = JSON.parse(regText);
+      if (typeof reg.components_folder === 'string' && reg.components_folder.trim()) compFolder = reg.components_folder.trim();
+      if (typeof reg.external_resources_path === 'string' && reg.external_resources_path.trim()) {
+        const raw = reg.external_resources_path.trim();
+        const ext = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(ideDir, raw);
+        if (isFile(path.join(ext, compFolder, 'WCH', 'manifest.json'))) return { res: ext, compFolder };
+      }
+    } catch {
+      // fall through to sibling MRSResources
+    }
+  }
+  const sib = path.join(installRoot, 'MRSResources');
+  if (isFile(path.join(sib, compFolder, 'WCH', 'manifest.json'))) return { res: sib, compFolder };
+  if (compFolder !== 'components' && isFile(path.join(sib, 'components', 'WCH', 'manifest.json'))) {
+    return { res: sib, compFolder: 'components' };
+  }
+  return undefined;
+}
+
+function splitExternalResourcesDir(installRoot) {
+  const info = splitExternalResourcesInfo(installRoot);
+  return info ? info.res : undefined;
+}
+
+/** The `components/WCH` dir of an install (classic, POSIX 3.2 single-tree, or
+ *  the Windows 3.2 split MRSResources with its registry components_folder). */
+function wchComponentsDir(installRoot, layer = PLATFORM_LAYER) {
+  if (!installRoot) return undefined;
+  if (layer === 'darwin') {
+    const mac = path.join(installRoot, 'Contents', 'Resources', 'app', 'resources', 'darwin', 'components', 'WCH');
+    if (isFile(path.join(mac, 'manifest.json'))) return mac;
+  }
+  const classic = path.join(installRoot, 'resources', 'app', 'resources', layer, 'components', 'WCH');
+  if (isFile(path.join(classic, 'manifest.json'))) return classic;
+  const split = splitExternalResourcesInfo(installRoot);
+  if (split) return path.join(split.res, split.compFolder, 'WCH');
+  return classic;
+}
+
+/** Components base dir: `<install>/MRSResources` on MRS 3.2.0+ split Windows,
+ *  else `<install>/resources/app/resources/<layer>` (macOS: `Contents/Resources/...`). */
 function resourcesDir(installRoot, layer = PLATFORM_LAYER) {
   if (!installRoot) return undefined;
   if (layer === 'darwin') {
     const mac = path.join(installRoot, 'Contents', 'Resources', 'app', 'resources', 'darwin');
     if (isDir(mac)) return mac;
   }
+  const classic = path.join(installRoot, 'resources', 'app', 'resources', layer);
+  if (isFile(path.join(classic, 'components', 'WCH', 'manifest.json'))) return classic;
+  const split = splitExternalResourcesDir(installRoot);
+  if (split) return split;
+  return classic;
+}
+
+/** IDE platform resources layer (where `others/Build_Tools/Make/bin` lives). */
+function appResourcesDir(installRoot, layer = PLATFORM_LAYER) {
+  if (!installRoot) return undefined;
+  if (layer === 'darwin') {
+    const mac = path.join(installRoot, 'Contents', 'Resources', 'app', 'resources', 'darwin');
+    if (isDir(mac)) return mac;
+  }
+  const ideRes = path.join(installRoot, 'IDE', 'resources', 'app', 'resources', layer);
+  if (isDir(ideRes)) return ideRes;
   return path.join(installRoot, 'resources', 'app', 'resources', layer);
 }
 
@@ -105,6 +171,7 @@ function detectMrsFlavor(root) {
   const prodCandidates = [
     path.join(root, 'Contents', 'Resources', 'app', 'product.json'),
     path.join(root, 'resources', 'app', 'product.json'),
+    path.join(root, 'IDE', 'resources', 'app', 'product.json'),
   ];
   for (const prod of prodCandidates) {
     if (!isFile(prod)) continue;
@@ -117,12 +184,15 @@ function detectMrsFlavor(root) {
       // malformed product.json -> fall through to launcher probe
     }
   }
-  try {
-    const names = fs.readdirSync(root).map((n) => n.toLowerCase());
-    if (names.includes('mounriver studio 3.exe') || names.includes('mounriver-studio 3')) return 'mrs3';
-    if (names.includes('mounriver studio 2.exe') || names.includes('mounriver-studio 2')) return 'mrs2';
-  } catch {
-    // unreadable root
+  for (const dir of [root, path.join(root, 'IDE')]) {
+    try {
+      if (!isDir(dir)) continue;
+      const names = fs.readdirSync(dir).map((n) => n.toLowerCase());
+      if (names.includes('mounriver studio 3.exe') || names.includes('mounriver-studio 3')) return 'mrs3';
+      if (names.includes('mounriver studio 2.exe') || names.includes('mounriver-studio 2')) return 'mrs2';
+    } catch {
+      // unreadable dir
+    }
   }
   return 'unknown';
 }
@@ -134,9 +204,9 @@ function detectMrsFlavor(root) {
  */
 function isMrsInstall(root, expectedKind) {
   if (!root || !isDir(root)) return false;
-  const res = resourcesDir(root, PLATFORM_LAYER);
+  const wch = wchComponentsDir(root, PLATFORM_LAYER);
   const hasManifest =
-    (!!res && isFile(path.join(res, 'components', 'WCH', 'manifest.json'))) ||
+    (!!wch && isFile(path.join(wch, 'manifest.json'))) ||
     isFile(path.join(root, 'resources', 'app', 'resources', 'win32', 'components', 'WCH', 'manifest.json')) ||
     isFile(path.join(root, 'components', 'WCH', 'manifest.json'));
   if (!hasManifest) return false;
@@ -172,7 +242,7 @@ function make(kind = 'mrs2') {
   if (explicitMake !== undefined) return isFile(explicitMake) ? explicitMake : undefined;
   const root = mrs(kind);
   if (!root) return undefined;
-  const dir = path.join(resourcesDir(root, PLATFORM_LAYER) ?? '', 'others', 'Build_Tools', 'Make', 'bin');
+  const dir = path.join(appResourcesDir(root, PLATFORM_LAYER) ?? '', 'others', 'Build_Tools', 'Make', 'bin');
   const exe = process.platform === 'win32' ? 'make.exe' : 'make';
   const p = path.join(dir, exe);
   return isFile(p) ? p : undefined;
@@ -181,7 +251,9 @@ function make(kind = 'mrs2') {
 /** Directory holding the RISC-V GCC toolchains (for PATH injection). */
 function toolchainDir(kind = 'mrs2') {
   const root = mrs(kind);
-  return root ? path.join(resourcesDir(root, PLATFORM_LAYER) ?? '', 'components', 'WCH', 'Toolchain') : undefined;
+  if (!root) return undefined;
+  const wch = wchComponentsDir(root, PLATFORM_LAYER);
+  return path.join(wch ?? path.join(resourcesDir(root, PLATFORM_LAYER) ?? '', 'components', 'WCH'), 'Toolchain');
 }
 
 /** Search a root list for an EXAM directory of `family` (any version, newest first). */
@@ -254,6 +326,7 @@ module.exports = {
   make,
   toolchainDir,
   resourcesDir,
+  appResourcesDir,
   detectMrsFlavor,
   isMrsInstall,
   isDir,

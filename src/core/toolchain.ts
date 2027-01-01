@@ -56,16 +56,51 @@ export interface ToolchainInfo {
  *  out but no branding/version marker could be read (still usable) */
 export type MrsFlavor = 'mrs2' | 'mrs3' | 'unknown';
 
+/** Installation layout family:
+ *  - 'classic': MRS 2.x and MRS 3.0–3.1.0 (IDE launcher at <root>, components
+ *    and others together under <root>/resources/app/resources/<layer>, tools
+ *    nested under components/WCH/Others/)
+ *  - 'mrs3.2': MRS 3.2.0+ (Windows splits <root>/IDE + <root>/MRSResources via
+ *    IDE/registry.json; components/WCH/ flattens LinkUtility, ISPTool,
+ *    CommunicationLib, Firmware_Link, WCHToolKit, WCHGUIDesigner, WCHTouchKeyTool) */
+export type MrsLayout = 'classic' | 'mrs3.2';
+
+/** Logical WCH component keys that moved between MRS <= 3.1.0 and MRS 3.2.0+ */
+export type WchComponentKey =
+  | 'CommunicationLib'
+  | 'Firmware_Link'
+  | 'LinkUtility'
+  | 'ISPTool'
+  | 'WCHTouchKeyTool'
+  | 'WCHGUIDesigner'
+  | 'WCHToolKit'
+  | 'SDK'
+  | 'OpenOCD'
+  | 'SVD';
+
 export interface MrsInstall {
-  root: string; // install root (.../MounRiver_Studio2, an .app bundle, a toolchain dir)
-  /** the OS resources layer: <root>/resources/app/resources/<win32|linux|darwin>
-   *  (macOS: <root>.app/Contents/Resources/app/resources/darwin); for a
-   *  standalone toolchain root this is the root itself — consumers derive
-   *  Windows-only GUI tools from it and degrade on the missing subtrees */
+  root: string; // install root (.../MounRiver_Studio2, .../MounRiver_Studio3, an .app bundle, a toolchain dir)
+  /** Directory containing the IDE launcher executable and `resources/app`
+   *  (equals `root` on classic 2.x / 3.0–3.1.0 & POSIX; `<root>/IDE` on
+   *  Windows MRS 3.2.0+ split installs). Omitted only on legacy synthetic stubs
+   *  — callers fall back to `install.ideRoot ?? install.root`. */
+  ideRoot?: string;
+  /** The base directory holding `components/WCH/...`:
+   *  - classic IDE: `<root>/resources/app/resources/<win32|linux|darwin>`
+   *    (macOS: `<root>.app/Contents/Resources/app/resources/darwin`)
+   *  - MRS 3.2.0+ Windows split IDE: `<external_resources_path>` (typically
+   *    `<root>/MRSResources`, read from `IDE/registry.json`)
+   *  - standalone toolchain: `<root>` itself */
   resourcesDir: string;
+  /** The IDE's platform resources layer `<appDir>/resources/<win32|linux|darwin>`
+   *  where `others/` lives (Make, HexBinStudio, LinkDrv, DemoLib). Equals
+   *  `resourcesDir` on classic / POSIX / standalone installs, and points at
+   *  `<ideRoot>/resources/app/resources/<layer>` on MRS 3.2.0+ Windows split
+   *  installs. Callers should read via `appResourcesDirOf(install)`. */
+  appResourcesDir?: string;
   /** 'ide' = a MounRiver Studio installation; 'toolchain' = standalone */
   kind: 'ide' | 'toolchain';
-  components: string; // .../components (ide) or <root> (toolchain)
+  components: string; // .../components/WCH (ide) or <root> (toolchain)
   makeBin: string; // bundled make's dir ('' for a standalone root — system make)
   openocdExe: string;
   openocdCfg: string; // wch-riscv.cfg next to openocd
@@ -74,6 +109,11 @@ export interface MrsInstall {
   flavor: MrsFlavor;
   /** branding for messages/logs, e.g. "MounRiver Studio 3" */
   label: string;
+  /** exact IDE version detected from `extensions/mrs-team.mrs-vscode/update/version.txt`
+   *  (e.g. "3.2.0", "3.1.0", "2.5.0"), falling back to `product.json` `mrsVersion` */
+  mrsVersion?: string;
+  /** detected installation layout ('classic' for <= 3.1.0, 'mrs3.2' for >= 3.2.0) */
+  layout?: MrsLayout;
 }
 
 /** label for a standalone toolchain root (no product.json to brand it) */
@@ -130,54 +170,300 @@ export function flavorLabel(flavor: 'mrs2' | 'mrs3'): string {
   return flavor === 'mrs3' ? 'MounRiver Studio 3' : 'MounRiver Studio 2';
 }
 
-/** a macOS root is accepted as the .app folder itself or its Contents dir */
+/** Strip trailing path separators (preserving bare root `/` or `C:\`). */
+function stripTrailingSeps(p: string): string {
+  const stripped = p.replace(/[\\/]+$/, '');
+  return stripped || p;
+}
+
+/** a macOS root is accepted as the .app folder itself (with or without trailing
+ *  slash — R20-P3-24) or its Contents dir */
 function normalizeMacAppRoot(root: string): string | null {
-  if (root.toLowerCase().endsWith('.app')) return root;
-  const parent = path.dirname(root);
-  if (path.basename(root).toLowerCase() === 'contents' && parent.toLowerCase().endsWith('.app')) return parent;
+  const clean = stripTrailingSeps(root);
+  if (clean.toLowerCase().endsWith('.app')) return clean;
+  const parent = stripTrailingSeps(path.dirname(clean));
+  if (path.basename(clean).toLowerCase() === 'contents' && parent.toLowerCase().endsWith('.app')) return parent;
   return null;
 }
 
-/** where the OS resources layer lives for a root (or null when the root is
- *  neither an IDE tree nor — on macOS — an .app bundle) */
+/** where the OS resources layer and components root live for an install root
+ *  (supporting both classic <=3.1.0 and MRS 3.2.0+ split IDE/MRSResources). */
 interface PlatformLayout {
-  root: string; // normalized (macOS: the .app path)
-  res: string; // .../resources/app/resources/<layer>
-  appDir: string; // .../resources/app (product.json lives here)
+  root: string; // normalized top-level install root (macOS: .app path)
+  ideRoot: string; // directory holding the IDE launcher & resources/app
+  res: string; // base directory holding components/WCH (MRSResources on Win 3.2.0)
+  appRes: string; // <appDir>/resources/<layer> where `others/` lives
+  appDir: string; // <ideRoot>/resources/app (product.json & extensions live here)
+  componentsWch: string; // resolved .../components/WCH directory
+  splitLayout: boolean; // true for MRS 3.2.0+ split IDE/ + MRSResources/ layout
+}
+
+interface MrsRegistryJson {
+  external_resources_path?: unknown;
+  components_folder?: unknown;
+  extension_folder?: unknown;
+}
+
+/** Strip a UTF-8 BOM left by Windows tools before JSON.parse (MRS config files
+ *  such as registry.json / manifest.json may be written with one). */
+function stripBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+/** Parse a semver-like MRS version string ("3.2.0", "3.1", "2.5.0-beta") into
+ *  a numeric [major, minor, patch] triple, or null if unparsable. */
+export function parseMrsVersion(version?: string): [number, number, number] | null {
+  if (typeof version !== 'string') return null;
+  const m = version.trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?/i);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), m[3] !== undefined ? Number(m[3]) : 0];
+}
+
+/** True when `version` parses and is >= (minMajor, minMinor, minPatch). */
+export function isMrsVersionAtLeast(
+  version: string | undefined,
+  minMajor: number,
+  minMinor: number,
+  minPatch = 0
+): boolean {
+  const parsed = parseMrsVersion(version);
+  if (!parsed) return false;
+  if (parsed[0] !== minMajor) return parsed[0] > minMajor;
+  if (parsed[1] !== minMinor) return parsed[1] > minMinor;
+  return parsed[2] >= minPatch;
+}
+
+/** Return the directory whose `others/` subtree holds bundled Make,
+ *  HexBinStudio, LinkDrv, etc. Works for both full MrsInstall objects and
+ *  minimal test stubs that only set `resourcesDir`. */
+export function appResourcesDirOf(install: Pick<MrsInstall, 'resourcesDir' | 'appResourcesDir'>): string {
+  return install.appResourcesDir || install.resourcesDir;
+}
+
+/** Read `<ideRoot>/registry.json` (MRS 3.2.0+ Windows external resources
+ *  pointer) and/or co-located `<parentRoot>/MRSResources` to locate the
+ *  external components tree. */
+function resolveSplitExternalResources(
+  ideRoot: string,
+  parentRoot?: string
+): { resDir: string; componentsWch: string } | null {
+  let compFolder = 'components';
+  let regExtRoot: string | undefined;
+  const regPath = path.join(ideRoot, 'registry.json');
+  if (fs.existsSync(regPath)) {
+    try {
+      const parsed = JSON.parse(stripBom(fs.readFileSync(regPath, 'utf-8'))) as MrsRegistryJson;
+      if (typeof parsed?.components_folder === 'string' && parsed.components_folder.trim()) {
+        compFolder = parsed.components_folder.trim();
+      }
+      if (typeof parsed?.external_resources_path === 'string' && parsed.external_resources_path.trim()) {
+        const rawExt = parsed.external_resources_path.trim();
+        regExtRoot = path.isAbsolute(rawExt) ? path.normalize(rawExt) : path.resolve(ideRoot, rawExt);
+      }
+    } catch {
+      // malformed registry.json -> fall back to sibling MRSResources probe
+    }
+  }
+
+  const checkExtRoot = (extRoot: string, cf: string): { resDir: string; componentsWch: string } | null => {
+    const wch = path.join(extRoot, cf, 'WCH');
+    if (fs.existsSync(path.join(wch, 'manifest.json'))) {
+      return { resDir: extRoot, componentsWch: wch };
+    }
+    return null;
+  };
+
+  const siblingExtRoot = parentRoot ? path.join(parentRoot, 'MRSResources') : undefined;
+  const siblingHit =
+    siblingExtRoot
+      ? checkExtRoot(siblingExtRoot, compFolder) ?? (compFolder !== 'components' ? checkExtRoot(siblingExtRoot, 'components') : null)
+      : null;
+
+  if (regExtRoot) {
+    const regHit = checkExtRoot(regExtRoot, compFolder);
+    if (regHit) {
+      // When a user moves/copies an MRS 3.2.0 folder to another drive without
+      // rewriting registry.json, prefer the co-located `<parentRoot>/MRSResources`
+      // if registry.json still points outside `parentRoot`.
+      if (siblingHit && parentRoot) {
+        const pFold = foldPathOnPlatform(path.resolve(parentRoot));
+        const rFold = foldPathOnPlatform(path.resolve(regExtRoot));
+        const pSep = pFold.endsWith(path.sep) ? '' : path.sep;
+        if (rFold !== pFold && !rFold.startsWith(pFold + pSep)) {
+          return siblingHit;
+        }
+      }
+      return regHit;
+    }
+  }
+
+  return siblingHit;
+}
+
+function appDirForIdeRoot(ideRoot: string): string {
+  return host() === 'darwin'
+    ? path.join(ideRoot, 'Contents', 'Resources', 'app')
+    : path.join(ideRoot, 'resources', 'app');
 }
 
 function locateLayout(inputRoot: string): PlatformLayout | null {
-  let root = inputRoot;
+  // R20-nit-13: normalize trailing separators and mixed slashes so InstallInfo
+  // fields (`root`, `ideRoot`, `resourcesDir`, `appResourcesDir`) carry
+  // canonical spellings regardless of how the user typed the path.
+  let root = path.resolve(inputRoot);
   if (host() === 'darwin') {
     const normalized = normalizeMacAppRoot(root);
-    if (!normalized) return null;
+    if (!normalized) {
+      // Also allow macOS path pointing inside <app>/Contents/Resources/app/resources/darwin
+      if (fs.existsSync(path.join(root, 'components', 'WCH', 'manifest.json'))) {
+        const up = path.dirname(path.dirname(path.dirname(path.dirname(root))));
+        const upRoot = normalizeMacAppRoot(up);
+        if (upRoot) {
+          const upAppDir = appDirForIdeRoot(upRoot);
+          const upRes = path.join(upAppDir, 'resources', platformLayerName());
+          const wch = path.join(upRes, 'components', 'WCH');
+          if (fs.existsSync(path.join(wch, 'manifest.json'))) {
+            return { root: upRoot, ideRoot: upRoot, res: upRes, appRes: upRes, appDir: upAppDir, componentsWch: wch, splitLayout: false };
+          }
+        }
+      }
+      return null;
+    }
     root = normalized;
   }
-  const appDir =
-    host() === 'darwin'
-      ? path.join(root, 'Contents', 'Resources', 'app')
-      : path.join(root, 'resources', 'app');
-  const res = path.join(appDir, 'resources', platformLayerName());
-  if (fs.existsSync(path.join(res, 'components', 'WCH', 'manifest.json'))) {
-    return { root, res, appDir };
-  }
-  // the configured path may already BE the resources layer dir; the shape
-  // <install>/resources/app/resources/<layer> is identical on every OS, so
-  // climbing four dirname hops lands on the install root (macOS: on Contents,
-  // which normalizeMacAppRoot folds back to the .app)
-  if (fs.existsSync(path.join(root, 'components', 'WCH', 'manifest.json'))) {
-    const up = path.dirname(path.dirname(path.dirname(path.dirname(root))));
-    const upAppDir =
-      host() === 'darwin'
-        ? path.join(up, 'Contents', 'Resources', 'app')
-        : path.join(up, 'resources', 'app');
-    const upRes = path.join(upAppDir, 'resources', platformLayerName());
-    if (fs.existsSync(path.join(upRes, 'components', 'WCH', 'manifest.json'))) {
-      const upRoot = host() === 'darwin' ? normalizeMacAppRoot(up) : up;
-      if (upRoot) return { root: upRoot, res: upRes, appDir: upAppDir };
+
+  const appDir = appDirForIdeRoot(root);
+  const appRes = path.join(appDir, 'resources', platformLayerName());
+  const classicWch = path.join(appRes, 'components', 'WCH');
+
+  // Shape B (split first): MRS 3.2.0+ top-level root (<root>/IDE + <root>/MRSResources
+  // or IDE/registry.json). Checked BEFORE the classic shape: an in-place upgrade
+  // may leave stale classic components under <root>/resources/... which must not
+  // shadow the split tree.
+  if (host() !== 'darwin') {
+    const ideSub = path.join(root, 'IDE');
+    const ideSubApp = appDirForIdeRoot(ideSub);
+    if (fs.existsSync(ideSubApp) || fs.existsSync(path.join(ideSub, 'registry.json'))) {
+      const ext = resolveSplitExternalResources(ideSub, root);
+      if (ext) {
+        return {
+          root,
+          ideRoot: ideSub,
+          res: path.resolve(ext.resDir),
+          appRes: path.join(ideSubApp, 'resources', platformLayerName()),
+          appDir: ideSubApp,
+          componentsWch: path.resolve(ext.componentsWch),
+          splitLayout: true,
+        };
+      }
+    }
+
+    // Shape C: user pointed directly at <root>/IDE (contains registry.json or sits beside ../MRSResources)
+    if (fs.existsSync(appDir) || fs.existsSync(path.join(root, 'registry.json'))) {
+      const resolvedRoot = path.resolve(root);
+      const parentCand = path.dirname(resolvedRoot);
+      const isIdeDir = path.basename(resolvedRoot).toLowerCase() === 'ide';
+      const ext = resolveSplitExternalResources(root, isIdeDir ? parentCand : undefined);
+      if (ext) {
+        // A directory named IDE whose sibling holds the external resources is
+        // always the IDE half of a top root — normalize to that top regardless
+        // of where registry.json points, so every sub-path yields the same root.
+        const normalizedTop = isIdeDir ? parentCand : root;
+        return {
+          root: normalizedTop,
+          ideRoot: root,
+          res: path.resolve(ext.resDir),
+          appRes,
+          appDir,
+          componentsWch: path.resolve(ext.componentsWch),
+          splitLayout: true,
+        };
+      }
     }
   }
+
+  // Shape A: classic IDE root (MRS 2.x, MRS 3.0–3.1.0, Linux/macOS MRS 3.2.0)
+  if (fs.existsSync(path.join(classicWch, 'manifest.json'))) {
+    return { root, ideRoot: root, res: appRes, appRes, appDir, componentsWch: classicWch, splitLayout: false };
+  }
+
+  // Shape D: configured path already IS the resources layer dir (`resources/<layer>` or `MRSResources`)
+  const directWch = path.join(root, 'components', 'WCH');
+  const hasDirectWch = fs.existsSync(path.join(directWch, 'manifest.json'));
+  if (hasDirectWch) {
+    // D1: classic 4-hop climb (<install>/resources/app/resources/<layer>)
+    const up = path.dirname(path.dirname(path.dirname(path.dirname(root))));
+    const upAppDir = appDirForIdeRoot(up);
+    const upRes = path.join(upAppDir, 'resources', platformLayerName());
+    const upWch = path.join(upRes, 'components', 'WCH');
+    if (fs.existsSync(path.join(upWch, 'manifest.json'))) {
+      const upRoot = host() === 'darwin' ? normalizeMacAppRoot(up) : up;
+      if (upRoot) {
+        return { root: upRoot, ideRoot: upRoot, res: upRes, appRes: upRes, appDir: upAppDir, componentsWch: upWch, splitLayout: false };
+      }
+    }
+  }
+  // D2: MRS 3.2.0+ `<install>/MRSResources` with sibling `<install>/IDE`
+  // (also when registry.json's components_folder is non-default, so the
+  //  default `components/WCH/manifest.json` probe above did not match)
+  if (host() !== 'darwin') {
+    const up1 = path.dirname(path.resolve(root));
+    const ideSibling = path.join(up1, 'IDE');
+    const ideSiblingApp = appDirForIdeRoot(ideSibling);
+    const rootBase = path.basename(path.resolve(root)).toLowerCase();
+    const siblingHasRegistry = fs.existsSync(path.join(ideSibling, 'registry.json'));
+    if (fs.existsSync(ideSiblingApp) && (siblingHasRegistry || rootBase === 'mrsresources' || hasDirectWch)) {
+      const ext = resolveSplitExternalResources(ideSibling, up1);
+      if (ext && foldPathOnPlatform(path.resolve(ext.resDir)) === foldPathOnPlatform(path.resolve(root))) {
+        return {
+          root: up1,
+          ideRoot: ideSibling,
+          res: root,
+          appRes: path.join(ideSiblingApp, 'resources', platformLayerName()),
+          appDir: ideSiblingApp,
+          componentsWch: ext.componentsWch,
+          splitLayout: true,
+        };
+      }
+    }
+  }
+
+  // Shape E: user pointed directly at `<install>/IDE/resources/app/resources/<layer>`
+  if (host() !== 'darwin' && path.basename(path.resolve(root)).toLowerCase() === platformLayerName()) {
+    const up4 = path.dirname(path.dirname(path.dirname(path.dirname(path.resolve(root)))));
+    if (fs.existsSync(path.join(up4, 'registry.json')) || path.basename(up4).toLowerCase() === 'ide') {
+      const parentCand = path.dirname(up4);
+      const isIdeDir = path.basename(up4).toLowerCase() === 'ide';
+      const ext = resolveSplitExternalResources(up4, isIdeDir ? parentCand : undefined);
+      if (ext) {
+        const up4App = appDirForIdeRoot(up4);
+        const normalizedTop = isIdeDir ? parentCand : up4;
+        return {
+          root: normalizedTop,
+          ideRoot: up4,
+          res: ext.resDir,
+          appRes: path.join(up4App, 'resources', platformLayerName()),
+          appDir: up4App,
+          componentsWch: ext.componentsWch,
+          splitLayout: true,
+        };
+      }
+    }
+  }
+
   return null;
+}
+
+/** Check whether `requested` resolves to the exact same normalized install root
+ *  as `installRoot` (accepts classic `<root>/resources/app/resources/<layer>`
+ *  and MRS 3.2.0 `<root>/IDE`, `<root>/MRSResources`, `<root>/IDE/resources/...`). */
+export function resolvesToInstallRoot(requested: string, installRoot: string): boolean {
+  const reqF = foldPathOnPlatform(path.resolve(requested));
+  const rootF = foldPathOnPlatform(path.resolve(installRoot));
+  if (reqF === rootF) return true;
+  const layout = locateLayout(requested);
+  if (!layout) return false;
+  return foldPathOnPlatform(path.resolve(layout.root)) === rootF;
 }
 
 function readRootNames(root: string): string[] | null {
@@ -227,20 +513,21 @@ function hasLauncher(root: string, gen: 'mrs2' | 'mrs3'): boolean {
  */
 export function installLauncherPath(install: MrsInstall): string {
   if (install.kind !== 'ide') return '';
+  const base = install.ideRoot || install.root;
   const gen = install.flavor === 'mrs3' ? 'mrs3' : 'mrs2';
   const wanted = launcherFileNames(gen);
-  if (host() === 'darwin') return path.join(install.root, ...wanted);
-  const rootHit = path.join(install.root, wanted[0]);
+  if (host() === 'darwin') return path.join(base, ...wanted);
+  const rootHit = path.join(base, wanted[0]);
   if (fs.existsSync(rootHit)) return rootHit;
-  const binHit = path.join(install.root, 'bin', wanted[0]);
+  const binHit = path.join(base, 'bin', wanted[0]);
   if (fs.existsSync(binHit)) return binHit;
   // case-insensitive fallback over the actual directory listings
-  const binNames = readRootNames(path.join(install.root, 'bin'));
+  const binNames = readRootNames(path.join(base, 'bin'));
   const inBin = binNames?.find((f) => f.toLowerCase() === wanted[0].toLowerCase());
-  if (inBin) return path.join(install.root, 'bin', inBin);
-  const names = readRootNames(install.root);
+  if (inBin) return path.join(base, 'bin', inBin);
+  const names = readRootNames(base);
   const inRoot = names?.find((f) => f.toLowerCase() === wanted[0].toLowerCase());
-  if (inRoot) return path.join(install.root, inRoot);
+  if (inRoot) return path.join(base, inRoot);
   return '';
 }
 
@@ -355,45 +642,338 @@ export function mrsGuiEnv(base: NodeJS.ProcessEnv): { [key: string]: string } {
   return env;
 }
 
-/**
- * Probe the generation. Both MRS2 and MRS3 carry a dedicated `mrsVersion`
- * key in the app dir's product.json ("2.0.0" / "3.0.0") — that is
- * authoritative. The branding string and the launcher name are the fallbacks
- * (a hand-assembled install may lack product.json).
- */
-export function detectFlavor(root: string): { flavor: MrsFlavor; label: string } {
-  let label = '';
+/** Read the authoritative MRS IDE version from
+ *  `<appDir>/extensions/mrs-team.mrs-vscode/update/version.txt` (MRS's own
+ *  `getMRSLocalVersion()` source — e.g. `{"version":"3.2.0",...}` or `"3.1.0"`).
+ *  `product.json`'s `mrsVersion` stays `"3.0.0"` on both 3.1.0 and 3.2.0, so
+ *  `update/version.txt` is the exact discriminator when present. */
+function readExtensionUpdateVersion(appDir: string): string | undefined {
+  const candidates = [
+    path.join(appDir, 'extensions', 'mrs-team.mrs-vscode', 'update', 'version.txt'),
+  ];
+  // Also tolerate versioned extension folder names like mrs-team.mrs-vscode-1.1.0
   try {
-    const layout = locateLayout(root);
+    const extRoot = path.join(appDir, 'extensions');
+    if (fs.existsSync(extRoot)) {
+      for (const name of fs.readdirSync(extRoot)) {
+        if (/^mrs-team\.mrs-vscode-/i.test(name)) {
+          candidates.push(path.join(extRoot, name, 'update', 'version.txt'));
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable extensions dir
+  }
+  for (const vf of candidates) {
+    if (!fs.existsSync(vf)) continue;
+    try {
+      const raw = stripBom(fs.readFileSync(vf, 'utf-8')).trim();
+      if (!raw) continue;
+      if (raw.startsWith('{')) {
+        const parsed = JSON.parse(raw) as { version?: unknown };
+        if (typeof parsed?.version === 'string' && parseMrsVersion(parsed.version)) {
+          return parsed.version.trim();
+        }
+      } else if (parseMrsVersion(raw)) {
+        return raw;
+      }
+    } catch {
+      // malformed version.txt -> try next candidate
+    }
+  }
+  return undefined;
+}
+
+/** Detect whether `components/WCH` uses the MRS 3.2.0+ flat component layout
+ *  (direct `./CommunicationLib`, `./LinkUtility`, `./Firmware_Link`, `./ISPTool`,
+ *  etc.) rather than the classic `Others/` nesting. */
+function hasFlat32Components(componentsWch: string): boolean {
+  const manifestPath = path.join(componentsWch, 'manifest.json');
+  try {
+    if (fs.existsSync(manifestPath)) {
+      const parsed = JSON.parse(stripBom(fs.readFileSync(manifestPath, 'utf-8'))) as {
+        components?: Array<{ id?: unknown; path?: unknown }>;
+      };
+      if (Array.isArray(parsed?.components)) {
+        const flatIds = new Set(['CommunicationLib', 'Firmware_Link', 'LinkUtility', 'ISPTool', 'WCHToolKit', 'WCHGUIDesigner', 'WCHTouchKeyTool']);
+        if (
+          parsed.components.some(
+            (c) =>
+              typeof c?.id === 'string' &&
+              flatIds.has(c.id) &&
+              typeof c?.path === 'string' &&
+              !/[/\\]others[/\\]/i.test(c.path)
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // fall through to directory probe
+  }
+  if (fs.existsSync(path.join(componentsWch, 'Others'))) return false;
+  return (
+    fs.existsSync(path.join(componentsWch, 'LinkUtility')) ||
+    fs.existsSync(path.join(componentsWch, 'CommunicationLib')) ||
+    fs.existsSync(path.join(componentsWch, 'Firmware_Link')) ||
+    fs.existsSync(path.join(componentsWch, 'ISPTool'))
+  );
+}
+
+/** Determine layout family ('mrs3.2' vs 'classic') from the resolved layout
+ *  structure, detected version, and `components/WCH/manifest.json`. */
+function detectLayoutFamily(layout: PlatformLayout, mrsVersion?: string): MrsLayout {
+  if (layout.splitLayout) return 'mrs3.2';
+  if (isMrsVersionAtLeast(mrsVersion, 3, 2, 0)) return 'mrs3.2';
+  if (hasFlat32Components(layout.componentsWch)) return 'mrs3.2';
+  return 'classic';
+}
+
+/**
+ * Probe the generation, exact version and layout family. Both MRS2 and MRS3
+ * carry a `mrsVersion` key in `product.json` ("2.0.0" / "3.0.0") for the
+ * generation, while `extensions/mrs-team.mrs-vscode/update/version.txt` carries
+ * the exact IDE release version ("3.1.0" vs "3.2.0"). The branding string and
+ * launcher name remain the fallbacks.
+ */
+function detectFlavorInLayout(
+  layout: PlatformLayout | null,
+  root: string
+): {
+  flavor: MrsFlavor;
+  label: string;
+  mrsVersion?: string;
+  layout?: MrsLayout;
+} {
+  let label = '';
+  let exactVersion: string | undefined;
+  let detectedLayout: MrsLayout | undefined;
+  if (layout) {
+    exactVersion = readExtensionUpdateVersion(layout.appDir);
+    detectedLayout = detectLayoutFamily(layout, exactVersion);
+  }
+  try {
     const pj = layout ? path.join(layout.appDir, 'product.json') : '';
     if (pj && fs.existsSync(pj)) {
-      const j = JSON.parse(fs.readFileSync(pj, 'utf-8')) as {
+      const j = JSON.parse(stripBom(fs.readFileSync(pj, 'utf-8'))) as {
         mrsVersion?: string;
         nameShort?: string;
         applicationName?: string;
       };
       label = (j.nameShort ?? '').trim();
-      // "3.0.0" -> "3" (plain string split keeps the probe readable)
-      const verText = (j.mrsVersion ?? '').trim();
+      const prodVer = (j.mrsVersion ?? '').trim();
+      const mrsVersion = exactVersion || (parseMrsVersion(prodVer) ? prodVer : undefined);
+      if (layout && !exactVersion && mrsVersion) {
+        detectedLayout = detectLayoutFamily(layout, mrsVersion);
+      }
+      const verText = mrsVersion ?? prodVer;
       const dot = verText.indexOf('.');
       const major = dot > 0 ? verText.slice(0, dot) : '';
       if (major === '2' || major === '3') {
         const fallback = major === '3' ? 'MounRiver Studio 3' : 'MounRiver Studio 2';
-        return { flavor: major === '3' ? 'mrs3' : 'mrs2', label: label || fallback };
+        return {
+          flavor: major === '3' ? 'mrs3' : 'mrs2',
+          label: label || fallback,
+          ...(mrsVersion ? { mrsVersion } : {}),
+          ...(detectedLayout ? { layout: detectedLayout } : {}),
+        };
       }
       const branding = `${j.nameShort ?? ''} ${j.applicationName ?? ''}`.toLowerCase();
-      if (/studio\s*3|studio-3/.test(branding)) return { flavor: 'mrs3', label: label || 'MounRiver Studio 3' };
-      if (/studio\s*2|studio-2/.test(branding)) return { flavor: 'mrs2', label: label || 'MounRiver Studio 2' };
+      if (/studio\s*3|studio-3/.test(branding)) {
+        return {
+          flavor: 'mrs3',
+          label: label || 'MounRiver Studio 3',
+          ...(mrsVersion ? { mrsVersion } : {}),
+          ...(detectedLayout ? { layout: detectedLayout } : {}),
+        };
+      }
+      if (/studio\s*2|studio-2/.test(branding)) {
+        return {
+          flavor: 'mrs2',
+          label: label || 'MounRiver Studio 2',
+          ...(mrsVersion ? { mrsVersion } : {}),
+          ...(detectedLayout ? { layout: detectedLayout } : {}),
+        };
+      }
     }
   } catch {
     // malformed product.json -> fall through to the launcher-name probe
   }
-  const launcher = detectLauncherFlavor(root);
+  const launcher = detectLauncherFlavor(layout?.ideRoot ?? root) ?? detectLauncherFlavor(path.join(root, 'IDE'));
   if (launcher) {
     const fallback = launcher === 'mrs3' ? 'MounRiver Studio 3' : 'MounRiver Studio 2';
-    return { flavor: launcher, label: label || fallback };
+    return {
+      flavor: launcher,
+      label: label || fallback,
+      ...(exactVersion ? { mrsVersion: exactVersion } : {}),
+      ...(detectedLayout ? { layout: detectedLayout } : {}),
+    };
   }
-  return { flavor: 'unknown', label: label || 'MounRiver Studio' };
+  return {
+    flavor: 'unknown',
+    label: label || 'MounRiver Studio',
+    ...(exactVersion ? { mrsVersion: exactVersion } : {}),
+    ...(detectedLayout ? { layout: detectedLayout } : {}),
+  };
+}
+
+/** Public probe: locate `root`'s layout first, then derive flavor/version/layout
+ *  from that resolved structure. Internal callers that already hold a resolved
+ *  PlatformLayout use detectFlavorInLayout directly so the result matches the
+ *  layout they are building the install from. */
+export function detectFlavor(root: string): {
+  flavor: MrsFlavor;
+  label: string;
+  mrsVersion?: string;
+  layout?: MrsLayout;
+} {
+  return detectFlavorInLayout(locateLayout(root), root);
+}
+
+interface WchComponentSpec {
+  /** Component id(s) in `components/WCH/manifest.json` (MRS 3.2.0+) */
+  manifestIds: string[];
+  /** Relative path under `components/WCH` in MRS 3.2.0+ */
+  mrs32Rel: string[];
+  /** Relative path under `components/WCH` in classic MRS <= 3.1.0 */
+  classicRel: string[];
+  /** Subdirectory inside the component folder ('default', 'OpenOCD', or '') */
+  subDir: string;
+}
+
+const WCH_COMPONENTS: Record<WchComponentKey, WchComponentSpec> = {
+  CommunicationLib: {
+    manifestIds: ['CommunicationLib'],
+    mrs32Rel: ['CommunicationLib', 'default'],
+    classicRel: ['Others', 'CommunicationLib', 'default'],
+    subDir: 'default',
+  },
+  Firmware_Link: {
+    manifestIds: ['Firmware_Link'],
+    mrs32Rel: ['Firmware_Link', 'default'],
+    classicRel: ['Others', 'Firmware_Link', 'default'],
+    subDir: 'default',
+  },
+  LinkUtility: {
+    manifestIds: ['LinkUtility', 'SWDTool'],
+    mrs32Rel: ['LinkUtility', 'default'],
+    classicRel: ['Others', 'SWDTool', 'default'],
+    subDir: 'default',
+  },
+  ISPTool: {
+    manifestIds: ['ISPTool', 'WCHISPTool'],
+    mrs32Rel: ['ISPTool', 'default'],
+    classicRel: ['Others', 'WCHISPTool', 'default'],
+    subDir: 'default',
+  },
+  WCHTouchKeyTool: {
+    manifestIds: ['WCHTouchKeyTool'],
+    mrs32Rel: ['WCHTouchKeyTool', 'default'],
+    classicRel: ['Others', 'WCHTouchKeyTool', 'default'],
+    subDir: 'default',
+  },
+  WCHGUIDesigner: {
+    manifestIds: ['WCHGUIDesigner'],
+    mrs32Rel: ['WCHGUIDesigner', 'default'],
+    classicRel: ['Others', 'WCHGUIDesigner', 'default'],
+    subDir: 'default',
+  },
+  WCHToolKit: {
+    manifestIds: ['WCHToolKit'],
+    mrs32Rel: ['WCHToolKit', 'default'],
+    classicRel: ['Others', 'WCHToolKit', 'default'],
+    subDir: 'default',
+  },
+  SDK: {
+    manifestIds: ['SDK'],
+    mrs32Rel: ['SDK', 'default'],
+    classicRel: ['SDK', 'default'],
+    subDir: 'default',
+  },
+  OpenOCD: {
+    manifestIds: ['OpenOCD'],
+    mrs32Rel: ['OpenOCD', 'OpenOCD'],
+    classicRel: ['OpenOCD', 'OpenOCD'],
+    subDir: 'OpenOCD',
+  },
+  SVD: {
+    manifestIds: ['SVD'],
+    mrs32Rel: ['SVD'],
+    classicRel: ['Others', 'SVD'],
+    subDir: '',
+  },
+};
+
+/** Resolve a WCH component directory (e.g. CommunicationLib, Firmware_Link,
+ *  LinkUtility, ISPTool, WCHToolKit, SDK, SVD) automatically adapting to
+ *  MRS <= 3.1.0 (`components/WCH/Others/...`) vs MRS 3.2.0+ (flat
+ *  `components/WCH/<id>/...` + `manifest.json`). Returns the first existing
+ *  candidate on disk, or the primary layout-expected path when absent. */
+export function resolveWchComponentDir(
+  install: Pick<MrsInstall, 'resourcesDir'> & Partial<Pick<MrsInstall, 'components' | 'kind' | 'layout' | 'mrsVersion'>>,
+  key: WchComponentKey
+): string {
+  const spec = WCH_COMPONENTS[key];
+  const wchBase =
+    install.kind !== 'toolchain' && install.components
+      ? install.components
+      : path.join(install.resourcesDir, 'components', 'WCH');
+  const prefer32 = install.layout === 'mrs3.2' || isMrsVersionAtLeast(install.mrsVersion, 3, 2, 0);
+
+  const manifestCandidates: string[] = [];
+  try {
+    const mp = path.join(wchBase, 'manifest.json');
+    if (fs.existsSync(mp)) {
+      const parsed = JSON.parse(stripBom(fs.readFileSync(mp, 'utf-8'))) as {
+        components?: Array<{ id?: unknown; path?: unknown }>;
+      };
+      if (Array.isArray(parsed?.components)) {
+        for (const id of spec.manifestIds) {
+          const hit = parsed.components.find((c) => c?.id === id && typeof c?.path === 'string' && c.path.trim());
+          if (hit && typeof hit.path === 'string') {
+            const compRoot = path.resolve(wchBase, hit.path.trim());
+            // R20-nit-22 / R21-P3-8: avoid doubling `default/default` when
+            // manifest path already targets `.../default`, while preserving
+            // genuine same-named nested layouts like real MRS 3.2.0
+            // `OpenOCD/OpenOCD` (`subDir !== 'default'` or nested dir exists).
+            if (spec.subDir) {
+              const nested = path.join(compRoot, spec.subDir);
+              const sameTail = path.basename(compRoot).toLowerCase() === spec.subDir.toLowerCase();
+              if (sameTail && spec.subDir.toLowerCase() === 'default' && !fs.existsSync(nested)) {
+                manifestCandidates.push(compRoot);
+              } else {
+                manifestCandidates.push(nested, compRoot);
+              }
+            } else {
+              manifestCandidates.push(compRoot);
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable/malformed manifest.json
+  }
+
+  const p32 = path.join(wchBase, ...spec.mrs32Rel);
+  const pClassic = path.join(wchBase, ...spec.classicRel);
+  const ordered = prefer32
+    ? [...manifestCandidates, p32, pClassic]
+    : [pClassic, ...manifestCandidates, p32];
+
+  const seen = new Set<string>();
+  const uniq: string[] = [];
+  for (const cand of ordered) {
+    const k = foldPathOnPlatform(path.resolve(cand));
+    if (seen.has(k)) continue;
+    seen.add(k);
+    uniq.push(cand);
+  }
+  for (const cand of uniq) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return prefer32 ? (manifestCandidates[0] ?? p32) : pClassic;
 }
 
 /** the install root ships the generation's launcher program — presence-only
@@ -580,14 +1160,14 @@ export function checkInstallPath(configured: string, expect: 'mrs2' | 'mrs3'): I
   if (!fs.existsSync(root)) return { path: root, ok: false, problem: 'missing' };
   const layout = locateLayout(root);
   if (!layout) return { path: root, ok: false, problem: 'not-install' };
-  const { flavor } = detectFlavor(layout.root);
+  const { flavor } = detectFlavorInLayout(layout, layout.root);
   if (flavor !== 'unknown' && flavor !== expect) {
     return { path: root, ok: false, problem: 'wrong-generation', foundFlavor: flavor };
   }
-  if (!hasLauncher(layout.root, expect)) {
+  if (!hasLauncher(layout.ideRoot, expect)) {
     return { path: root, ok: false, problem: 'no-launcher', foundFlavor: flavor };
   }
-  const install = buildInstall(layout.root, layout.res);
+  const install = buildInstall(layout);
   const arch = archGate(install);
   if (arch) return arch;
   return { path: root, ok: true, install, foundFlavor: flavor };
@@ -627,39 +1207,55 @@ export function locateInstall(
     if (seen.has(key)) continue;
     seen.add(key);
     const layout = locateLayout(root);
-    if (layout) return buildInstall(layout.root, layout.res);
+    if (layout) return buildInstall(layout);
   }
   return null;
 }
 
-function buildInstall(root: string, res: string): MrsInstall {
-  const components = path.join(res, 'components', 'WCH');
-  const makeBin = path.join(res, 'others', 'Build_Tools', 'Make', 'bin');
+function buildInstall(layout: PlatformLayout): MrsInstall {
+  const { root, ideRoot, res, appRes, componentsWch } = layout;
+  const components = componentsWch;
+  const makeBin = path.join(appRes, 'others', 'Build_Tools', 'Make', 'bin');
   const openocdBin = path.join(components, 'OpenOCD', 'OpenOCD', 'bin');
-  const { flavor, label } = detectFlavor(root);
+  const detected = detectFlavorInLayout(layout, root);
+  const layoutKind: MrsLayout = detected.layout ?? (layout.splitLayout ? 'mrs3.2' : 'classic');
+  const partialForComp: Pick<MrsInstall, 'resourcesDir' | 'components' | 'kind' | 'layout' | 'mrsVersion'> = {
+    resourcesDir: res,
+    components,
+    kind: 'ide',
+    layout: layoutKind,
+    mrsVersion: detected.mrsVersion,
+  };
   return {
     root,
+    ideRoot,
     resourcesDir: res,
+    appResourcesDir: appRes,
     kind: 'ide',
     components,
     makeBin,
     openocdExe: path.join(openocdBin, 'openocd' + platformSuffix()),
     openocdCfg: path.join(openocdBin, 'wch-riscv.cfg'),
     // the WCH-LinkUtility GUI ships only in the Windows installs; POSIX
-    // flashing goes through OpenOCD, so there is no utility to point at
+    // flashing goes through OpenOCD, so there is no utility to point at.
+    // MRS <= 3.1.0: components/WCH/Others/SWDTool/default/WCH-LinkUtility.exe
+    // MRS 3.2.0+:   components/WCH/LinkUtility/default/WCH-LinkUtility.exe
     linkUtilityExe:
       host() === 'win32'
-        ? path.join(components, 'Others', 'SWDTool', 'default', 'WCH-LinkUtility.exe')
+        ? path.join(resolveWchComponentDir(partialForComp, 'LinkUtility'), 'WCH-LinkUtility.exe')
         : '',
     toolchains: loadToolchains(components),
-    flavor,
-    label,
+    flavor: detected.flavor,
+    label: detected.label,
+    ...(detected.mrsVersion ? { mrsVersion: detected.mrsVersion } : {}),
+    layout: layoutKind,
   };
 }
 
 /** the standalone shape: Toolchain/ and OpenOCD/ at the top of the root (the
  *  unpacked MRS_Toolchain_* packages); no IDE, no bundled make */
-function buildStandaloneInstall(root: string): MrsInstall | null {
+function buildStandaloneInstall(inputRoot: string): MrsInstall | null {
+  const root = path.resolve(inputRoot);
   if (!fs.existsSync(path.join(root, 'Toolchain', 'sub_manifest.json'))) return null;
   if (!fs.existsSync(path.join(root, 'OpenOCD'))) return null;
   // the standalone manifest sits at <root>/Toolchain/sub_manifest.json — the
@@ -673,7 +1269,9 @@ function buildStandaloneInstall(root: string): MrsInstall | null {
   const openocdBin = path.join(root, 'OpenOCD', 'OpenOCD', 'bin');
   return {
     root,
+    ideRoot: root,
     resourcesDir: root,
+    appResourcesDir: root,
     kind: 'toolchain',
     components: root,
     makeBin: '',
@@ -683,6 +1281,7 @@ function buildStandaloneInstall(root: string): MrsInstall | null {
     toolchains,
     flavor: 'mrs2', // the shipped MRS_Toolchain_* packages are MRS2-generation
     label: STANDALONE_LABEL,
+    layout: 'classic',
   };
 }
 
@@ -706,7 +1305,7 @@ function loadToolchains(componentsDir: string): ToolchainInfo[] {
   const out: ToolchainInfo[] = [];
   if (!fs.existsSync(manifest)) return out;
   try {
-    const data = JSON.parse(fs.readFileSync(manifest, 'utf-8')) as { details?: ManifestDetail[] };
+    const data = JSON.parse(stripBom(fs.readFileSync(manifest, 'utf-8'))) as { details?: ManifestDetail[] };
     for (const d of data.details ?? []) {
       if (d.type !== 'RISC-V') continue;
       const dir = path.resolve(componentsDir, 'Toolchain', d.path.replace(/^\.\//, ''));
@@ -714,10 +1313,17 @@ function loadToolchains(componentsDir: string): ToolchainInfo[] {
       const toolDir = path.join(dir, d.other_tool_dir ?? 'bin');
       const bin = (sub?: { folder: string; name: string }, fallback = '') =>
         sub ? path.join(dir, sub.folder.replace(/^\.\//, ''), sub.name) : path.join(toolDir, fallback);
+      const compilerC = bin(d.compiler_c_executable, prefix + 'gcc');
+      // MRS 3.2.0 lists optional downloadable toolchains (e.g. GCC8/GCC12) with
+      // negative `status` (-2) even though they are not installed (their folder
+      // or an empty skeleton bin/ may exist). Skip negative-status entries
+      // unless the compiler binary itself is on disk, so selectToolchain and
+      // mrvc_get_install_info never pick a non-existent compiler directory.
+      if (typeof d.status === 'number' && d.status < 0 && !toolFileExists(compilerC)) continue;
       out.push({
         name: d.name,
         dir,
-        compilerC: bin(d.compiler_c_executable, prefix + 'gcc'),
+        compilerC,
         compilerCpp: bin(d.compiler_cpp_executable, prefix + 'g++'),
         linkerC: bin(d.linker_c_executable, prefix + 'gcc'),
         linkerCpp: bin(d.linker_cpp_executable, prefix + 'g++'),
@@ -994,26 +1600,132 @@ export function resolveCustomToolchain(entry: CustomToolchain): ToolchainInfo | 
  * no gcc) are skipped.
  */
 export function mergeCustomToolchains(install: MrsInstall, custom: CustomToolchain[]): MrsInstall {
-  if (!custom.length) return install;
+  if (!Array.isArray(custom) || !custom.length) return install;
   const resolved: ToolchainInfo[] = [];
   const customNames = new Set<string>();
   for (const entry of custom) {
-    // a malformed entry (no path, non-string fields) is skipped like a
-    // missing bin/: one bad settings row must not break every getInstall()
-    // caller (round16 P3 #30 follow-up)
-    if (!entry || typeof entry.path !== 'string' || !entry.path.trim()) continue;
+    // a malformed entry (no path, non-string name/path/prefix) is skipped like a
+    // missing bin/: one bad settings row must not break every getInstall() or
+    // selectToolchain() caller (round16 P3 #30 / R18-P3-6)
+    if (
+      !entry ||
+      typeof entry.path !== 'string' ||
+      !entry.path.trim() ||
+      typeof entry.name !== 'string' ||
+      !entry.name.trim() ||
+      (entry.prefix !== undefined && typeof entry.prefix !== 'string')
+    ) {
+      continue;
+    }
     try {
       const tc = resolveCustomToolchain(entry);
-      if (tc) {
+      if (tc && typeof tc.name === 'string' && tc.name.trim()) {
+        const lower = tc.name.toLowerCase();
         resolved.push(tc);
-        customNames.add(tc.name.toLowerCase());
+        customNames.add(lower);
       }
     } catch {
       /* unreadable bin/ or odd fields — treat the entry as invalid */
     }
   }
-  const installed = install.toolchains.filter((t) => !customNames.has(t.name.toLowerCase()));
+  const installed = install.toolchains.filter((t) => typeof t?.name === 'string' && !customNames.has(t.name.toLowerCase()));
   return { ...install, toolchains: [...resolved, ...installed] };
+}
+
+export interface MissingToolchainInfo {
+  /** Requested toolchain name that is not installed (e.g. "GCC12", "GCC8", "GCC15") */
+  requested: string;
+  /** Where the request came from: `.cproject` ('project') or `mrvc.toolchain` ('setting') */
+  source: 'project' | 'setting';
+  /** Installed toolchain names currently available in this MRS installation */
+  available: string[];
+}
+
+/** Check whether a toolchain's compiler executable actually exists on disk
+ *  using platform-correct executable rules (R20-nit-14: on Windows, a bare
+ *  extensionless POSIX binary must not satisfy a manifest-named compiler path). */
+export function isToolchainInstalledOnDisk(t: ToolchainInfo): boolean {
+  // the compiler binary itself decides "installed" (a pre-created empty
+  // bin/ skeleton must not count); synthetic records without compilerC fall
+  // back to the old bin/ presence probe
+  if (typeof t.compilerC === 'string' && t.compilerC) {
+    if (host() === 'win32') {
+      return /\.(exe|cmd|bat)$/i.test(t.compilerC) ? fs.existsSync(t.compilerC) : toolFileExists(t.compilerC);
+    }
+    return toolFileExists(t.compilerC);
+  }
+  return fs.existsSync(path.join(t.dir, 'bin'));
+}
+
+/** Partition `install.toolchains` into disk-available vs missing entries using
+ *  the same rule as `findMissingRequestedToolchain` (keeps synthetic test stubs
+ *  whose `install.root` does not exist on disk working — R20-nit-10). */
+export function partitionInstalledToolchains(install: MrsInstall): {
+  installed: ToolchainInfo[];
+  missing: ToolchainInfo[];
+} {
+  const valid = Array.isArray(install.toolchains) ? install.toolchains.filter((t) => t && typeof t.name === 'string') : [];
+  const installed = valid.filter(isToolchainInstalledOnDisk);
+  const realRootOnDisk = Boolean(install.root && fs.existsSync(install.root));
+  if (installed.length > 0 || realRootOnDisk) {
+    const instSet = new Set(installed);
+    return { installed, missing: valid.filter((t) => !instSet.has(t)) };
+  }
+  return { installed: valid, missing: [] };
+}
+
+function resolveRequestedToolchainName(
+  request: string,
+  rvGccVersion?: string,
+  storedPrefix?: string
+): { name: string; source: 'setting' | 'project' } | null {
+  const req = typeof request === 'string' ? request.trim() : 'auto';
+  if (req && req.toLowerCase() !== 'auto') {
+    return { name: req, source: 'setting' };
+  }
+  if (rvGccVersion === '12') return { name: 'GCC12', source: 'project' };
+  if (rvGccVersion === '15') return { name: 'GCC15', source: 'project' };
+  if (rvGccVersion === '8') return { name: 'GCC8', source: 'project' };
+  // R20-nit-9: unrecognized numeric rvGcc (e.g. `.14`) requests `GCC<n>`
+  // explicitly instead of silently falling through to storedPrefix or first-installed.
+  if (rvGccVersion && /^\d+$/.test(rvGccVersion)) {
+    return { name: `GCC${rvGccVersion}`, source: 'project' };
+  }
+  if (storedPrefix === 'riscv-none-embed-') return { name: 'GCC8', source: 'project' };
+  if (storedPrefix === 'riscv-wch-elf-') return { name: 'GCC12', source: 'project' };
+  if (storedPrefix === 'riscv32-wch-elf-') return { name: 'GCC15', source: 'project' };
+  return null;
+}
+
+/**
+ * Check whether the toolchain requested by `mrvc.toolchain` or the project's
+ * `.cproject` (`rvGccVersion` / `storedPrefix`) is actually installed in
+ * `install`. Returns null when the requested toolchain is available (or when
+ * no specific toolchain was requested and at least one toolchain is installed),
+ * or a structured descriptor so build commands can alert the user and offer
+ * one-click navigation to Project Properties / Settings instead of silently
+ * compiling with a different GCC version.
+ */
+export function findMissingRequestedToolchain(
+  install: MrsInstall | null,
+  request: string,
+  rvGccVersion?: string,
+  storedPrefix?: string
+): MissingToolchainInfo | null {
+  if (!install || !Array.isArray(install.toolchains)) return null;
+  const pool = partitionInstalledToolchains(install).installed;
+  const available = pool.map((t) => t.name);
+  const byName = new Set(available.map((n) => n.toLowerCase()));
+  const wanted = resolveRequestedToolchainName(request, rvGccVersion, storedPrefix);
+
+  if (wanted) {
+    if (byName.has(wanted.name.toLowerCase())) return null;
+    return { requested: wanted.name, source: wanted.source, available };
+  }
+  if (available.length === 0) {
+    return { requested: 'RISC-V GCC', source: 'project', available: [] };
+  }
+  return null;
 }
 
 /**
@@ -1029,19 +1741,31 @@ export function selectToolchain(
   rvGccVersion?: string,
   storedPrefix?: string
 ): ToolchainInfo | null {
-  if (!install || !install.toolchains.length) return null;
+  if (!install || !Array.isArray(install.toolchains) || !install.toolchains.length) return null;
   // names fold: the settings value may spell 'gcc12' for an installed
   // 'GCC12', and the custom/installed merge dedup is already
   // case-insensitive — matching must agree (the doc comment says so too)
-  const byName = new Map(install.toolchains.map((t) => [t.name.toLowerCase(), t]));
-  const firstInstalled = () => install.toolchains.find((t) => fs.existsSync(path.join(t.dir, 'bin'))) ?? install.toolchains[0];
+  const validToolchains = install.toolchains.filter((t) => t && typeof t.name === 'string');
+  if (!validToolchains.length) return null;
+  const installedToolchains = validToolchains.filter(isToolchainInstalledOnDisk);
+  // Prefer toolchains actually present on disk when at least one exists (so a
+  // manifest listing uninstalled GCC8/GCC12 alongside installed GCC15 never
+  // picks a missing directory); keep full list fallback for synthetic tests.
+  const pool = installedToolchains.length > 0 ? installedToolchains : validToolchains;
+  const byName = new Map(pool.map((t) => [t.name.toLowerCase(), t]));
+  const firstInstalled = () => pool[0];
 
-  if (request && request !== 'auto' && byName.has(request.toLowerCase())) {
-    return byName.get(request.toLowerCase())!;
+  // R18-P3-7: malformed non-string `mrvc.toolchain` falls back safely to 'auto'
+  const req = typeof request === 'string' ? request.trim() : 'auto';
+  if (req && req !== 'auto' && byName.has(req.toLowerCase())) {
+    return byName.get(req.toLowerCase())!;
   }
   if (rvGccVersion === '12') return byName.get('gcc12') ?? firstInstalled();
   if (rvGccVersion === '15') return byName.get('gcc15') ?? firstInstalled();
   if (rvGccVersion === '8') return byName.get('gcc8') ?? firstInstalled();
+  if (rvGccVersion && /^\d+$/.test(rvGccVersion)) {
+    return byName.get(`gcc${rvGccVersion}`) ?? firstInstalled();
+  }
   if (storedPrefix === 'riscv-none-embed-') return byName.get('gcc8') ?? firstInstalled();
   if (storedPrefix === 'riscv-wch-elf-') return byName.get('gcc12') ?? firstInstalled();
   if (storedPrefix === 'riscv32-wch-elf-') return byName.get('gcc15') ?? firstInstalled();

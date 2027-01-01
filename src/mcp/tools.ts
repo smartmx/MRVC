@@ -46,7 +46,6 @@
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { spawn } from 'child_process';
 import { AsyncLocalStorage } from 'async_hooks';
 import {
   findProjectRoots,
@@ -55,12 +54,15 @@ import {
 } from '../core/discover';
 import { Cproject, validateBuildIdentityField } from '../core/cproject';
 import { activeDirSharedOutput, buildOutputFiles, generateMakefiles, imageCandidates, imageKeepNames, legacyPrintSizeCleanOverride, makeFunctionCallProblem, objectTargetFor, productsFor as coreProductsFor, singleFileSpawnArg } from '../core/makefile';
-import { tryAcquireLinkLock, probeLinkLock, normalizeLockProjectRoot, LINK_UTILITY_OWNER } from '../core/linkLock';
+import { tryAcquireLinkLock, probeLinkLock, LINK_UTILITY_OWNER } from '../core/linkLock';
 import { assertContainedMetaFile, recordBuildOutputs, resolveContainedMetaDir, snapshotExistingOutputs } from '../core/outputHistory';
 import { flashExtensions } from '../core/flags';
 import {
   locateInstall,
   checkToolchainPath,
+  resolvesToInstallRoot,
+  findMissingRequestedToolchain,
+  partitionInstalledToolchains,
   selectToolchain,
   resolveMakeExe,
   type MrsInstall,
@@ -71,15 +73,51 @@ import { buildFlashPlan, cleanupFlashScript, freshFlashScriptTag, prepareFlash, 
 import { preparePowerPass, powerPassVerdict, freshLogPath, clampPowerOffDelay } from '../core/powerCycle';
 import {
   checkWCHLinkFirmware,
+  describeMrsFuncError,
+  evaluatePreflightSlotGuard,
   formatLinkVersion,
   linkSupportsPowerOutput,
   runWlinkFlash,
   runWlinkOp,
   runWlinkPower,
-  setBridgeShuttingDown,
-  terminateBridgeChildren,
+  runWlinkPreflight,
   wchlinkFirmwareCfgPath,
 } from '../core/wlink';
+import {
+  SUPPORTED_PROTOCOL_VERSION,
+  TOOL_NAMES,
+  listTools,
+  OPT_LEVEL_ID,
+  OPT_LEVELS,
+  CONFIG_FIELD_SUFFIXES,
+  EXTRA_OPTION_FIELDS,
+  type ToolDescriptor,
+} from './toolSchemas';
+import {
+  ToolError,
+  currentCall,
+  CANCELLED_MESSAGE,
+  isServerShuttingDown,
+  setServerShuttingDown,
+  terminateChildren,
+  runProcess,
+  serializeHardware,
+  serializeProject,
+  LINK_LOCK_TOOLS,
+  SERIALIZED_TOOLS,
+  LINK_LOCK_PROBE_TOOLS,
+  toolErrorBody,
+  toolErrorResult,
+} from './toolProcess';
+
+export {
+  SUPPORTED_PROTOCOL_VERSION,
+  TOOL_NAMES,
+  listTools,
+  setServerShuttingDown,
+  terminateChildren,
+  type ToolDescriptor,
+};
 import {
   enumerateWchLinks,
   isMultiLinkEffective,
@@ -95,7 +133,7 @@ import {
   samePhysicalDeviceId,
   type WchLinkDevice,
 } from '../core/wlinkDevices';
-import { chipDbRoot, chipForTemplate, guardLinkedChip, scanChipDb, type ChipDb } from '../core/chipdb';
+import { chipDbRoot, chipForTemplate, guardLinkedChip, inferChipIdFromSources, scanChipDb, type ChipDb } from '../core/chipdb';
 import {
   checkFlashAck,
   readFlashAck,
@@ -128,6 +166,7 @@ import { buildRecordFile } from '../core/buildLog';
 import { ppDivergences } from '../core/ppConsistency';
 import { readExportRecord, installFromRecord } from '../core/mcpExport';
 import { parseStackUsage, mergeDumpCalls, isExpandDump } from '../core/analysis';
+import { formatMemorySummary, measureBuildMemoryUsageAsync } from '../core/memoryUsage';
 import {
   listConfigurations,
   addConfiguration,
@@ -153,575 +192,7 @@ import { clearOutputDir, removeOutputDir, deleteConfigOutputs } from '../core/ou
 import { createProjectFromTemplate, scanTemplates, sdkRoot, type SdkTemplates, type TemplateChip } from '../core/newProject';
 import { XElement, parseXml } from '../core/xml';
 
-/** The ONE protocol revision this server implements. initialize answers with
- *  this version — never with an arbitrary echo of the client's request
- *  (round16 P3 #97): a client that asked for another revision must negotiate
- *  down to what the server really speaks, per the MCP lifecycle. */
-export const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
-
-export interface ToolDescriptor {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-}
-
-export const TOOL_NAMES = [
-  'mrvc_discover_projects',
-  'mrvc_get_install_info',
-  'mrvc_get_project_config',
-  'mrvc_audit_project',
-  'mrvc_repair_project',
-  'mrvc_check_preprocessor',
-  'mrvc_set_config_option',
-  'mrvc_manage_configurations',
-  'mrvc_set_build_exclusion',
-  'mrvc_rename_project',
-  'mrvc_switch_project_type',
-  'mrvc_list_linked_folders',
-  'mrvc_add_linked_folder',
-  'mrvc_change_linked_folder_target',
-  'mrvc_remove_linked_folder',
-  'mrvc_build',
-  'mrvc_compile_file',
-  'mrvc_delete_output',
-  'mrvc_stack_usage',
-  'mrvc_call_analysis',
-  'mrvc_get_build_log',
-  'mrvc_export_cmake',
-  'mrvc_generate_intellisense_db',
-  'mrvc_flash',
-  'mrvc_flash_all_wchlinks',
-  'mrvc_power_off_reset',
-  'mrvc_set_power_output',
-  'mrvc_check_wchlink_firmware',
-  'mrvc_list_wchlinks',
-  'mrvc_list_project_templates',
-  'mrvc_create_project',
-] as const;
-
-const PROJECT_ROOT_DESC =
-  'Absolute path of the MRS project directory (it must contain a *.wvproj marker, .project and .cproject).';
-
-export function listTools(): ToolDescriptor[] {
-  return [
-    {
-      name: 'mrvc_discover_projects',
-      description:
-        'Scan a directory tree for MounRiver (MRS) projects. A legal project directory holds a *.wvproj marker plus .project and .cproject. Returns a compact summary per project.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: 'Directory to scan (default: the server working directory).' },
-          depth: { type: 'number', description: `Maximum directory nesting to descend (default ${DEFAULT_DISCOVERY_DEPTH}).` },
-        },
-      },
-    },
-    {
-      name: 'mrvc_get_install_info',
-      description:
-        'Resolve the MounRiver Studio installation MRVC would use (explicit path > MRVC_MRS_INSTALL_PATH > conventional C:/D: locations > the install paths recorded when this server was exported) and report its generation, toolchains and make/openocd paths. Read-only.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-      },
-    },
-    {
-      name: 'mrvc_get_project_config',
-      description:
-        'Read one project\u2019s build configuration: active configuration, all configuration names, C/C++ mode, toolchain, target name, linked folders and a sample compile command line with the real -I/-D flags. Read-only.',
-      inputSchema: {
-        type: 'object',
-        properties: { root: { type: 'string', description: PROJECT_ROOT_DESC } },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_audit_project',
-      description:
-        'Check a project\u2019s configuration for the known breakages (enum options missing their value, malformed .template Address, rvGcc value shape, XML structure, .cproject load failures, .project/.cproject name mismatch). Reports findings; does not repair. ok is true unless a FIXABLE finding needs repair \u2014 report-only findings (e.g. a display name differing from the folder name) are listed separately and never make the project look failed.',
-      inputSchema: {
-        type: 'object',
-        properties: { root: { type: 'string', description: PROJECT_ROOT_DESC } },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_repair_project',
-      description:
-        'Execute the audit repairs on a project: enum options missing their value attribute are removed (MRS\u2019s reader crashes on them) and a malformed .template Address is cleared (the download falls back to inference). ' +
-        'With includeStaleLinks:true, linked folders whose target no longer exists are ALSO re-pointed when the original tree is found nearby (stored in the PARENT-N-PROJECT_LOC form) — the self-service half of the stale-link build refusal: run this, then retry mrvc_build. ' +
-        'Links whose target cannot be found anywhere nearby are REPORTED, not invented. Every write is guarded: the touched files are backed up first and re-parsed after — a failed parse restores everything.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          includeStaleLinks: { type: 'boolean', description: 'Also re-point stale linked folders whose original target can be found nearby (default false).' },
-        },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_check_preprocessor',
-      description:
-        'Check the three preprocessor define lists (C / C++ / assembler) of the ACTIVE configuration for the same macro being defined with DIFFERENT values in different lists — the silent-bug class where one toolchain sees FOO=1 and another sees FOO=0. Read-only; reports, never repairs.',
-      inputSchema: {
-        type: 'object',
-        properties: { root: { type: 'string', description: PROJECT_ROOT_DESC } },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_set_config_option',
-      description:
-        'Write ONE class of build-configuration fields. Original four: includePaths / defines / optimizationLevel / linkerScript. 0.3.8 additions: ' +
-        'warningsAll / warningsExtra / gcSections / functionSections / dataSections / lto (booleans), debugInfoLevel (default|none|minimal|max), ' +
-        'cDialect / cppDialect (real C/C++ standard choices — "default" is refused), userObjects / linkedLibs / libSearchPaths (lists), ' +
-        'artifactName / outputPrefix (build identity; plain name segments — an artifactName change means the .template Target Path needs a re-check before flashing). ' +
-        'List fields take the FULL replacement list (read mrvc_get_project_config first and write back everything you want to keep — an empty list clears). ' +
-        'Absolute paths inside the project (and bare relative entries) are stored in the MRS "${workspace_loc:/${ProjName}/rel}" spelling; values that already start with "$" pass through untouched. ' +
-        'C and C++ twins are written together by default (language "both") so the two languages cannot drift — pass language "c" / "cpp" (or "asm" for includePaths) to target one. ' +
-        'Every write is guarded: the touched files are copied to .vscode/mrvc/mcp-backup/<stamp>/ first and re-parsed after — a failed parse restores the originals.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          // derived from the SAME tables the handler reads — the enum can never
-          // drift from what the tool actually accepts (v0.3.8 review H1)
-          field: {
-            type: 'string',
-            enum: ['includePaths', 'defines', 'optimizationLevel', 'linkerScript', ...Object.keys(EXTRA_OPTION_FIELDS)],
-            description: 'Which field class to write.',
-          },
-          value: {
-            description:
-              'includePaths / defines / linkerScript / userObjects / linkedLibs / libSearchPaths: the FULL replacement list of strings (defines are raw macros like DEBUG=1; userObjects/linkedLibs are stored UNQUOTED per the MRS2 model). ' +
-              'optimizationLevel: size (-Os), none (-O0), optimize (-O1), more (-O2), most (-O3), fast (-Ofast), debug (-Og), z (-Oz). ' +
-              'debugInfoLevel: default (-g) / none / minimal (-g1) / max (-g3) — "default" is a real stored choice here. ' +
-              'cDialect / cppDialect: a REAL standard id (gnu99/c11/gnu17/…, ansi, gnucpp11/cpp17/… — "default" is refused). ' +
-              'Booleans (warningsAll/warningsExtra/gcSections/functionSections/dataSections/lto): true|false — false is written explicitly, so model-default-on options (c.linker.gcsections) really turn off. ' +
-              'artifactName / outputPrefix: a plain name segment, no path separators or shell metacharacters. artifactName additionally accepts the canonical EVT default ${ProjName} (the literal macro, exactly as the properties page does).',
-          },
-          configIndex: { type: 'number', description: 'Configuration row to write (0 = the ACTIVE configuration, the .cproject array position). Default 0.' },
-          language: { type: 'string', enum: ['both', 'c', 'cpp', 'asm'], description: 'Which language twin(s) to write (default both; "asm" applies to includePaths only).' },
-        },
-        required: ['root', 'field', 'value'],
-      },
-    },
-    {
-      name: 'mrvc_manage_configurations',
-      description:
-        'Manage the build configurations of a project (the .cproject <cconfiguration> list; index 0 is the ACTIVE one): list, add, rename, delete, or setActive. ' +
-        'add deep-copies an existing configuration under the new name (MRS add-dialog semantics: copyFrom, default the active one; copyFromIndex picks the source row when names are shared). ' +
-        'Renaming the ACTIVE configuration also rewrites the .template Target Path; deleting the ACTIVE configuration is refused (setActive another one first) and at least one must remain. ' +
-        'setActive moves the chosen configuration to index 0 (MRS Save semantics: A,B,C + set C -> C,A,B), rewrites the .template Target Path and reorders the marker snapshot; a no-op when already active. ' +
-        'Duplicate names are refused — on Windows case-insensitively, because the name IS the output directory. ' +
-        'Every mutation is guarded: .cproject / .project / the <name>.wvproj marker / .template are backed up first and re-parsed after — a failed parse restores all of them.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          action: { type: 'string', enum: ['list', 'add', 'rename', 'delete', 'setActive'], description: 'list returns the names (active first). add/rename/delete/setActive mutate.' },
-          name: { type: 'string', description: 'add: the NEW name. rename: the existing name. delete: the name to remove. setActive: the configuration to make active.' },
-          newName: { type: 'string', description: 'rename: the replacement name.' },
-          copyFrom: { type: 'string', description: 'add: source configuration name (default: the active one).' },
-          copyFromIndex: { type: 'number', description: 'add: source ROW index — disambiguates two same-named configurations carrying different option sets.' },
-          index: { type: 'number', description: 'rename/delete/setActive: ROW index of "name" when more than one configuration shares it.' },
-        },
-        required: ['root', 'action'],
-      },
-    },
-    {
-      name: 'mrvc_set_build_exclusion',
-      description:
-        'Exclude a file or folder from the build / re-include it — the CDT sourceEntries exclusion table, with exactly the extension tree\u2019s Exclude-From-Build semantics. ' +
-        '"path" is the LOGIC path: project-relative (APP/main.c) or under a linked folder (StdPeriphDriver/CH58x_adc.c — paths start with the link name, see mrvc_list_linked_folders). ' +
-        'Excluding a top folder that carries its own named sourceEntry REMOVES that entry and writes the root token (a root token paired WITH a named entry is only CDT\u2019s re-include marker — the entry must go for the exclusion to be real); include strips the tokens and re-creates the named entry. ' +
-        'action "check" is read-only: is the path excluded now, plus the raw exclusion table. Writes follow the ACTIVE configuration (MRS semantics). Guarded write.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          path: { type: 'string', description: 'Logic path of the file or folder (project-relative, or LinkName/sub/path for linked content).' },
-          action: { type: 'string', enum: ['exclude', 'include', 'check'], description: 'exclude / include write the table; check only reports.' },
-        },
-        required: ['root', 'path', 'action'],
-      },
-    },
-    {
-      name: 'mrvc_rename_project',
-      description:
-        'Rename a MRS project the way the extension\u2019s Rename command does: the .project display name, the debug-launch configuration (rewritten AND renamed to <newName>.launch), the <newName>.wvproj marker (old marker deleted) and the .template Target Path filename segment. .cproject is untouched. ' +
-        'Refuses names with \\ / : * ? " < > |, whitespace, or the make/shell metacharacters $ = ` \' & ; (a project name feeds ${ProjName} — the generated makefile would otherwise be refused at build time). Guarded write — everything is backed up first and rolled back if any step fails.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          newName: { type: 'string', description: 'The new project name: a single safe path segment without make/shell metacharacters.' },
-        },
-        required: ['root', 'newName'],
-      },
-    },
-    {
-      name: 'mrvc_switch_project_type',
-      description:
-        'Convert a project between C and C++ (the extension\u2019s Project Type toggle): toggles the ccnature in .project; switching TO C++ also mirrors every C option onto its cpp twin and adds the C++ compiler inputType (a nature-only toggle would build C++ with no include paths and no linker script); switching back to C removes the C++ inputType (the mirrored values stay in place — extension parity). Guarded write.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          cpp: { type: 'boolean', description: 'true = convert to C++, false = convert back to C.' },
-        },
-        required: ['root', 'cpp'],
-      },
-    },
-    {
-      name: 'mrvc_list_linked_folders',
-      description:
-        'List the project\u2019s linked folders (.project linkedResources): link name, raw locationURI (PARENT-N-PROJECT_LOC macro form), resolved absolute path and whether the target directory currently exists on disk. STRICTLY read-only — no auto-repair of stale links, no writes.',
-      inputSchema: {
-        type: 'object',
-        properties: { root: { type: 'string', description: PROJECT_ROOT_DESC } },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_add_linked_folder',
-      description:
-        'Add a linked folder and wire it into the build exactly like the extension\u2019s Add command: "name" is the project-tree display name, "location" an ABSOLUTE path to an EXISTING directory (inside or outside the project; outside targets are stored in the PARENT-N-PROJECT_LOC macro form, so the project stays portable). ' +
-        'The .cproject gets the include-path entries (C, assembler and — for a C++ project — the cpp compiler list, so C++ -I and IntelliSense see the link too), the link is excluded from the root source scan and a named sourceEntry is created. Refuses duplicate link names, relative paths and names with \\ / : * ? " < > |. Guarded write (.project + .cproject backed up, re-parsed after).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          name: {
-            type: 'string',
-            minLength: 1,
-            pattern: '^(?!.*[. ]$)[^\\\\/:*?"<>|\\x00-\\x1f]+$',
-            description:
-              'Link name shown in the project tree — the same safe-name rule as the extension\u2019s Add command: a single safe directory segment, no \\ / : * ? " < > | or control characters, no "."/"..", no trailing dot/space, no Windows reserved device names (CON.txt counts too), unique case-insensitively.',
-          },
-          location: { type: 'string', description: 'ABSOLUTE path of an existing directory to link.' },
-        },
-        required: ['root', 'name', 'location'],
-      },
-    },
-    {
-      name: 'mrvc_change_linked_folder_target',
-      description:
-        'Point an existing linked folder at a new directory (the extension\u2019s Change Target command): rewrites the .project locationURI in the PARENT-N-PROJECT_LOC macro form so the project stays portable. The link NAME is untouched, so every .cproject reference keeps working. ' +
-        'Refuses targets that are, contain, or resolve through a link back to the project root; the target need not exist, but a missing/unreadable target is reported in the response (builds refuse on it until repaired — see mrvc_repair_project includeStaleLinks). Unknown link names are refused. Guarded write.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          name: { type: 'string', description: 'Link name to re-target (see mrvc_list_linked_folders).' },
-          newTarget: { type: 'string', description: 'ABSOLUTE path of the new target directory.' },
-        },
-        required: ['root', 'name', 'newTarget'],
-      },
-    },
-    {
-      name: 'mrvc_remove_linked_folder',
-      description:
-        'Remove a linked folder by its link name and clean the .cproject references the same way the extension\u2019s Remove command does (include-path entries — C, assembler and, for a C++ project, the cpp compiler list — the named sourceEntry, the root-scan excluding token) — removing one that compiled sources still reference changes what gets built, so check mrvc_get_project_config / mrvc_audit_project afterwards. Unknown names are refused. Guarded write (whole transaction rolls back on failure).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          name: { type: 'string', description: 'Link name to remove (see mrvc_list_linked_folders).' },
-        },
-        required: ['root', 'name'],
-      },
-    },
-    {
-      name: 'mrvc_build',
-      description:
-        'Build, clean or rebuild one MRS project headlessly. Build/rebuild regenerate the CDT-style makefiles from .cproject (byte-identical to the extension) and run the MRS-bundled make; clean runs make clean on the EXISTING makefile and is a deterministic no-op on a never-built project (extension parity — no regeneration, no toolchain needed). Rebuild = clean with the old makefile first (a failed clean aborts before building), then regenerate and build. Returns the exit code, the output tail and the produced artifact sizes. With configs:"all" it orchestrates every configuration listed in .cproject (index 0 is the active one): build = build each, first failure aborts; clean = clean each built configuration, failures do not stop; rebuild = the MRS ReBuild-All sequence (clean phase, then build each, first failure aborts). No download — hardware operations are not exposed.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          target: { type: 'string', enum: ['build', 'clean', 'rebuild'], description: 'Default build. rebuild = clean first, then build.' },
-          configs: { type: 'string', enum: ['active', 'all'], description: 'Default active — the active configuration only. all — every configuration in .cproject (per-config model, toolchain and target follow each configuration).' },
-          analysis: { type: 'boolean', description: 'Generate makefiles with GCC analysis instrumentation (-fstack-usage and -fdump-rtl-expand), enabling mrvc_stack_usage / mrvc_call_analysis on the build output (default false).' },
-          jobs: { type: 'number', description: 'Parallel make jobs (default 8).' },
-          timeoutSec: { type: 'number', description: 'Hard timeout per make invocation in seconds (default 600 / MRVC_MCP_BUILD_TIMEOUT_SEC, clamped 5–3600). A timed-out run reports ok:false with timedOut:true.' },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_compile_file',
-      description:
-        'Compile ONE source file headlessly: regenerates the makefiles from .cproject (byte-identical to the extension) and runs the MRS-bundled make on that single object target — the headless shape of the extension\u2019s Compile Single File. ' +
-        '"file" is the LOGIC path: project-relative, or under a linked folder (LinkName/sub/file.c). On Windows the path is matched case-insensitively and compiled under the ON-DISK spelling (the make rule names the disk casing, not the caller\'s). Refused for excluded files, unknown source extensions, a C++ file on a plain-C project, and stale-linked projects (same gate as mrvc_build). ' +
-        'The result is returned here only — the extension\u2019s build record is not written.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          file: { type: 'string', description: 'Logic path of the source file (.c/.cpp/.cc/.cxx/.s/.S).' },
-          configIndex: { type: 'number', description: 'Configuration row to build under (0 = the ACTIVE configuration). Default 0.' },
-          timeoutSec: { type: 'number', description: 'Hard timeout for the make invocation in seconds (default 600, clamped 5–3600).' },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-        required: ['root', 'file'],
-      },
-    },
-    {
-      name: 'mrvc_delete_output',
-      description:
-        'Delete build output directories — the extension\u2019s four Delete commands in one tool. scope "active" cleans the ACTIVE configuration\u2019s output directory; "all" covers every configuration in .cproject (the configuration name IS the directory name). ' +
-        'keepImages:true spares only <target>.hex / <target>.bin per configuration and otherwise clears the whole directory contents. Nothing outside <project>/<config>/ is ever touched; a symlinked output directory is refused. No make, no toolchain needed.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          scope: { type: 'string', enum: ['active', 'all'], description: 'active = the active configuration only; all = every configuration.' },
-          keepImages: { type: 'boolean', description: 'Keep <target>.hex / <target>.bin, delete everything else in the output directory(ies) (default false = delete the directories).' },
-        },
-        required: ['root', 'scope'],
-      },
-    },
-    {
-      name: 'mrvc_stack_usage',
-      description:
-        'Read the static stack-usage report of the ACTIVE configuration\u2019s build directory: per-function stack sizes from GCC .su files (a build with analysis:true is required to produce them). Returns the total own-size sum, dynamic-frame functions, and the top functions by stack size. Read-only.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          limit: { type: 'number', description: 'How many top functions to return (default 50, clamped 1–2000).' },
-        },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_call_analysis',
-      description:
-        'Read the function-call graph of the ACTIVE configuration\u2019s build directory from GCC -fdump-rtl-expand dumps (a build with analysis:true is required to produce them). Returns caller→callee edges. Read-only.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          limit: { type: 'number', description: 'How many edges to return (default 200, clamped 1–20000).' },
-        },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_get_build_log',
-      description: 'Read the tail of the project\u2019s last full-build record (the same record the extension writes). Read-only.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          lines: { type: 'number', description: 'How many trailing lines to return (default 100).' },
-        },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_export_cmake',
-      description:
-        'Generate CMakeLists.txt in the project root from the current configuration. Refuses to overwrite an existing file unless overwrite is true.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          overwrite: { type: 'boolean', description: 'Replace an existing CMakeLists.txt (default false).' },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_generate_intellisense_db',
-      description:
-        'Generate .vscode/compile_commands.json for the project with the exact per-file compile arguments (-I/-D) the build would use — including excluded-from-build files. Lets cpptools or an AI resolve headers and macros precisely.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_flash',
-      description:
-        'Download the built firmware to the attached WCH chip via OpenOCD (on Windows a probe at CH375 index >= 1 goes through the native McuCompilerDll channel instead) (headless: no chip-mismatch dialog, no SDI printf pass, no firmware-upgrade prompt — the user\u2019s verified manual download covers the hardware setup). ' +
-        'HARD GATE: refuses until the user has run Download in the MRVC extension at least once with the CURRENT .template parameters (MRVC records a receipt after a successful manual download; changing the parameters afterwards invalidates it), AND the plan to run must fingerprint-match the verified plan (address / firmware path / board cfg / verify / reset / openocd binary — deviations are refused naming the differing fields, with the recorded plan quoted). On Windows letter case in paths is not a deviation: the same project may be spelled with a different drive-letter or folder case than the manual download used. ' +
-        'UNVERIFIED plans (receipt missing, stale, legacy, or not matching this plan): the tool refuses with needsUserConfirmation and the plan that awaits a decision — ask the user which way: run Download in the MRVC extension (writes the receipt) or allow this flash; only the user\u2019s explicit choice may send force: true. A successful forced flash records the receipt (an existing deviceId-bound receipt is preserved instead, noted in the response), so later silent flashes of the same plan need no confirmation; a failed one records nothing. force has no effect when the receipt already verifies the plan. ' +
-        'The firmware target follows .template Target Path (missing files fall back to the project\u2019s own artifact) and the build must exist first.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          targetFile: { type: 'string', description: 'Firmware file to flash (absolute, or relative to the project root). Default: .template Target Path, else the project\u2019s own hex/bin. Must match the verified plan.' },
-          address: { type: 'string', description: 'Flash address 0x00000000-form (default: .template Address, else inferred). Must match the verified plan.' },
-          verify: { type: 'boolean', description: 'Verify after write (default true). Must match the verified plan.' },
-          reset: { type: 'boolean', description: 'Reset run after the download (default true). Must match the verified plan.' },
-          openocdPath: { type: 'string', description: 'OpenOCD binary override (the extension\u2019s mrvc.openocd.path setting equivalent). Must match the verified plan.' },
-          openocdCfg: { type: 'string', description: 'Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install). Must match the verified plan.' },
-          force: { type: 'boolean', description: 'Flash WITHOUT a verified receipt. Set only after the user explicitly chose to force (the refusal asked them to decide between forcing and a manual download).' },
-          deviceId: { type: 'string', description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or wlink/probe-rs "1a86:8010:<SERIAL>"; DAP-mode 1a86:8012 probes must be switched to RV mode first). Requires a full MounRiver Studio IDE installation; omitted uses legacy single-link behavior (or Windows sole RV index >= 1 native routing) unless the project has a saved binding (without a legacy-mode receipt), a multi-mode receipt, or multiDevice is true. Must match the verified receipt\u2019s deviceId when the receipt records one (exempt when the receipt has no deviceId).' },
-          multiDevice: { type: 'boolean', description: 'Set true to enable multi-WCH-Link resolution (uses project binding or sole attached probe, refusing if multiple probes are attached); set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL while keeping legacy receipt semantics; if flash-verified.json is bound to a specific deviceId, multiDevice: false is refused unless the same physical probe is resolved; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled.' },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_flash_all_wchlinks',
-      description:
-        'Batch-download the built firmware sequentially to ALL currently connected RV-mode (1a86:8010) WCH-Link probes (continues to the next probe if one fails; stops remaining probes only on client cancellation; DAP-mode 1a86:8012 probes are skipped and reported via dapSkipped / dapDevices after completion). ' +
-        'Requires a full MounRiver Studio IDE installation (standalone toolchain packages are refused with reason "requires-ide"). ' +
-        'HARD GATE: same verified-receipt gate as mrvc_flash (address / firmware path / board cfg / verify / reset / openocd binary must match the verified receipt, except deviceId is exempted because batch flashing intentionally targets all connected RV probes). ' +
-        'UNVERIFIED plans refuse with needsUserConfirmation — only the user\u2019s explicit choice may send force: true. Never modifies wchlink-target.json.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          targetFile: { type: 'string', description: 'Firmware file to flash (absolute, or relative to the project root). Default: .template Target Path, else the project\u2019s own hex/bin. Must match the verified plan.' },
-          address: { type: 'string', description: 'Flash address 0x00000000-form (default: .template Address, else inferred). Must match the verified plan.' },
-          verify: { type: 'boolean', description: 'Verify after write (default true). Must match the verified plan.' },
-          reset: { type: 'boolean', description: 'Reset run after the download (default true). Must match the verified plan.' },
-          openocdPath: { type: 'string', description: 'OpenOCD binary override (the extension\u2019s mrvc.openocd.path setting equivalent). Must match the verified plan.' },
-          openocdCfg: { type: 'string', description: 'Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install). Must match the verified plan.' },
-          force: { type: 'boolean', description: 'Flash WITHOUT a verified receipt. Set only after the user explicitly chose to force (the refusal asked them to decide between forcing and a manual download).' },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_power_off_reset',
-      description:
-        'Power-off reset via the WCH-Link rail (pow3v3/pow5v off → delay → on) — the reset path for chips whose NRST is repurposed by 1/2-wire debug. ' +
-        'HARD GATE: refuses until the user has run Power-Off Reset in the MRVC extension once (Info view row / command palette) with the SAME rail voltage, delay and board cfg — MRVC records a marker-verified receipt (power-verified.json) after that manual sequence, and the requested plan must fingerprint-match it exactly. Only WCH-LinkE / DAPLink / LinkW can switch the rail — the plain WCH-Link is refused.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          voltage: { type: 'string', enum: ['3v3', '5v'], description: 'Rail to switch (default 3v3). Validated strictly: only the exact strings "3v3" and "5v" are accepted. Must match the verified power receipt.' },
-          delayMs: { type: 'number', description: 'De-energised duration in ms, 0–10000 (default 100). Must match the verified power receipt.' },
-          openocdPath: { type: 'string', description: 'OpenOCD binary override. Must match the verified power receipt.' },
-          openocdCfg: { type: 'string', description: 'Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install). Must match the verified power receipt.' },
-          deviceId: { type: 'string', description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or "1a86:8010:<SERIAL>"; DAP-mode probes must switch to RV mode first). Requires a full MounRiver Studio IDE installation. Must match the verified power receipt\u2019s deviceId when the receipt records one (exempt when the receipt has no deviceId).' },
-          multiDevice: { type: 'boolean', description: 'Set true to enable multi-WCH-Link resolution; set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL; if power-verified.json is bound to a specific deviceId, multiDevice: false is refused unless the same physical probe is resolved; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled.' },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-        required: ['root'],
-      },
-    },
-    {
-      name: 'mrvc_set_power_output',
-      description:
-        'Switch the WCH-Link target power rail to 3.3 V or 5 V immediately (pow3v3/pow5v off → delay → on at the requested rail, each pass marker-verified). ' +
-        'GATE: the user must have run Power-Off Reset in the MRVC extension at least once (MRVC records a marker-verified receipt after that manual sequence — rail operations stay anchored to that human go-ahead), and only WCH-LinkE / DAPLink / LinkW can switch the rail (the plain WCH-Link is refused). ' +
-        'Note: this APPLIES the rail now — it does not latch a preference for later downloads; mrvc_flash\u2019s power steps follow their own verified plan.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: PROJECT_ROOT_DESC },
-          rail: { type: 'string', enum: ['3v3', '5v'], description: 'The rail to apply ("3v3" or "5v"). Required — validated strictly against the verified Power-Off Reset receipt.' },
-          delayMs: { type: 'number', description: 'De-energised duration in ms, 0–10000 (default 100).' },
-          openocdPath: { type: 'string', description: 'OpenOCD binary override.' },
-          openocdCfg: { type: 'string', description: 'Board cfg override (default: wch-riscv.cfg / wch-dual-core.cfg from the MRS install).' },
-          deviceId: { type: 'string', description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or "1a86:8010:<SERIAL>"; DAP-mode probes must switch to RV mode first). Requires a full MounRiver Studio IDE installation. Must match the verified power receipt\u2019s deviceId when the receipt records one (exempt when the receipt has no deviceId).' },
-          multiDevice: { type: 'boolean', description: 'Set true to enable multi-WCH-Link resolution; set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL; if power-verified.json is bound to a specific deviceId, multiDevice: false is refused unless the same physical probe is resolved; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled.' },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-        required: ['root', 'rail'],
-      },
-    },
-    {
-      name: 'mrvc_check_wchlink_firmware',
-      description:
-        'Check the attached WCH-Link\u2019s firmware version against the version the MRS install expects — a READ-ONLY FFI probe (OpenDevice / GetDeviceVersion / CloseDevice; MRVC never writes link firmware). ' +
-        'Returns the link model and the current/expected version pair; state "upgrade-needed" carries the guidance (update with WCH-LinkUtility first — the IDE gates downloads on it).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: 'Optional MRS project directory — when supplied and multi-device is active, uses its saved WCH-Link binding if deviceId is omitted.' },
-          deviceId: { type: 'string', description: 'Target RV-mode WCH-Link stable deviceId from mrvc_list_wchlinks (e.g. "sn:<SERIAL>", "loc:<LOCATION>", or "1a86:8010:<SERIAL>"; DAP-mode probes must switch to RV mode first). Requires a full MounRiver Studio IDE installation.' },
-          multiDevice: { type: 'boolean', description: 'Set true to enable multi-WCH-Link resolution; set false for legacy single-link behavior ignoring project binding files (on Windows with a full MRS IDE, a sole RV probe at CH375 index >= 1 still routes over its real index / native DLL; cannot be combined with deviceId). Requires a full MounRiver Studio IDE installation when enabled.' },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-      },
-    },
-    {
-      name: 'mrvc_list_wchlinks',
-      description:
-        'List connected WCH-Link debug probes: count/devices contain usable RV-mode (1a86:8010) probes with deviceIds (stable sn:<USB_SERIAL> or loc:<USB_LOCATION>, or transient non-persistable idx:<n> fallback when neither serial nor USB location is available), runtime index, paired serial port (COM / ttyACM / cu.usbmodem) and optional project binding; dapCount/dapDevices/hint report any probes currently in CMSIS-DAP mode (1a86:8012, must switch to RV mode first). ' +
-        'Read-only: never opens debug sessions or modifies flash. Requires a full MounRiver Studio IDE installation (standalone toolchain packages refuse enumeration and return ok: false, multiLinkSupported: false, reason: "requires-ide", count: 0, devices: []).',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          root: { type: 'string', description: 'Optional MRS project directory to also return its saved .vscode/mrvc/wchlink-target.json binding.' },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-      },
-    },
-    {
-      name: 'mrvc_list_project_templates',
-      description:
-        'List the project templates the MounRiver Studio (MRS) install offers to New Project — the SDK template tree <resources>/components/WCH/SDK/default/<ARCH>/<series>/<rtos>/<chip>.zip, grouped series → RTOS → chips. ' +
-        'Read-only: nothing is written. Optional filters: series (name match, case-insensitive on Windows), rtos (name match, case-insensitive on Windows, requires series), chip (case-insensitive substring). ' +
-        'When a filter matches nothing, available options are listed. Pass the returned series/rtos/chip spelling to mrvc_create_project.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          series: { type: 'string', description: 'Filter to one series by folder name (case-insensitive on Windows, e.g. CH32V307).' },
-          rtos: { type: 'string', description: 'Filter to one RTOS folder by name (case-insensitive on Windows, e.g. NoneOS) — requires series.' },
-          chip: { type: 'string', description: 'Filter chips by case-insensitive substring (e.g. CH585).' },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-      },
-    },
-    {
-      name: 'mrvc_create_project',
-      description:
-        'Create a new MRS project from an SDK template in a NEW folder <parentDir>/<name> — extract the template zip, then rename the project: the same sequence as the MRS New Project wizard. ' +
-        'series / rtos / chip select the template (list them with mrvc_list_project_templates; letter case is ignored on Windows). ' +
-        'artifactType "lib" creates a static-library project. parentDir must be an absolute path. ' +
-        'It never overwrites: an existing target folder is refused. On success the result carries the project root — build it with mrvc_build. ' +
-        'Creation takes a few seconds (the template extraction runs synchronously) and does not react to cancellation while it runs.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          name: { type: 'string', description: 'New project name (also the folder name) — no spaces or path characters.' },
-          parentDir: { type: 'string', description: 'ABSOLUTE path of the folder the project folder is created in (created when missing).' },
-          series: { type: 'string', description: 'Template series folder, e.g. CH32V307 — as mrvc_list_project_templates spells it.' },
-          rtos: { type: 'string', description: 'Template RTOS folder, e.g. NoneOS or FreeRTOS.' },
-          chip: { type: 'string', description: 'Template chip, e.g. CH32V307RCT — the zip basename without .zip.' },
-          artifactType: { type: 'string', enum: ['exe', 'lib'], description: 'exe = application project (default); lib = static library project.' },
-          mrsInstallPath: { type: 'string', description: 'Explicit MRS install root (overrides the environment variable).' },
-        },
-        required: ['name', 'parentDir', 'series', 'rtos', 'chip'],
-      },
-    },
-  ];
-}
-
 // ---------------------------------------------------------------- helpers --
-
-/** a tool error; `extra` carries structured fields that are merged into the
- *  `{ ok: false, error }` body, so a client can branch without parsing the
- *  message (the unverified-flash refusal names its two ways forward this way) */
-class ToolError extends Error {
-  constructor(
-    message: string,
-    readonly extra?: Record<string, unknown>
-  ) {
-    super(message);
-  }
-}
 
 /** the caller-named project directory (the tool contract) */
 function toolRoot(args: Record<string, unknown>): string {
@@ -798,29 +269,11 @@ function requireLinkedTargets(root: string): void {
 }
 
 /** Whether `requested` names the install root `installRoot` (round16 P2 #4).
- *  BOTH sides go through path.resolve first, so a forward-slash spelling, a
- *  trailing separator and a trailing "\." are the same directory as the
- *  canonical one. A requested path UNDER the root is accepted when it is the
- *  recognized resources layer locateLayout climbs from
- *  (<root>/resources/app/resources/<layer>; macOS: <app>/Contents/...), i.e.
- *  exactly the shape locateLayout itself resolves to this root. */
+ *  Delegates to `resolvesToInstallRoot` so classic `<root>/resources/app/resources/<layer>`
+ *  and MRS 3.2.0+ `<root>/IDE`, `<root>/MRSResources`, `<root>/IDE/resources/...`
+ *  sub-paths all match the same normalized install root cleanly. */
 function sameInstallPath(requested: string, installRoot: string): boolean {
-  const req = path.resolve(requested);
-  const root = path.resolve(installRoot);
-  const reqF = foldPathOnPlatform(req);
-  const rootF = foldPathOnPlatform(root);
-  if (reqF === rootF) return true;
-  const sep = rootF.endsWith(path.sep) ? '' : path.sep;
-  if (!reqF.startsWith(rootF + sep)) return false;
-  // the resources layer: locateLayout recognizes it by its OWN manifest and
-  // climbs four dirnames (macOS: to Contents, whose parent is the .app)
-  try {
-    if (!fs.existsSync(path.join(req, 'components', 'WCH', 'manifest.json'))) return false;
-  } catch {
-    return false;
-  }
-  const up = path.dirname(path.dirname(path.dirname(path.dirname(req))));
-  return foldPathOnPlatform(up) === rootF || foldPathOnPlatform(path.dirname(up)) === rootF;
+  return resolvesToInstallRoot(requested, installRoot);
 }
 
 /** explicit argument > MRVC_MRS_INSTALL_PATH > conventional locations > the
@@ -870,10 +323,10 @@ function templateKeyArg(args: Record<string, unknown>, key: string): string {
 function loadTemplateCatalog(args: Record<string, unknown>): { catalog: SdkTemplates; install: MrsInstall } {
   const install = resolveInstall(templateKeyArg(args, 'mrsInstallPath'));
   if (!install) throw new ToolError('no valid MRS install found (see mrvc_get_install_info)');
-  const catalog = scanTemplates(install.resourcesDir);
+  const catalog = scanTemplates(install);
   if (catalog.series.size === 0) {
     throw new ToolError(
-      'no MRS project templates were found under "' + sdkRoot(install.resourcesDir) +
+      'no MRS project templates were found under "' + sdkRoot(install) +
         '" — this installation has no "components/WCH/SDK/default" template tree ' +
         '(standalone toolchain installs and trimmed IDEs ship without one)'
       );
@@ -1063,6 +516,9 @@ interface McpResolvedLink {
   adapterSerial?: string;
   useNativeDll: boolean;
   deviceCount: number;
+  /** Windows CH375 device path carried for slot-0 hotplug verification even in
+   *  legacy `multi: false` single-probe mode (R21-P3-13 / R21-P3-14). */
+  guardDeviceName?: string;
 }
 
 /** Tracks whether `callTool` already acquired the legacy global link lock for
@@ -1106,16 +562,43 @@ async function resolveMcpWchLink(
       try {
         const probeEnum = await enumerateWchLinks(install, 'win32', sig);
         if (sig?.aborted) throw new ToolError(CANCELLED_MESSAGE);
-        if (!probeEnum.error && probeEnum.devices.length === 1 && probeEnum.devices[0].index >= 1) {
+        if (!probeEnum.error && probeEnum.devices.length === 1) {
           const sole = probeEnum.devices[0];
-          return {
-            multi: true,
-            device: sole,
-            deviceId: sole.deviceId,
-            linkIndex: sole.index,
-            useNativeDll: true,
-            deviceCount: 1,
-          };
+          if (sole.index >= 1) {
+            return {
+              multi: true,
+              device: sole,
+              deviceId: sole.deviceId,
+              linkIndex: sole.index,
+              useNativeDll: true,
+              deviceCount: 1,
+            };
+          }
+          // R21-P3-13 / R21-P3-14: retain sole slot-0 probe's CH375 deviceName
+          // strictly for slot-0 preflight guard while preserving legacy routing.
+          if (sole.deviceName) {
+            return {
+              multi: false,
+              useNativeDll: false,
+              deviceCount: 0,
+              guardDeviceName: sole.deviceName,
+            };
+          }
+        }
+        // P3-3: when >= 2 RV probes are connected on an unbound legacy call
+        // (`multiDevice: false` / legacy receipt), retain the slot-0 probe's
+        // CH375 deviceName so hotplug drift between enumeration and OpenOCD
+        // still fails closed or promotes cleanly.
+        if (!probeEnum.error && probeEnum.devices.length >= 2) {
+          const slot0 = probeEnum.devices.find((d) => d.index === 0);
+          if (slot0?.deviceName) {
+            return {
+              multi: false,
+              useNativeDll: false,
+              deviceCount: 0,
+              guardDeviceName: slot0.deviceName,
+            };
+          }
         }
       } catch (e) {
         if (e instanceof ToolError) throw e;
@@ -1375,19 +858,25 @@ function unverifiedFlashError(
   opts?: {
     forcePreservesBoundReceipt?: boolean;
     forcePreserveMode?: 'legacy' | 'standalone' | 'non-bound-multi' | 'batch-bound';
+    hasExistingReceipt?: boolean;
   }
 ): ToolError {
-  // R14-P3-4 / R15-P3-7..9: whenever force:true will preserve an existing
-  // bound receipt instead of overwriting it, state that accurately instead of
-  // promising silent subsequent calls.
+  // R14-P3-4 / R15-P3-7..9 / R17-nit-1: whenever force:true will preserve an
+  // existing bound receipt or project binding instead of overwriting it, state
+  // that accurately instead of promising silent subsequent calls.
   const mode = opts?.forcePreserveMode ?? 'legacy';
+  const hasExistingReceipt = opts?.hasExistingReceipt !== false;
   const forceReceiptNote = opts?.forcePreservesBoundReceipt
     ? mode === 'standalone'
       ? '(a forced flash on a standalone toolchain preserves the existing deviceId-bound receipt and does not overwrite it, so repeated identical calls will still require confirmation — re-run Download in the MRVC extension in legacy mode or use a full MounRiver Studio IDE to avoid re-confirming).'
       : mode === 'non-bound-multi'
-        ? '(a forced flash to a non-bound probe while multiple probes are attached preserves the existing deviceId-bound receipt and does not overwrite it, so repeated identical calls will still require confirmation — target the bound probe or re-run Download in the MRVC extension to update the receipt).'
+        ? hasExistingReceipt
+          ? '(a forced flash to a non-bound probe while multiple probes are attached preserves the existing deviceId-bound receipt and does not overwrite it, so repeated identical calls will still require confirmation — target the bound probe or re-run Download in the MRVC extension to update the receipt).'
+          : '(a forced flash to a non-bound probe while multiple probes are attached preserves the existing project binding and does not write a receipt for the foreign probe, so repeated identical calls will still require confirmation — target the bound probe or re-run Download in the MRVC extension to update the binding/receipt).'
         : mode === 'batch-bound'
-          ? '(a forced batch flash preserves the existing bound receipt whenever the bound probe does not succeed among multiple attached probes, so repeated identical calls will still require confirmation while the bound probe is offline — reconnect the bound probe or re-run Download in the MRVC extension to update the receipt).'
+          ? hasExistingReceipt
+            ? '(a forced batch flash preserves the existing bound receipt whenever the bound probe does not succeed among multiple attached probes, so repeated identical calls will still require confirmation while the bound probe is offline — reconnect the bound probe or re-run Download in the MRVC extension to update the receipt).'
+            : '(a forced batch flash preserves the existing project binding and does not write a receipt whenever the bound probe does not succeed among multiple attached probes, so repeated identical calls will still require confirmation while the bound probe is offline — reconnect the bound probe or re-run Download in the MRVC extension to update the binding/receipt).'
           : '(a forced legacy flash preserves the existing deviceId-bound receipt and does not overwrite it, so repeated identical multiDevice: false calls will still require confirmation — drop multiDevice: false with deviceId or re-run Download in legacy mode to avoid re-confirming).'
     : '(a successful forced flash records the receipt for these parameters, so later silent flashes of the same plan need no confirmation).';
   const decision =
@@ -1529,6 +1018,31 @@ function requireToolchain(install: MrsInstall, cp: Cproject): ToolchainInfo {
   return tc;
 }
 
+/** Strict build/compile toolchain check (parity with extension `tasks.ts`):
+ *  refuses to silently compile with a fallback GCC when `.cproject` requests a
+ *  toolchain that is not installed on disk in `install`. */
+function requireBuildToolchain(install: MrsInstall, cp: Cproject, configName?: string): ToolchainInfo {
+  const missing = findMissingRequestedToolchain(install, 'auto', cp.rvGccVersion, cp.explicitStoredPrefix);
+  if (missing) {
+    const avail = missing.available.length ? missing.available.join(', ') : '(none)';
+    const target = configName ? `${cp.projectName} [${configName}]` : cp.projectName;
+    const hint =
+      install.kind === 'toolchain'
+        ? `Install ${missing.requested} or point mrsInstallPath to a toolchain/MRS installation providing it, or switch the project toolchain in MRVC Project Properties (Target Processor).`
+        : `Install ${missing.requested} in MounRiver Studio, or switch the project toolchain in MRVC Project Properties (Target Processor).`;
+    throw new ToolError(
+      `toolchain "${missing.requested}" required by project "${target}" is not installed in ${install.root} (installed: ${avail}). ${hint}`,
+      {
+        reason: 'toolchain-not-installed',
+        requestedToolchain: missing.requested,
+        availableToolchains: missing.available,
+        ...(configName ? { config: configName } : {}),
+      }
+    );
+  }
+  return requireToolchain(install, cp);
+}
+
 function requireMake(install: MrsInstall): string {
   const makeExe = resolveMakeExe(install);
   if (!makeExe) {
@@ -1562,309 +1076,7 @@ function summarizeProject(abs: string, cp: Cproject): Record<string, unknown> {
  *  cancellation and exit paths kill the WHOLE tree through taskkill /T
  *  (round16 P3 #100) — proc.kill() alone left gcc/objcopy writing obj/ after
  *  the make process died — with the direct kill as the fallback. */
-const activeChildren = new Map<ReturnType<typeof spawn>, Promise<void>>();
 
-/** the abort signal of the tools/call being handled on this async chain.
- *  callTool runs every handler inside it; runProcess reads it so a
- *  notifications/cancelled request terminates the child tree and the tool's
- *  promise settles (round16 P3 #98). Undefined outside a tools/call. */
-const currentCall = new AsyncLocalStorage<AbortSignal | undefined>();
-
-/** the message every aborted path rejects with */
-const CANCELLED_MESSAGE = 'the operation was cancelled by the client';
-
-/** Kill `proc` AND its children. Windows: taskkill /PID <pid> /T /F — the
- *  pid is the one spawn returned (the make process), and /T walks make's
- *  gcc / objcopy / ld children (round16 P3 #100); a missing or refusing
- *  taskkill falls back to proc.kill(). POSIX: SIGKILL to the child's own
- *  process group (children are spawned detached). Never throws. */
-function killProcessTree(proc: ReturnType<typeof spawn>): void {
-  const pid = proc.pid;
-  if (process.platform === 'win32') {
-    if (pid) {
-      let killer: ReturnType<typeof spawn> | undefined;
-      try {
-        killer = spawn(
-          path.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
-          ['/PID', String(pid), '/T', '/F'],
-          { windowsHide: true, stdio: 'ignore' }
-        );
-      } catch {
-        killer = undefined;
-      }
-      if (killer) {
-        // taskkill failing (unavailable, already gone, access denied) leaves
-        // the direct kill as the last resort
-        const direct = (): void => {
-          try {
-            proc.kill();
-          } catch {
-            // already gone
-          }
-        };
-        killer.on('error', direct);
-        killer.on('close', (code) => {
-          if (code !== 0) direct();
-        });
-        return;
-      }
-    }
-    try {
-      proc.kill();
-    } catch {
-      // already gone
-    }
-    return;
-  }
-  try {
-    if (pid) {
-      process.kill(-pid, 'SIGKILL'); // whole process group
-      return;
-    }
-  } catch {
-    // group gone or not signalable — direct kill below
-  }
-  try {
-    proc.kill();
-  } catch {
-    // already gone
-  }
-}
-
-let serverShuttingDown = false;
-
-/** Latch server shutdown so in-flight handlers cannot spawn new children
- *  (OpenOCD, make, PowerShell, or post-cancel power restore) after shutdown
- *  begins (R8-P2-4). Pass `false` only in unit tests to reset state. */
-export function setServerShuttingDown(shuttingDown: boolean): void {
-  serverShuttingDown = shuttingDown;
-  setBridgeShuttingDown(shuttingDown);
-}
-
-/** terminate every running child and WAIT for the close events — the exit
- *  paths call this so a client disconnect never orphans a make/OpenOCD
- *  session or the compiler children under it (round6 P2, R8-P2-4). */
-export async function terminateChildren(opts?: { shutdown?: boolean }): Promise<void> {
-  if (opts?.shutdown) setServerShuttingDown(true);
-  const deadline = Date.now() + 2500;
-  for (;;) {
-    const running = [...activeChildren.entries()];
-    for (const [proc] of running) killProcessTree(proc);
-    const remainingMs = Math.max(50, deadline - Date.now());
-    await Promise.all([
-      terminateBridgeChildren(),
-      running.length > 0
-        ? Promise.race([
-            Promise.allSettled(running.map(([, closed]) => closed)),
-            new Promise((r) => setTimeout(r, remainingMs)),
-          ])
-        : Promise.resolve(),
-    ]);
-    if (activeChildren.size === 0 || Date.now() >= deadline) break;
-    // Yield once so any handler continuation that raced before shutdown flag
-    // can be reaped in the next iteration before exiting.
-    await new Promise((r) => setTimeout(r, 20));
-  }
-  activeChildren.clear();
-}
-
-function runProcess(
-  cmd: string,
-  args: string[],
-  cwd: string,
-  envPathDirs: string[],
-  timeoutMs: number,
-  maxChars: number
-): Promise<{ exitCode: number | null; tail: string; output: string; truncated: boolean; timedOut: boolean }> {
-  const MAX_CHARS = maxChars; // keep the response bounded for long builds
-  return new Promise((resolve, reject) => {
-    // cancellation: the signal the server attached to this tools/call (via
-    // callTool); absent when runProcess runs outside one (tests, probes) —
-    // behavior is identical then (round16 P3 #98)
-    const signal = currentCall.getStore();
-    if (serverShuttingDown || signal?.aborted) {
-      reject(new Error(CANCELLED_MESSAGE));
-      return;
-    }
-    const proc = spawn(cmd, args, {
-      cwd,
-      // POSIX: own process group so terminateChildren can signal the whole
-      // tree; Windows children stay in the server's group and the tree is
-      // killed through taskkill /T
-      detached: process.platform !== 'win32',
-      env: {
-        ...process.env,
-        PATH: [...envPathDirs, process.env.PATH ?? ''].filter(Boolean).join(path.delimiter),
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const closed = new Promise<void>((r) => {
-      let done = false;
-      const once = () => {
-        if (!done) {
-          done = true;
-          activeChildren.delete(proc);
-          r();
-        }
-      };
-      proc.on('close', once);
-      proc.on('error', once);
-    });
-    activeChildren.set(proc, closed);
-    let out = '';
-    let truncated = false;
-    let timedOut = false;
-    let cancelled = false;
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let onAbort: (() => void) | undefined;
-    const tail = (): string => out.split(/\r?\n/).filter((l) => l.trim().length > 0).slice(-60).join('\n');
-    const finish = (fn: () => void): void => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (onAbort) signal?.removeEventListener('abort', onAbort);
-      fn();
-    };
-    // After a kill the close event may never arrive (a surviving grandchild
-    // keeping a pipe open) — FORCE the settled result after a short grace so
-    // a stuck process cannot wedge the serialized queue forever.
-    const settleAfterGrace = (): void => {
-      setTimeout(() => {
-        finish(() => {
-          if (cancelled) reject(new Error(CANCELLED_MESSAGE));
-          else resolve({ exitCode: null, tail: tail(), output: out, truncated, timedOut });
-        });
-      }, 1000);
-    };
-    const push = (chunk: Buffer | string) => {
-      out += chunk.toString();
-      if (out.length > MAX_CHARS) {
-        // keep only the tail — make/openocd output is append-only for our purposes
-        out = out.slice(out.length - MAX_CHARS);
-        truncated = true;
-      }
-    };
-    proc.stdout?.on('data', push);
-    proc.stderr?.on('data', push);
-    onAbort = (): void => {
-      if (settled || cancelled) return;
-      cancelled = true;
-      killProcessTree(proc);
-      settleAfterGrace();
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    if (signal?.aborted) onAbort();
-    if (timeoutMs > 0) {
-      timer = setTimeout(() => {
-        if (settled) return;
-        timedOut = true;
-        // round7 P3.3 + round16 P3 #100: terminate the WHOLE tree (POSIX
-        // group signal — the child was spawned detached; Windows taskkill
-        // /T reaches gcc/objcopy) and FORCE the result after a short grace
-        // instead of waiting for close forever — a make that ignores
-        // SIGTERM must not wedge the hardware mutex queue. The (possibly
-        // surviving) tree stays tracked in activeChildren for
-        // terminateChildren to reap.
-        killProcessTree(proc);
-        settleAfterGrace();
-      }, timeoutMs);
-    }
-    proc.on('error', (e) => {
-      finish(() => reject(e));
-    });
-    proc.on('close', (code) => {
-      finish(() => {
-        if (cancelled) reject(new Error(CANCELLED_MESSAGE));
-        else resolve({ exitCode: code, tail: tail(), output: out, truncated, timedOut });
-      });
-    });
-  });
-}
-
-/** round4 P2: make + both hardware operations share ONE in-server mutex — a
- *  pipelining MCP client must never run two link sessions (or a build
- *  against a flashing target) concurrently. Cross-PROCESS serialization
- *  (two servers, or the extension flashing while the MCP builds) stays the
- *  user's responsibility for now, same as the extension's own scope. */
-let hardwareChain: Promise<unknown> = Promise.resolve();
-
-function serializeHardware<T>(fn: () => Promise<T>): Promise<T> {
-  const run = hardwareChain.then(fn, fn);
-  hardwareChain = run.catch(() => undefined);
-  return run;
-}
-
-/** Per-project in-process serialization queue (0.4.1 R2-P2-2): keeps
- *  multi-device hardware calls (which bypass `serializeHardware` for cross-
- *  probe concurrency) strictly mutually exclusive with builds, deletes,
- *  renames, and other flashes targeting the SAME project root, while distinct
- *  projects and probes continue running concurrently. Always acquired OUTSIDE
- *  `serializeHardware` to maintain a strict deadlock-free lock hierarchy. */
-const projectChains = new Map<string, Promise<unknown>>();
-
-function serializeProject<T>(projectRoot: string | undefined, fn: () => Promise<T>): Promise<T> {
-  if (!projectRoot) return fn();
-  // R8-P2-5: canonicalize mapped drive / UNC / junction / subst aliases via
-  // `normalizeLockProjectRoot` so alias paths serialize on the exact same key.
-  const key = normalizeLockProjectRoot(projectRoot) ?? foldPathOnPlatform(path.resolve(projectRoot));
-  const prev = projectChains.get(key) ?? Promise.resolve();
-  const run = prev.then(fn, fn);
-  const tail = run.catch(() => undefined);
-  projectChains.set(key, tail);
-  void tail.finally(() => {
-    if (projectChains.get(key) === tail) projectChains.delete(key);
-  });
-  return run;
-}
-
-const LINK_LOCK_TOOLS = new Set([
-  'mrvc_flash',
-  'mrvc_flash_all_wchlinks',
-  'mrvc_power_off_reset',
-  'mrvc_set_power_output',
-  'mrvc_check_wchlink_firmware',
-]);
-
-// Note (R3-nit-1): synchronous config-write handlers (mrvc_repair_project,
-// mrvc_set_config_option, mrvc_manage_configurations, mrvc_set_build_exclusion,
-// and add/change/remove linked-folder tools) contain no `await`, so in
-// single-threaded Node they execute atomically to completion without
-// interleaving with in-process async builds/flashes and are intentionally kept
-// outside `SERIALIZED_TOOLS`.
-const SERIALIZED_TOOLS = new Set([
-  ...LINK_LOCK_TOOLS,
-  'mrvc_build',
-  'mrvc_compile_file',
-  'mrvc_delete_output',
-  // project-structure writes join the in-process mutex too: a rename or type switch
-  // racing a concurrent build's makefile generation would read half-moved
-  // files (v0.3.8 review Low-3)
-  'mrvc_rename_project',
-  'mrvc_switch_project_type',
-  // project CREATION joins the in-process mutex too: the multi-second
-  // synchronous extraction writing a whole folder must not interleave with a
-  // concurrent build or makefile generation. NOT in LINK_LOCK_PROBE_TOOLS —
-  // it only ever writes a brand-new folder, never an existing project's
-  // output tree
-  'mrvc_create_project',
-]);
-
-/** Tools that READ the build output or rewrite the project while another
- *  process may be flashing it. They take no link lock themselves (they do not
- *  open the probe), but they PROBE it: a cross-process flash in flight must
- *  not lose the firmware image to a concurrent delete/rebuild (round16 P3
- *  #43). The WCH-LinkUtility owner is exempt — its GUI holds the lock while a
- *  human watches it, but it does not write the project's output tree, and
- *  exempting it keeps builds usable while the utility sits open (round16 P3
- *  #17). The hardware tools that ACQUIRE the lock are not in this set. */
-const LINK_LOCK_PROBE_TOOLS = new Set([
-  'mrvc_build',
-  'mrvc_compile_file',
-  'mrvc_delete_output',
-  'mrvc_rename_project',
-  'mrvc_switch_project_type',
-]);
 
 /** Resolve `segs` under `base` into the exact spelling the DISK uses: every
  *  step is a readdir + fold match. Windows accepts a case-variant spelling in
@@ -2067,6 +1279,22 @@ async function buildAllConfigs(opts: {
     return { ok: configs.every((c) => c['ok'] !== false), mode: 'all', target, configCount: names.length, configs };
   }
 
+  // Pre-flight every configuration BEFORE phase 1 clean (or phase 2 builds):
+  // a rebuild must not wipe configurations whose build will then be refused for
+  // a missing toolchain, and an unloadable configuration (e.g. missing
+  // <toolChain>) must fail closed here instead of after earlier configurations
+  // were already cleaned/built (parity with extension rebuildAllConfigs).
+  for (let i = 0; i < names.length; i++) {
+    let cpCfg: Cproject;
+    try {
+      cpCfg = Cproject.loadConfigAt(root, i, { repairProject: false });
+    } catch (e) {
+      if (e instanceof ToolError) throw e;
+      throw new ToolError(`configuration [${names[i]}]: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    requireBuildToolchain(install, cpCfg, cpCfg.configName ?? names[i]);
+  }
+
   // build / rebuild: make is always needed
   const makeExe = requireMake(install);
   if (target === 'rebuild') {
@@ -2087,13 +1315,23 @@ async function buildAllConfigs(opts: {
     let generatedFiles = 0;
     let generated: ReturnType<typeof generateMakefiles> | undefined;
     try {
-      cpConfig = Cproject.loadConfigAt(root, i, { repairProject: false });
-      const selected = selectProjectToolchain(install, cpConfig);
-      if (!selected) throw new Error(`no usable RISC-V toolchain for rvGcc ${cpConfig.rvGccVersion || '(default)'}`);
-      tc = selected;
+      // R17-P3-23: re-locate each configuration by name against the live .cproject
+      // rather than blindly indexing by pre-loop `i`, in case configurations were
+      // reordered, renamed, or deleted while earlier builds ran.
+      const curNames = Cproject.load(root, { repairProject: false }).configurationNames;
+      const liveIdx = curNames[i] === name ? i : curNames.indexOf(name);
+      if (liveIdx < 0) {
+        throw new Error(`configuration no longer exists in .cproject (removed or renamed during multi-config build)`);
+      }
+      cpConfig = Cproject.loadConfigAt(root, liveIdx, { repairProject: false });
+      if (cpConfig.configName !== name) {
+        throw new Error(`configuration index ${liveIdx} resolved to [${cpConfig.configName}] instead of [${name}]`);
+      }
+      tc = requireBuildToolchain(install, cpConfig, name);
       generated = generateMakefiles(cpConfig, tc, { analysis });
       generatedFiles = generated.files.length;
     } catch (e) {
+      if (e instanceof ToolError) throw e;
       throw new ToolError(`configuration [${name}]: ${e instanceof Error ? e.message : String(e)}`);
     }
     const buildDir = containedJoin(root, cpConfig.configName);
@@ -2103,6 +1341,9 @@ async function buildAllConfigs(opts: {
     const run = await runProcess(makeExe, [`-j${jobs}`, 'all'], buildDir, [path.join(tc.dir, 'bin'), install.makeBin], timeoutSec * 1000, 192 * 1024);
     recordBuildOutputs(root, buildDir, candidateOutputs, preBuildSnap);
     const ok = run.exitCode === 0 && !run.timedOut;
+    const mem = ok
+      ? await measureBuildMemoryUsageAsync({ cp: cpConfig, sizeExe: tc.size, buildOutputText: run.output })
+      : undefined;
     configs.push({
       config: name,
       phase: 'build',
@@ -2112,6 +1353,7 @@ async function buildAllConfigs(opts: {
       toolchain: tc.name,
       generatedMakefiles: generatedFiles,
       ...(ok ? { products: productsFor(cpConfig, buildDir) } : {}),
+      ...(mem ? { memoryUsage: mem, memorySummary: formatMemorySummary(mem) } : {}),
       outputTail: run.tail.length > tailCap ? '…' + run.tail.slice(-tailCap) : run.tail,
     });
     if (!ok) {
@@ -2130,77 +1372,6 @@ async function buildAllConfigs(opts: {
 }
 
 // ------------------------------------------------- config-write helpers --
-
-/** the enumerated id MRS stores for the optimization level choice — the tool
- *  takes the MRS last-segment spellings and composes this prefix on write,
- *  exactly the composition the extension's Apply posts (configView enumBase) */
-const OPT_LEVEL_ID = 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.optimization.level.';
-const OPT_LEVELS = ['size', 'none', 'optimize', 'more', 'most', 'fast', 'debug', 'z'] as const;
-
-/** field class → per-language option suffix (suffixIndex key, i.e. WITHOUT
- *  the ilg.gnumcueclipse…option. base). c/cpp twins are written together by
- *  default; the assembler include paths have no twin. */
-const CONFIG_FIELD_SUFFIXES: Record<string, { c?: string; cpp?: string; asm?: string; paths: boolean }> = {
-  includePaths: { c: 'c.compiler.include.paths', cpp: 'cpp.compiler.include.paths', asm: 'assembler.include.paths', paths: true },
-  defines: { c: 'c.compiler.defs', cpp: 'cpp.compiler.defs', paths: false },
-  linkerScript: { c: 'c.linker.scriptfile', cpp: 'cpp.linker.scriptfile', paths: true },
-};
-
-/** 0.3.8: the second batch of writable property-page fields — bools, enums,
- *  linker lists and the build identity. Enum choice tables are the EXACT
- *  configView FIELDS entries (options arrays) so what the tool accepts is
- *  what the property page offers. */
-const ENUM_OPTION_BASE = 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.';
-const DEBUG_LEVELS = ['default', 'none', 'minimal', 'max'] as const;
-// the dialects list NO 'default' choice that can be written: configView maps
-// 'default' to a value-clear, and clearing an enumerated value attribute is a
-// PROTECTED no-op (the MRS reader crashes on a missing one, cproject P1
-// guard) — so the tool accepts the real stored choices only
-const C_STD_LEVELS = ['gnu99', 'c99', 'gnu11', 'c11', 'gnu17', 'c17', 'gnu90', 'iso9899.1994090', 'c2x', 'gnu2x', 'ansi'] as const;
-const CPP_STD_LEVELS = [
-  'ansi',
-  'gnucpp98',
-  'cpp0x',
-  'cpp11',
-  'gnucpp0x',
-  'gnucpp11',
-  'cpp1y',
-  'cpp14',
-  'gnucpp1y',
-  'gnucpp14',
-  'cpp1z',
-  'cpp17',
-  'gnucpp1z',
-  'gnucpp17',
-  'cpp2a',
-  'gnucpp2a',
-] as const;
-
-type ExtraFieldSpec =
-  | { kind: 'bool'; global?: string; c?: string; cpp?: string; defaults?: Record<string, boolean> }
-  | { kind: 'enum'; suffix: string; enumBase: string; options: readonly string[]; onlyLanguage?: 'c' | 'cpp' }
-  | { kind: 'list'; c: string; cpp: string; paths: boolean }
-  | { kind: 'identity'; id: 'artifactName' | 'outputPrefix' };
-
-const EXTRA_OPTION_FIELDS: Record<string, ExtraFieldSpec> = {
-  warningsAll: { kind: 'bool', global: 'warnings.allwarn' },
-  warningsExtra: { kind: 'bool', global: 'warnings.extrawarn' },
-  // c.linker.gcsections defaults ON when the option is absent (MRS2's C
-  // linker model, mirrored in flags.ts) — before/after must report that
-  // default, or a false write would claim an already-off option
-  gcSections: { kind: 'bool', c: 'c.linker.gcsections', cpp: 'cpp.linker.gcsections', defaults: { 'c.linker.gcsections': true } },
-  functionSections: { kind: 'bool', global: 'optimization.functionsections' },
-  dataSections: { kind: 'bool', global: 'optimization.datasections' },
-  lto: { kind: 'bool', global: 'optimization.lto' },
-  debugInfoLevel: { kind: 'enum', suffix: 'debugging.level', enumBase: ENUM_OPTION_BASE + 'debugging.level.', options: DEBUG_LEVELS },
-  cDialect: { kind: 'enum', suffix: 'c.compiler.std', enumBase: ENUM_OPTION_BASE + 'c.compiler.std.', options: C_STD_LEVELS, onlyLanguage: 'c' },
-  cppDialect: { kind: 'enum', suffix: 'cpp.compiler.std', enumBase: ENUM_OPTION_BASE + 'cpp.compiler.std.', options: CPP_STD_LEVELS, onlyLanguage: 'cpp' },
-  userObjects: { kind: 'list', c: 'c.linker.otherobjs', cpp: 'cpp.linker.otherobjs', paths: false },
-  linkedLibs: { kind: 'list', c: 'c.linker.libs', cpp: 'cpp.linker.libs', paths: false },
-  libSearchPaths: { kind: 'list', c: 'c.linker.paths', cpp: 'cpp.linker.paths', paths: true },
-  artifactName: { kind: 'identity', id: 'artifactName' },
-  outputPrefix: { kind: 'identity', id: 'outputPrefix' },
-};
 
 /**
  * MRS storage spelling for path-ish list entries: a path inside the project
@@ -2359,13 +1530,13 @@ async function bestEffortPowerOn(opts: {
   logBase: string;
   target?: McpResolvedLink;
 }): Promise<boolean> {
-  if (serverShuttingDown) return false;
+  if (isServerShuttingDown()) return false;
   if (opts.target?.useNativeDll && opts.target.linkIndex !== undefined && opts.install) {
     const res = await runWlinkPower(opts.install, {
       voltage: opts.voltage,
       state: 'on',
       linkIndex: opts.target.linkIndex,
-      expectedDeviceName: opts.target.device?.deviceName,
+      expectedDeviceName: opts.target.device?.deviceName ?? opts.target.guardDeviceName,
       wchLinkDll: resolveWchLinkDll(opts.install) ?? undefined,
     });
     return res.ok;
@@ -2464,15 +1635,27 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
           'no valid MRS install found — pass mrsInstallPath, set MRVC_MRS_INSTALL_PATH, or install MRS at a conventional location (C:/D:\\MounRiver\\MounRiver_Studio2|3)',
       };
     }
+    // R20-nit-10: report disk-installed toolchains using the exact same filter
+    // as `requireBuildToolchain` so classic `status:2` pre-listed uninstalled
+    // entries do not contradict build gating; surface absent ones separately.
+    const tcPart = partitionInstalledToolchains(install);
     return {
       ok: true,
       label: install.label,
       generation: install.flavor,
+      ...(install.mrsVersion ? { version: install.mrsVersion } : {}),
+      ...(install.layout ? { layout: install.layout } : {}),
       root: install.root,
+      ...(install.ideRoot && install.ideRoot !== install.root ? { ideRoot: install.ideRoot } : {}),
+      resourcesDir: install.resourcesDir,
+      ...(install.appResourcesDir && install.appResourcesDir !== install.resourcesDir
+        ? { appResourcesDir: install.appResourcesDir }
+        : {}),
       components: install.components,
       makeBin: install.makeBin || '(system PATH)',
       openocdExe: install.openocdExe,
-      toolchains: install.toolchains.map((t) => t.name),
+      toolchains: tcPart.installed.map((t) => t.name),
+      ...(tcPart.missing.length ? { missingToolchains: tcPart.missing.map((t) => t.name) } : {}),
     };
   },
 
@@ -2650,6 +1833,10 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
         note: 'MCP build log is returned here only; it is not written to the extension build record',
       };
     }
+    // Check requested toolchain BEFORE any rebuild clean so a missing
+    // toolchain never wipes existing outputs it then refuses to regenerate
+    // (parity with extension Rebuild / rebuildOne).
+    const tc = requireBuildToolchain(install, cp, cp.configName);
     let cleanRun: Awaited<ReturnType<typeof runProcess>> | undefined;
     if (target === 'rebuild' && hasMakefile) {
       cleanRun = await runClean();
@@ -2669,7 +1856,6 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
         };
       }
     }
-    const tc = requireToolchain(install, cp);
     const makeExe = requireMake(install);
     const gen = generateMakefiles(cp, tc, { analysis });
     // reuse the generation scan (round16 perf P1)
@@ -2697,6 +1883,13 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       note: 'MCP build log is returned here only; it is not written to the extension build record',
     };
     result['products'] = productsFor(cp, cwd);
+    if (buildRun.exitCode === 0 && !buildRun.timedOut) {
+      const mem = await measureBuildMemoryUsageAsync({ cp, sizeExe: tc.size, buildOutputText: buildRun.output });
+      if (mem) {
+        result['memoryUsage'] = mem;
+        result['memorySummary'] = formatMemorySummary(mem);
+      }
+    }
     return result;
   },
 
@@ -2732,7 +1925,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     const install = resolveInstall(typeof args['mrsInstallPath'] === 'string' ? String(args['mrsInstallPath']) : undefined);
     if (!install) throw new ToolError('no valid MRS install found (see mrvc_get_install_info)');
     requireLinkedTargets(root); // stale links must not silently shrink the source set
-    const tc = requireToolchain(install, cp);
+    const tc = requireBuildToolchain(install, cp, cp.configName);
     const makeExe = requireMake(install);
     const buildDir = containedJoin(root, cp.configName);
     const gen = generateMakefiles(cp, tc, {});
@@ -3572,33 +2765,75 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       // the summary is best-effort: a project that cannot even name its
       // firmware still gets the plain gate refusal. Include target deviceId
       // hint when multi-link applies (0.4.1 P2-2 / R7-P2-3).
+      const explicitRaw = typeof args['deviceId'] === 'string' && args['deviceId'].trim() ? normalizeDeviceId(args['deviceId']) : '';
+      const explicitMulti = Boolean(explicitRaw) || args['multiDevice'] === true;
       let plan: Record<string, unknown> | undefined;
       let previewMultiEnabled = true;
+      let previewInstall: MrsInstall | undefined;
       try {
         const previewInputs = flashPlanInputs(args, root, cp);
+        previewInstall = previewInputs.install;
         previewMultiEnabled = isMultiLinkEffective(true, previewInputs.install).enabled;
+        // R16-P3-2: standalone toolchain + explicit deviceId/multiDevice:true
+        // cannot succeed even with force:true — return structured requires-ide
+        // immediately instead of asking the user to confirm a doomed force.
+        if (explicitMulti && !previewMultiEnabled) {
+          throw new ToolError(
+            'multi-WCH-Link support requires a full MounRiver Studio IDE installation (standalone toolchain packages only support default single-link mode)',
+            { reason: 'requires-ide', installKind: previewInputs.install.kind }
+          );
+        }
         let hintDeviceId: string | undefined;
         if (args['multiDevice'] !== false && previewMultiEnabled) {
-          const explicit = typeof args['deviceId'] === 'string' && args['deviceId'].trim() ? normalizeDeviceId(args['deviceId']) : '';
           const legacyOnly =
-            !explicit && args['multiDevice'] !== true && routingReceiptCtx?.linkMode === 'legacy' && !routingReceiptCtx.deviceId;
+            !explicitRaw && args['multiDevice'] !== true && routingReceiptCtx?.linkMode === 'legacy' && !routingReceiptCtx.deviceId;
           if (!legacyOnly) {
             const bound = readWchLinkBinding(root)?.deviceId;
-            hintDeviceId = explicit || bound || routingReceiptCtx?.deviceId || undefined;
+            hintDeviceId = explicitRaw || bound || routingReceiptCtx?.deviceId || undefined;
           }
         }
         plan = describeFlashPlanInputs(previewInputs, hintDeviceId);
-      } catch {
+      } catch (e) {
+        if (e instanceof ToolError && (e.extra as { reason?: string } | undefined)?.reason === 'requires-ide') {
+          throw e;
+        }
         plan = undefined;
       }
-      // R14-P3-4 / R15-P3-7: a multiDevice:false OR standalone-toolchain call
-      // on a project whose same-machine receipt is bound to a deviceId will
-      // preserve that receipt when forced — never promise silent later calls.
+      // R14-P3-4 / R15-P3-7 / R16-P3-1: align early refusal force wording with
+      // resolveReceiptPolicy so we never promise "records the receipt" when a
+      // forced call will actually preserve the existing deviceId-bound receipt.
       const legacyFlag = args['multiDevice'] === false;
-      const preservesOnEarlyForce = Boolean((legacyFlag || !previewMultiEnabled) && routingReceiptCtx?.hasPlan && routingReceiptCtx.deviceId);
+      const earlyExistingReceipt = Boolean(routingReceiptCtx?.hasPlan && routingReceiptCtx.deviceId);
+      let preservesOnEarlyForce = Boolean((legacyFlag || !previewMultiEnabled) && earlyExistingReceipt);
+      let earlyPreserveMode: 'legacy' | 'standalone' | 'non-bound-multi' = legacyFlag ? 'legacy' : 'standalone';
+      if (!preservesOnEarlyForce && !legacyFlag && previewMultiEnabled && explicitRaw && previewInstall) {
+        const projectBinding = readWchLinkBinding(root);
+        const boundId = projectBinding?.deviceId || (routingReceiptCtx?.hasPlan ? routingReceiptCtx.deviceId : undefined);
+        if (boundId && boundId.toUpperCase() !== explicitRaw.toUpperCase()) {
+          const signal = currentCall.getStore();
+          if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+          try {
+            const enumRes = await enumerateWchLinks(previewInstall, process.platform, signal);
+            // R18-P3-10: do not swallow cancellation inside the early refusal probe
+            if (signal?.aborted || enumRes.error === 'operation cancelled') throw new ToolError(CANCELLED_MESSAGE);
+            const matchedDev = enumRes.devices.find((d) => matchesDeviceId(d, explicitRaw));
+            if (
+              enumRes.devices.length >= 2 &&
+              !samePhysicalDeviceId(boundId, matchedDev, matchedDev?.deviceId ?? explicitRaw, projectBinding)
+            ) {
+              preservesOnEarlyForce = true;
+              earlyPreserveMode = 'non-bound-multi';
+            }
+          } catch (e) {
+            if (e instanceof ToolError) throw e;
+            // best-effort count check
+          }
+        }
+      }
       throw unverifiedFlashError(gate.message, gate.reason, plan, 'mrvc_flash', {
         forcePreservesBoundReceipt: preservesOnEarlyForce,
-        ...(preservesOnEarlyForce ? { forcePreserveMode: legacyFlag ? 'legacy' : 'standalone' } : {}),
+        ...(preservesOnEarlyForce ? { forcePreserveMode: earlyPreserveMode } : {}),
+        hasExistingReceipt: earlyExistingReceipt,
       });
     }
     const inputs = flashPlanInputs(args, root, cp);
@@ -3756,20 +2991,144 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
         unverified,
         describeFlashPlanInputs(inputs, legacyRequested || !target.multi ? undefined : target.deviceId),
         'mrvc_flash',
-        { forcePreservesBoundReceipt: forcePreserves, ...(forcePreserves ? { forcePreserveMode } : {}) }
+        {
+          forcePreservesBoundReceipt: forcePreserves,
+          ...(forcePreserves ? { forcePreserveMode } : {}),
+          hasExistingReceipt: existingBoundReceipt,
+        }
       );
     }
     const execOutcome = await withMcpDeviceLock('mrvc_flash', target, root, async () => {
       const signal = currentCall.getStore();
       if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
-      if (target.useNativeDll && target.linkIndex !== undefined) {
-        const db = scanChipDb(chipDbRoot(inputs.install.resourcesDir));
+      let liveUseNativeDll = target.useNativeDll;
+      let liveLinkIndex = target.linkIndex;
+      let slot0PreTouchedBus = false;
+      // R3-P3-3 / R21-P3-14: Windows slot-0 live CH375GetDeviceName verification
+      // (both multi-device targets and default legacy single-probe targets with
+      // `guardDeviceName`). Fails closed on hotplug disappearance, and promotes
+      // to native DLL if the probe drifted from slot 0 to slot >= 1 after enumeration.
+      const expectedDevName = target.device?.deviceName ?? target.guardDeviceName;
+      if (!liveUseNativeDll && process.platform === 'win32' && expectedDevName) {
+        const pre = await runWlinkPreflight(inputs.install, {
+          linkIndex: liveLinkIndex ?? 0,
+          queryChipId: false,
+          expectedDeviceName: expectedDevName,
+          wchLinkDll: resolveWchLinkDll(inputs.install) ?? undefined,
+          signal,
+        });
+        if (signal?.aborted || pre.cancelled) throw new ToolError(CANCELLED_MESSAGE);
+        slot0PreTouchedBus = Boolean(pre.touchedBus);
+        const slotGuard = evaluatePreflightSlotGuard({
+          platform: process.platform,
+          expectedDeviceName: expectedDevName,
+          slotStatus: pre.slotStatus,
+          matchedIndex: pre.matchedIndex,
+          firmwareError: pre.firmware.error,
+          preflightUnavailable: pre.preflightUnavailable,
+          useNativeDll: false,
+          operation: 'download',
+        });
+        if (!slotGuard.ok) {
+          throw new ToolError(slotGuard.reason, { reason: 'wchlink-slot-mismatch' });
+        }
+        if (typeof slotGuard.matchedIndex === 'number') {
+          liveLinkIndex = slotGuard.matchedIndex;
+          if (slotGuard.matchedIndex >= 1) liveUseNativeDll = true;
+        }
+      }
+      if (liveUseNativeDll && liveLinkIndex !== undefined) {
+        const db = scanChipDb(chipDbRoot(inputs.install));
         const control = db.available ? chipForTemplate(db, inputs.tpl.values) : undefined;
-        const chipId = control && control.id > 0 ? control.id : 0;
+        let chipId = control && control.id > 0 ? control.id : 0;
+        let preDiagnostic: string | undefined;
+        let preFailed = false;
+        let preTouchedBus = slot0PreTouchedBus;
+        // R17-P3-2 / R17-P3-6 / R18-P3-4 / R18-P3-11 / R19-P3-4 / R19-P3-11 / R19-nit-5:
+        // prefer live hardware `GetLinkedMCUID` BEFORE `.template` Target Path hints
+        // or heuristic source-file prefix inference; only fall back to `.template`
+        // hints when preflight prerequisites are unavailable, and fail closed when
+        // preflight ran without returning a valid known chip family id.
+        if (chipId <= 0 && db.available) {
+          if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+          try {
+            const pre = await runWlinkPreflight(inputs.install, {
+              linkIndex: liveLinkIndex,
+              queryChipId: true,
+              expectedDeviceName: expectedDevName,
+              wchLinkDll: resolveWchLinkDll(inputs.install) ?? undefined,
+              signal,
+            });
+            if (signal?.aborted || pre.cancelled) throw new ToolError(CANCELLED_MESSAGE);
+            preTouchedBus = preTouchedBus || Boolean(pre.touchedBus);
+            if (pre.slotStatus === 'missing') {
+              throw new ToolError(
+                pre.firmware.error ?? 'target WCH-Link no longer present at expected device path (hotplug mismatch)'
+              );
+            }
+            if (pre.initState === 'ok') {
+              if (typeof pre.mcuId === 'number' && pre.mcuId > 0) {
+                if (db.series.some((s) => s.id === pre.mcuId)) {
+                  chipId = pre.mcuId;
+                } else if (pre.mcuId >= 10000) {
+                  preFailed = true;
+                  preDiagnostic = describeMrsFuncError(pre.mcuId);
+                } else {
+                  preFailed = true;
+                  preDiagnostic = `connected MCU family id ${pre.mcuId} is not present in the MRS chip database`;
+                }
+              } else {
+                preFailed = true;
+                preDiagnostic =
+                  'target MCU family could not be identified by WCH-Link (check target power and SWD/SDI connection)';
+              }
+            } else if (pre.preflightUnavailable) {
+              try {
+                chipId = inferChipIdFromSources(db, [], inputs.tpl.values);
+              } catch {
+                // best-effort template hint inference on partial install
+              }
+              if (chipId <= 0) {
+                preFailed = true;
+                preDiagnostic = pre.firmware.error ?? 'WCH-Link preflight is unavailable while querying connected MCU family';
+              }
+            } else if (pre.slotStatus === 'lookup-error') {
+              preFailed = true;
+              preDiagnostic = pre.firmware.error ?? 'could not verify target WCH-Link device path in CH375 slots (lookup error)';
+            } else if (pre.firmware.state === 'no-link') {
+              preFailed = true;
+              preDiagnostic = 'no WCH-Link probe responded on the target slot while querying connected MCU family';
+            } else if (pre.firmware.state === 'upgrade-needed') {
+              preFailed = true;
+              preDiagnostic = `WCH-Link firmware upgrade is required before querying target MCU family (${pre.firmware.error ?? 'outdated firmware'})`;
+            } else {
+              preFailed = true;
+              preDiagnostic = pre.firmware.error ?? 'WCH-Link preflight failed while querying connected MCU family';
+            }
+          } catch (e) {
+            if (e instanceof ToolError) throw e;
+            preFailed = true;
+            preDiagnostic = e instanceof Error ? e.message : String(e);
+          }
+          if (chipId <= 0 && !preFailed) {
+            try {
+              const srcPaths = [...scanSources(cp).values()].flat().map((f) => f.fullpath);
+              chipId = inferChipIdFromSources(db, srcPaths, inputs.tpl.values);
+            } catch {
+              // best-effort source prefix inference for .template-less EVT projects
+            }
+          }
+        }
         if (chipId <= 0) {
           throw new ToolError(
-            `cannot flash via native WCH-Link DLL (index ${target.linkIndex}): target chip in .template is not recognized in the MRS chip database`
+            preDiagnostic
+              ? `cannot flash via native WCH-Link DLL (index ${liveLinkIndex}): ${preDiagnostic}`
+              : `cannot flash via native WCH-Link DLL (index ${liveLinkIndex}): target chip in .template is not recognized in the MRS chip database`
           );
+        }
+        if (preTouchedBus) {
+          await new Promise((r) => setTimeout(r, 100));
+          if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
         }
         const clk = Number((inputs.tpl.values['CLKSpeed'] ?? '1').trim());
         const clkSpeed = clk === 2 || clk === 3 ? clk : 1;
@@ -3790,8 +3149,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
           reset: inputs.reset,
           sdiPrint: false,
           flashType: inputs.tpl.values['Flash Type'],
-          linkIndex: target.linkIndex,
-          expectedDeviceName: target.device?.deviceName,
+          linkIndex: liveLinkIndex,
+          expectedDeviceName: expectedDevName,
           wchLinkDll: resolveWchLinkDll(inputs.install) ?? undefined,
           signal,
         });
@@ -3803,7 +3162,12 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
           tail: nativeRes.ok ? 'McuCompilerDll flash succeeded' : (nativeRes.error ?? `native flash failed (code ${nativeRes.code ?? '?'})`),
           truncated: false,
           transport: 'native-dll' as const,
+          linkIndex: liveLinkIndex,
         };
+      }
+      if (slot0PreTouchedBus) {
+        await new Promise((r) => setTimeout(r, 100));
+        if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
       }
       const scriptTag = target.multi ? freshFlashScriptTag() : undefined;
       const taggedScriptPath = scriptTag ? path.join(inputs.buildDir, `mrvc_flash.${scriptTag}.cfg`) : undefined;
@@ -3817,6 +3181,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
           tail: run.tail,
           truncated: run.truncated,
           transport: 'openocd' as const,
+          linkIndex: liveLinkIndex,
         };
       } finally {
         if (taggedScriptPath) cleanupFlashScript(taggedScriptPath);
@@ -3836,7 +3201,12 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     };
     if (target.multi) {
       result['deviceId'] = target.deviceId;
-      result['linkIndex'] = target.linkIndex;
+      result['linkIndex'] = execOutcome.linkIndex ?? target.linkIndex;
+      result['transport'] = execOutcome.transport;
+    } else if (execOutcome.transport === 'native-dll' || execOutcome.linkIndex !== target.linkIndex) {
+      // R22-nit-10: surface structured transport & live slot index when the
+      // Windows slot-0 guard promoted a legacy target to native DLL.
+      result['linkIndex'] = execOutcome.linkIndex;
       result['transport'] = execOutcome.transport;
     }
     if (inputs.fw.note) result['note'] = inputs.fw.note;
@@ -3895,8 +3265,8 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
         const preservedMsg =
           legacyRequested || !target.multi
             ? 'existing deviceId-bound receipt was preserved — legacy forced flash did not downgrade it'
-            : projectBinding
-              ? 'existing project binding receipt was preserved — forced flash to a non-bound probe while multiple probes are attached did not overwrite it'
+            : projectBinding && !existingBoundReceipt
+              ? 'existing project binding was preserved — forced flash to a non-bound probe while multiple probes are attached did not write a receipt for the foreign probe'
               : 'existing deviceId-bound receipt was preserved — forced flash to a non-bound probe while multiple probes are attached did not overwrite it';
         result['note'] = result['note'] ? `${String(result['note'])} ${preservedMsg}` : preservedMsg;
       } else if (succeeded && receiptDecision.write && !written) {
@@ -3941,10 +3311,9 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     const gate = checkFlashAck(root);
     const batchBinding = readWchLinkBinding(root);
     const batchRoutingReceiptCtx = readRoutingFlashReceiptCtx(root);
+    const batchHasExistingReceipt = Boolean(batchRoutingReceiptCtx?.hasPlan && batchRoutingReceiptCtx.deviceId);
     const batchReceiptBoundDeviceId =
-      !batchBinding && batchRoutingReceiptCtx?.hasPlan && batchRoutingReceiptCtx.deviceId
-        ? batchRoutingReceiptCtx.deviceId
-        : undefined;
+      !batchBinding && batchHasExistingReceipt ? (batchRoutingReceiptCtx?.deviceId ?? undefined) : undefined;
     const batchHasBoundTarget = Boolean(batchBinding || batchReceiptBoundDeviceId);
     if (!gate.ok && !forced) {
       let plan: Record<string, unknown> | undefined;
@@ -3957,6 +3326,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       throw unverifiedFlashError(gate.message, gate.reason, plan, 'mrvc_flash_all_wchlinks', {
         forcePreservesBoundReceipt: batchHasBoundTarget,
         ...(batchHasBoundTarget ? { forcePreserveMode: 'batch-bound' as const } : {}),
+        hasExistingReceipt: batchHasExistingReceipt,
       });
     }
     const inputs = flashPlanInputs(args, root, cp);
@@ -4036,6 +3406,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       throw unverifiedFlashError(refusal, unverified, describeFlashPlanInputs(inputs), 'mrvc_flash_all_wchlinks', {
         forcePreservesBoundReceipt: batchHasBoundTarget,
         ...(batchHasBoundTarget ? { forcePreserveMode: 'batch-bound' as const } : {}),
+        hasExistingReceipt: batchHasExistingReceipt,
       });
     }
     const signal = currentCall.getStore();
@@ -4074,24 +3445,42 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     // and OpenOCD target-chip family guard (0.4.1 R2-P3-1).
     let batchChipDb: ChipDb | undefined;
     const getBatchChipDb = (): ChipDb => {
-      if (!batchChipDb) batchChipDb = scanChipDb(chipDbRoot(inputs.install.resourcesDir));
+      if (!batchChipDb) batchChipDb = scanChipDb(chipDbRoot(inputs.install));
       return batchChipDb;
     };
-    // Resolve native DLL parameters once if any connected Windows probe uses index >= 1.
-    let nativeChipId = 0;
+    // R20-P3-13: lazily resolve native DLL template parameters whenever ANY
+    // device enters the native DLL branch — including a single slot-0 probe
+    // that drifted to slot >= 1 during preflight (do NOT gate on initial index).
+    let nativeParamsReady = false;
+    let templateChipId = 0;
     let nativeClkSpeed = 1;
     let nativeDbgMode = 0;
     let nativeAddrNum = 0;
-    if (isWin && devices.some((d) => d.index >= 1)) {
+    const ensureNativeParams = (): void => {
+      if (nativeParamsReady) return;
+      nativeParamsReady = true;
       const db = getBatchChipDb();
       const control = db.available ? chipForTemplate(db, inputs.tpl.values) : undefined;
-      nativeChipId = control && control.id > 0 ? control.id : 0;
+      templateChipId = control && control.id > 0 ? control.id : 0;
       const clk = Number((inputs.tpl.values['CLKSpeed'] ?? '1').trim());
       nativeClkSpeed = clk === 2 || clk === 3 ? clk : 1;
       nativeDbgMode = (inputs.tpl.values['DebugInterfaceMode'] ?? '0').trim() === '1' ? 1 : 0;
       const parsedAddr = /^0x/i.test(inputs.address) ? parseInt(inputs.address.slice(2), 16) : parseInt(inputs.address, 10);
       nativeAddrNum = Number.isFinite(parsedAddr) ? parsedAddr : 0;
-    }
+    };
+    let inferredSourceChipId: number | undefined;
+    const getInferredSourceChipId = (): number => {
+      if (inferredSourceChipId !== undefined) return inferredSourceChipId;
+      const db = getBatchChipDb();
+      if (!db.available) return (inferredSourceChipId = 0);
+      try {
+        const srcPaths = [...scanSources(cp).values()].flat().map((f) => f.fullpath);
+        inferredSourceChipId = inferChipIdFromSources(db, srcPaths, inputs.tpl.values);
+      } catch {
+        inferredSourceChipId = 0;
+      }
+      return inferredSourceChipId;
+    };
     const results: Array<Record<string, unknown>> = [];
     const succeededIds = new Set<string>();
     let succeeded = 0;
@@ -4139,20 +3528,234 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
           });
           continue;
         }
-        if (isWin && dev.index >= 1) {
-          if (nativeChipId <= 0) {
+        let devUseNativeDll = isWin && dev.index >= 1;
+        let devLiveIndex = dev.index;
+        let slot0PreTouchedBus = false;
+        let slot0PreChipId = 0;
+        let winSlot0Checked = false;
+        // R3-P3-3: Windows slot-0 combined CH375GetDeviceName slot verification +
+        // target chip mismatch guard (symmetry with extension flash.ts).
+        if (isWin && !devUseNativeDll && dev.deviceName) {
+          winSlot0Checked = true;
+          const db = getBatchChipDb();
+          const wantChipQuery = Boolean(db.available && fs.existsSync(wchlinkFirmwareCfgPath(inputs.install)));
+          const pre = await runWlinkPreflight(inputs.install, {
+            linkIndex: devLiveIndex,
+            queryChipId: wantChipQuery,
+            expectedDeviceName: dev.deviceName,
+            wchLinkDll: resolveWchLinkDll(inputs.install) ?? undefined,
+            signal,
+          });
+          if (signal?.aborted || pre.cancelled) {
+            cancelled = true;
+            skipped++;
+            results.push({
+              ...baseEntry,
+              status: 'skipped',
+              ok: false,
+              transport: 'openocd',
+              error: CANCELLED_MESSAGE,
+            });
+            continue;
+          }
+          slot0PreTouchedBus = Boolean(pre.touchedBus);
+          const slotGuard = evaluatePreflightSlotGuard({
+            platform: process.platform,
+            expectedDeviceName: dev.deviceName,
+            slotStatus: pre.slotStatus,
+            matchedIndex: pre.matchedIndex,
+            firmwareError: pre.firmware.error,
+            preflightUnavailable: pre.preflightUnavailable,
+            useNativeDll: false,
+          });
+          if (!slotGuard.ok) {
             failed++;
             results.push({
               ...baseEntry,
               status: 'failed',
               ok: false,
-              transport: 'native-dll',
-              error: `cannot flash via native WCH-Link DLL (index ${dev.index}): target chip in .template is not recognized in the MRS chip database`,
+              transport: 'openocd',
+              error: slotGuard.reason,
             });
             continue;
           }
+          if (typeof slotGuard.matchedIndex === 'number') {
+            devLiveIndex = slotGuard.matchedIndex;
+            if (slotGuard.matchedIndex >= 1) devUseNativeDll = true;
+          }
+          if (wantChipQuery && pre.initState === 'ok') {
+            const mismatch = await guardLinkedChip(db, inputs.tpl.values, async () => ({
+              result: pre.mcuId,
+              initState: pre.initState,
+            }));
+            if (mismatch) {
+              failed++;
+              results.push({
+                ...baseEntry,
+                linkIndex: devLiveIndex,
+                status: 'failed',
+                ok: false,
+                transport: devUseNativeDll ? 'native-dll' : 'openocd',
+                error: `target chip mismatch: connected chip is ${mismatch.connected}, expected ${mismatch.expected}`,
+              });
+              continue;
+            }
+            if (typeof pre.mcuId === 'number' && pre.mcuId > 0 && db.series.some((s) => s.id === pre.mcuId)) {
+              slot0PreChipId = pre.mcuId;
+            }
+          }
+        }
+        if (devUseNativeDll) {
+          ensureNativeParams();
+          let devChipId = templateChipId > 0 ? templateChipId : slot0PreChipId;
+          let preDiagnostic: string | undefined;
+          let preFailed = false;
+          let preTouchedBus = slot0PreTouchedBus;
+          // R17-P3-2 / R17-P3-6 / R18-P3-4 / R18-P3-11 / R19-P3-4 / R19-P3-11 / R19-nit-5:
+          // prefer live hardware `GetLinkedMCUID` BEFORE `.template` hints or
+          // source prefix inference; fail closed when preflight fails or omits
+          // a known MCU id, and abort on cancellation immediately.
+          if (devChipId <= 0) {
+            if (signal?.aborted) {
+              cancelled = true;
+              cancelledCount++;
+              results.push({
+                ...baseEntry,
+                linkIndex: devLiveIndex,
+                status: 'cancelled',
+                ok: false,
+                transport: 'native-dll',
+                error: CANCELLED_MESSAGE,
+              });
+              continue;
+            }
+            const db = getBatchChipDb();
+            if (db.available) {
+              let slotMissingError: string | undefined;
+              let preAborted = false;
+              try {
+                const pre = await runWlinkPreflight(inputs.install, {
+                  linkIndex: devLiveIndex,
+                  queryChipId: true,
+                  expectedDeviceName: dev.deviceName,
+                  wchLinkDll: resolveWchLinkDll(inputs.install) ?? undefined,
+                  signal,
+                });
+                if (signal?.aborted || pre.cancelled) {
+                  preAborted = true;
+                } else {
+                  preTouchedBus = preTouchedBus || Boolean(pre.touchedBus);
+                  if (pre.slotStatus === 'missing') {
+                    slotMissingError =
+                      pre.firmware.error ?? 'target WCH-Link no longer present at expected device path (hotplug mismatch)';
+                  } else if (pre.initState === 'ok') {
+                    if (typeof pre.mcuId === 'number' && pre.mcuId > 0) {
+                      if (db.series.some((s) => s.id === pre.mcuId)) {
+                        devChipId = pre.mcuId;
+                      } else if (pre.mcuId >= 10000) {
+                        preFailed = true;
+                        preDiagnostic = describeMrsFuncError(pre.mcuId);
+                      } else {
+                        preFailed = true;
+                        preDiagnostic = `connected MCU family id ${pre.mcuId} is not present in the MRS chip database`;
+                      }
+                    } else {
+                      preFailed = true;
+                      preDiagnostic =
+                        'target MCU family could not be identified by WCH-Link (check target power and SWD/SDI connection)';
+                    }
+                  } else if (pre.preflightUnavailable) {
+                    try {
+                      devChipId = inferChipIdFromSources(db, [], inputs.tpl.values);
+                    } catch {
+                      // best-effort template hint inference on partial install
+                    }
+                    if (devChipId <= 0) {
+                      preFailed = true;
+                      preDiagnostic =
+                        pre.firmware.error ?? 'WCH-Link preflight is unavailable while querying connected MCU family';
+                    }
+                  } else if (pre.slotStatus === 'lookup-error') {
+                    preFailed = true;
+                    preDiagnostic =
+                      pre.firmware.error ?? 'could not verify target WCH-Link device path in CH375 slots (lookup error)';
+                  } else if (pre.firmware.state === 'no-link') {
+                    preFailed = true;
+                    preDiagnostic = 'no WCH-Link probe responded on the target slot while querying connected MCU family';
+                  } else if (pre.firmware.state === 'upgrade-needed') {
+                    preFailed = true;
+                    preDiagnostic = `WCH-Link firmware upgrade is required before querying target MCU family (${pre.firmware.error ?? 'outdated firmware'})`;
+                  } else {
+                    preFailed = true;
+                    preDiagnostic = pre.firmware.error ?? 'WCH-Link preflight failed while querying connected MCU family';
+                  }
+                }
+              } catch (e) {
+                preFailed = true;
+                preDiagnostic = e instanceof Error ? e.message : String(e);
+              }
+              if (preAborted) {
+                cancelled = true;
+                cancelledCount++;
+                results.push({
+                  ...baseEntry,
+                  linkIndex: devLiveIndex,
+                  status: 'cancelled',
+                  ok: false,
+                  transport: 'native-dll',
+                  error: CANCELLED_MESSAGE,
+                });
+                continue;
+              }
+              if (slotMissingError) {
+                failed++;
+                results.push({
+                  ...baseEntry,
+                  linkIndex: devLiveIndex,
+                  status: 'failed',
+                  ok: false,
+                  transport: 'native-dll',
+                  error: slotMissingError,
+                });
+                continue;
+              }
+            }
+            if (devChipId <= 0 && !preFailed) {
+              devChipId = getInferredSourceChipId();
+            }
+          }
+          if (devChipId <= 0) {
+            failed++;
+            results.push({
+              ...baseEntry,
+              linkIndex: devLiveIndex,
+              status: 'failed',
+              ok: false,
+              transport: 'native-dll',
+              error: preDiagnostic
+                ? `cannot flash via native WCH-Link DLL (index ${devLiveIndex}): ${preDiagnostic}`
+                : `cannot flash via native WCH-Link DLL (index ${devLiveIndex}): target chip in .template is not recognized in the MRS chip database`,
+            });
+            continue;
+          }
+          if (preTouchedBus) {
+            await new Promise((r) => setTimeout(r, 100));
+            if (signal?.aborted) {
+              cancelled = true;
+              cancelledCount++;
+              results.push({
+                ...baseEntry,
+                linkIndex: devLiveIndex,
+                status: 'cancelled',
+                ok: false,
+                transport: 'native-dll',
+                error: CANCELLED_MESSAGE,
+              });
+              continue;
+            }
+          }
           const nativeRes = await runWlinkFlash(inputs.install, {
-            chipId: nativeChipId,
+            chipId: devChipId,
             clkSpeed: nativeClkSpeed,
             dbgMode: nativeDbgMode,
             address: nativeAddrNum,
@@ -4163,7 +3766,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
             reset: inputs.reset,
             sdiPrint: false,
             flashType: inputs.tpl.values['Flash Type'],
-            linkIndex: dev.index,
+            linkIndex: devLiveIndex,
             expectedDeviceName: dev.deviceName,
             wchLinkDll: resolveWchLinkDll(inputs.install) ?? undefined,
             signal,
@@ -4173,6 +3776,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
             cancelledCount++;
             results.push({
               ...baseEntry,
+              linkIndex: devLiveIndex,
               status: 'cancelled',
               ok: false,
               transport: 'native-dll',
@@ -4188,6 +3792,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
           }
           results.push({
             ...baseEntry,
+            linkIndex: devLiveIndex,
             status: nativeRes.ok ? 'ok' : 'failed',
             ok: nativeRes.ok,
             exitCode: nativeRes.ok ? 0 : (nativeRes.code ?? 1),
@@ -4200,10 +3805,11 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
         } else {
           // R2-P3-1: because batch flashing exempts `deviceId` and visits every
           // attached probe, run the same target-chip family guard before OpenOCD
-          // that the VS Code batch command runs (Windows index 0 and POSIX sole
-          // probe; skipped on POSIX >=2 where libmcuupdate cannot target by index).
+          // that the VS Code batch command runs (Windows index 0 already ran via
+          // combined preflight above when `deviceName` was present; POSIX sole
+          // probe runs here; skipped on POSIX >=2 where libmcuupdate cannot target by index).
           const skipPosixMultiDll = !isWin && devices.length >= 2;
-          if (!skipPosixMultiDll && fs.existsSync(wchlinkFirmwareCfgPath(inputs.install))) {
+          if (!winSlot0Checked && !skipPosixMultiDll && fs.existsSync(wchlinkFirmwareCfgPath(inputs.install))) {
             const db = getBatchChipDb();
             if (db.available) {
               const mismatch = await guardLinkedChip(db, inputs.tpl.values, async () => {
@@ -4212,7 +3818,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
                     chipId: 0,
                     clkSpeed: 1,
                     dbgMode: 0,
-                    linkIndex: dev.index,
+                    linkIndex: devLiveIndex,
                     signal,
                   });
                   return { result: r.result, initState: r.initState };
@@ -4243,6 +3849,21 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
                 });
                 continue;
               }
+            }
+          }
+          if (slot0PreTouchedBus) {
+            await new Promise((r) => setTimeout(r, 100));
+            if (signal?.aborted) {
+              cancelled = true;
+              skipped++;
+              results.push({
+                ...baseEntry,
+                status: 'skipped',
+                ok: false,
+                transport: 'openocd',
+                error: CANCELLED_MESSAGE,
+              });
+              continue;
             }
           }
           const devTag = freshFlashScriptTag();
@@ -4397,9 +4018,10 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       const written = shouldWriteReceipt && writeFlashAck(root, receiptFp) !== null;
       out['receiptWritten'] = written;
       if (succeeded > 0 && hasBoundTarget && !shouldWriteReceipt) {
-        const preservedMsg = existingBinding
-          ? 'existing project binding receipt was preserved — forced batch flash without the bound probe succeeding did not overwrite it'
-          : 'existing deviceId-bound receipt was preserved — forced batch flash without the bound probe succeeding did not overwrite it';
+        const preservedMsg =
+          existingBinding && !batchHasExistingReceipt
+            ? 'existing project binding was preserved — forced batch flash without the bound probe succeeding did not write a receipt'
+            : 'existing deviceId-bound receipt was preserved — forced batch flash without the bound probe succeeding did not overwrite it';
         out['note'] = out['note'] ? `${String(out['note'])} ${preservedMsg}` : preservedMsg;
       } else if (shouldWriteReceipt && !written) {
         out['note'] =
@@ -4496,17 +4118,60 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
           legacyPowerNote
       );
     }
+    let livePowerTarget = target;
     await withMcpDeviceLock('mrvc_power_off_reset', target, root, async () => {
       const signal = currentCall.getStore();
       if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
       // only WCH-LinkE / DAPLink / LinkW can switch the rail — query the link
       // model (best-effort: skipped on POSIX with >=2 probes where libmcuupdate
-      // cannot target by index, leaving OpenOCD passes as ground truth)
-      const skipPosixMultiDll = process.platform !== 'win32' && target.multi && target.deviceCount >= 2;
+      // cannot target by index, leaving OpenOCD passes as ground truth).
+      // R20-P3-14: on Windows slot-0 with a known CH375 deviceName, run the
+      // unified slot-0 preflight guard first to fail closed on hotplug loss,
+      // promote drifted probes (`matchedIndex >= 1`) to native DLL, and reuse
+      // its firmware result for the power-rail check.
+      const skipPosixMultiDll = process.platform !== 'win32' && livePowerTarget.multi && livePowerTarget.deviceCount >= 2;
       let fw: Awaited<ReturnType<typeof checkWCHLinkFirmware>> | undefined;
-      if (!skipPosixMultiDll) {
+      let slot0PreTouchedBus = false;
+      const expectedPowerDevName = livePowerTarget.device?.deviceName ?? livePowerTarget.guardDeviceName;
+      // P2-1: run unified runWlinkPreflight across ALL Windows slots (both slot 0
+      // and linkIndex >= 1 native targets) so slot >= 1 also gets live CH375 slot
+      // verification/re-targeting, CH375SetTimeoutEx init, firmware reuse, and the
+      // 100 ms USB settle gap before power passes.
+      if (process.platform === 'win32' && expectedPowerDevName) {
+        const pre = await runWlinkPreflight(install, {
+          linkIndex: livePowerTarget.linkIndex ?? 0,
+          queryChipId: false,
+          expectedDeviceName: expectedPowerDevName,
+          wchLinkDll: resolveWchLinkDll(install) ?? undefined,
+          signal,
+        });
+        if (signal?.aborted || pre.cancelled) throw new ToolError(CANCELLED_MESSAGE);
+        slot0PreTouchedBus = Boolean(pre.touchedBus);
+        const slotGuard = evaluatePreflightSlotGuard({
+          platform: process.platform,
+          expectedDeviceName: expectedPowerDevName,
+          slotStatus: pre.slotStatus,
+          matchedIndex: pre.matchedIndex,
+          firmwareError: pre.firmware.error,
+          preflightUnavailable: pre.preflightUnavailable,
+          initState: pre.initState,
+          useNativeDll: livePowerTarget.useNativeDll,
+          operation: 'power reset',
+        });
+        if (!slotGuard.ok) {
+          throw new ToolError(slotGuard.reason, { reason: 'wchlink-slot-mismatch' });
+        }
+        fw = pre.firmware;
+        if (typeof slotGuard.matchedIndex === 'number' && slotGuard.matchedIndex !== (livePowerTarget.linkIndex ?? 0)) {
+          livePowerTarget = {
+            ...livePowerTarget,
+            linkIndex: slotGuard.matchedIndex,
+            useNativeDll: slotGuard.matchedIndex >= 1,
+          };
+        }
+      } else if (!skipPosixMultiDll) {
         try {
-          fw = await checkWCHLinkFirmware(install, undefined, process.platform, target.linkIndex, signal);
+          fw = await checkWCHLinkFirmware(install, undefined, process.platform, livePowerTarget.linkIndex, signal);
         } catch {
           fw = undefined;
         }
@@ -4515,6 +4180,10 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       if (fw && fw.linkId !== undefined && linkSupportsPowerOutput(fw.linkId) === false) {
         throw new ToolError(`${fw.linkName ?? 'WCH-Link'} cannot switch the target power rail — only WCH-LinkE / DAPLink / LinkW can`);
       }
+      if (slot0PreTouchedBus) {
+        await new Promise((r) => setTimeout(r, 100));
+        if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      }
       const buildDir = path.join(root, cp.configName);
       let offAttempted = false;
       let offRestored = false;
@@ -4522,18 +4191,18 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       const restoreOff = async (): Promise<boolean> => {
         if (offRestored) return false;
         offRestored = true;
-        return bestEffortPowerOn({ install, openocd, boardCfg, voltage, root, buildDir, logBase: 'mrvc_power_on', target });
+        return bestEffortPowerOn({ install, openocd, boardCfg, voltage, root, buildDir, logBase: 'mrvc_power_on', target: livePowerTarget });
       };
       try {
         for (const state of ['off', 'on'] as const) {
           if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
           if (state === 'off') offAttempted = true;
-          if (target.useNativeDll && target.linkIndex !== undefined) {
+          if (livePowerTarget.useNativeDll && livePowerTarget.linkIndex !== undefined) {
             const pRes = await runWlinkPower(install, {
               voltage,
               state,
-              linkIndex: target.linkIndex,
-              expectedDeviceName: target.device?.deviceName,
+              linkIndex: livePowerTarget.linkIndex,
+              expectedDeviceName: expectedPowerDevName,
               wchLinkDll: resolveWchLinkDll(install) ?? undefined,
               signal,
             });
@@ -4553,10 +4222,10 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
             continue;
           }
           let done = false;
-          const powerLogTag = target.multi ? freshFlashScriptTag() : undefined;
+          const powerLogTag = livePowerTarget.multi ? freshFlashScriptTag() : undefined;
           for (let attempt = 0; attempt < 3 && !done; attempt++) {
             const logPath = freshLogPath(root, buildDir, state === 'off' ? 'mrvc_power_off' : 'mrvc_power_on', attempt, powerLogTag);
-            const passArgs = preparePowerPass({ boardCfg, voltage, state, logPath, adapterSerial: target.adapterSerial });
+            const passArgs = preparePowerPass({ boardCfg, voltage, state, logPath, adapterSerial: livePowerTarget.adapterSerial });
             let run: Awaited<ReturnType<typeof runProcess>>;
             let logText = '';
             try {
@@ -4570,7 +4239,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
               done = true;
             } else if (verdict.action === 'fail') {
               const restored = state === 'off' ? await restoreOff() : false;
-              const dapDiag = !target.multi ? await bestEffortDapOnlyHint(install, signal) : null;
+              const dapDiag = !livePowerTarget.multi ? await bestEffortDapOnlyHint(install, signal) : null;
               throw new ToolError(
                 `power ${state} pass failed (exit ${run.exitCode}) — tail: ${run.tail.slice(-400)}` +
                   (state === 'off'
@@ -4609,13 +4278,18 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       voltage,
       delayMs,
       verifiedBy: pAck.time,
-      note: target.useNativeDll
+      note: livePowerTarget.useNativeDll
         ? 'rail sequence off→delay→on completed (native McuCompilerDll)'
         : 'rail sequence off→delay→on completed (marker-verified)',
     };
-    if (target.multi) {
-      res['deviceId'] = target.deviceId;
-      res['linkIndex'] = target.linkIndex;
+    if (livePowerTarget.multi) {
+      res['deviceId'] = livePowerTarget.deviceId;
+      res['linkIndex'] = livePowerTarget.linkIndex;
+      res['transport'] = livePowerTarget.useNativeDll ? 'native-dll' : 'openocd';
+    } else if (livePowerTarget.useNativeDll || livePowerTarget.linkIndex !== target.linkIndex) {
+      // R22-nit-10: surface structured transport & live slot index when promoted.
+      res['linkIndex'] = livePowerTarget.linkIndex;
+      res['transport'] = livePowerTarget.useNativeDll ? 'native-dll' : 'openocd';
     }
     return res;
   },
@@ -4705,16 +4379,55 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       throw new ToolError('the power plan differs from the verified one — recorded: ' + describePowerFingerprint(legacyRailRec) + legacyRailNote);
     }
     const delayMs = clampPowerOffDelay(typeof args['delayMs'] === 'number' ? args['delayMs'] : 100);
+    let liveRailTarget = target;
     await withMcpDeviceLock('mrvc_set_power_output', target, root, async () => {
       const signal = currentCall.getStore();
       if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
       // only WCH-LinkE / DAPLink / LinkW can switch the rail — query the link
-      // model (best-effort: an unresolved model leaves the passes as ground truth)
-      const skipPosixMultiDll = process.platform !== 'win32' && target.multi && target.deviceCount >= 2;
+      // model (best-effort: an unresolved model leaves the passes as ground truth).
+      // R20-P3-14: verify Windows slot-0 CH375 device identity and promote drifted
+      // probes to native DLL before switching power rails.
+      const skipPosixMultiDll = process.platform !== 'win32' && liveRailTarget.multi && liveRailTarget.deviceCount >= 2;
       let fw: Awaited<ReturnType<typeof checkWCHLinkFirmware>> | undefined;
-      if (!skipPosixMultiDll) {
+      let slot0PreTouchedBus = false;
+      const expectedRailDevName = liveRailTarget.device?.deviceName ?? liveRailTarget.guardDeviceName;
+      // P2-1: run unified runWlinkPreflight across ALL Windows slots (both slot 0
+      // and linkIndex >= 1 native targets).
+      if (process.platform === 'win32' && expectedRailDevName) {
+        const pre = await runWlinkPreflight(install, {
+          linkIndex: liveRailTarget.linkIndex ?? 0,
+          queryChipId: false,
+          expectedDeviceName: expectedRailDevName,
+          wchLinkDll: resolveWchLinkDll(install) ?? undefined,
+          signal,
+        });
+        if (signal?.aborted || pre.cancelled) throw new ToolError(CANCELLED_MESSAGE);
+        slot0PreTouchedBus = Boolean(pre.touchedBus);
+        const slotGuard = evaluatePreflightSlotGuard({
+          platform: process.platform,
+          expectedDeviceName: expectedRailDevName,
+          slotStatus: pre.slotStatus,
+          matchedIndex: pre.matchedIndex,
+          firmwareError: pre.firmware.error,
+          preflightUnavailable: pre.preflightUnavailable,
+          initState: pre.initState,
+          useNativeDll: liveRailTarget.useNativeDll,
+          operation: 'power rail switch',
+        });
+        if (!slotGuard.ok) {
+          throw new ToolError(slotGuard.reason, { reason: 'wchlink-slot-mismatch' });
+        }
+        fw = pre.firmware;
+        if (typeof slotGuard.matchedIndex === 'number' && slotGuard.matchedIndex !== (liveRailTarget.linkIndex ?? 0)) {
+          liveRailTarget = {
+            ...liveRailTarget,
+            linkIndex: slotGuard.matchedIndex,
+            useNativeDll: slotGuard.matchedIndex >= 1,
+          };
+        }
+      } else if (!skipPosixMultiDll) {
         try {
-          fw = await checkWCHLinkFirmware(install, undefined, process.platform, target.linkIndex, signal);
+          fw = await checkWCHLinkFirmware(install, undefined, process.platform, liveRailTarget.linkIndex, signal);
         } catch {
           fw = undefined;
         }
@@ -4723,24 +4436,28 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       if (fw && fw.linkId !== undefined && linkSupportsPowerOutput(fw.linkId) === false) {
         throw new ToolError(`${fw.linkName ?? 'WCH-Link'} cannot switch the target power rail — only WCH-LinkE / DAPLink / LinkW can`);
       }
+      if (slot0PreTouchedBus) {
+        await new Promise((r) => setTimeout(r, 100));
+        if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
+      }
       const buildDir = path.join(root, cp.configName);
       let offAttempted = false;
       let offRestored = false;
       const restoreOff = async (): Promise<boolean> => {
         if (offRestored) return false;
         offRestored = true;
-        return bestEffortPowerOn({ install, openocd, boardCfg, voltage: rail, root, buildDir, logBase: 'mrvc_rail_on', target });
+        return bestEffortPowerOn({ install, openocd, boardCfg, voltage: rail, root, buildDir, logBase: 'mrvc_rail_on', target: liveRailTarget });
       };
       try {
         for (const state of ['off', 'on'] as const) {
           if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
           if (state === 'off') offAttempted = true;
-          if (target.useNativeDll && target.linkIndex !== undefined) {
+          if (liveRailTarget.useNativeDll && liveRailTarget.linkIndex !== undefined) {
             const pRes = await runWlinkPower(install, {
               voltage: rail,
               state,
-              linkIndex: target.linkIndex,
-              expectedDeviceName: target.device?.deviceName,
+              linkIndex: liveRailTarget.linkIndex,
+              expectedDeviceName: expectedRailDevName,
               wchLinkDll: resolveWchLinkDll(install) ?? undefined,
               signal,
             });
@@ -4760,10 +4477,10 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
             continue;
           }
           let done = false;
-          const railLogTag = target.multi ? freshFlashScriptTag() : undefined;
+          const railLogTag = liveRailTarget.multi ? freshFlashScriptTag() : undefined;
           for (let attempt = 0; attempt < 3 && !done; attempt++) {
             const logPath = freshLogPath(root, buildDir, state === 'off' ? 'mrvc_rail_off' : 'mrvc_rail_on', attempt, railLogTag);
-            const passArgs = preparePowerPass({ boardCfg, voltage: rail, state, logPath, adapterSerial: target.adapterSerial });
+            const passArgs = preparePowerPass({ boardCfg, voltage: rail, state, logPath, adapterSerial: liveRailTarget.adapterSerial });
             let run: Awaited<ReturnType<typeof runProcess>>;
             let logText = '';
             try {
@@ -4777,7 +4494,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
               done = true;
             } else if (verdict.action === 'fail') {
               const restored = state === 'off' ? await restoreOff() : false;
-              const dapDiag = !target.multi ? await bestEffortDapOnlyHint(install, signal) : null;
+              const dapDiag = !liveRailTarget.multi ? await bestEffortDapOnlyHint(install, signal) : null;
               throw new ToolError(
                 `power ${state} pass failed (exit ${run.exitCode}) — tail: ${run.tail.slice(-400)}` +
                   (state === 'off'
@@ -4814,13 +4531,18 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       rail,
       delayMs,
       verifiedBy: pAck.time,
-      note: target.useNativeDll
+      note: liveRailTarget.useNativeDll
         ? 'rail applied off→delay→on at the requested voltage (native McuCompilerDll); no MCP-side latch — mrvc_flash follows its own verified plan'
         : 'rail applied off→delay→on at the requested voltage (marker-verified); no MCP-side latch — mrvc_flash follows its own verified plan',
     };
-    if (target.multi) {
-      res['deviceId'] = target.deviceId;
-      res['linkIndex'] = target.linkIndex;
+    if (liveRailTarget.multi) {
+      res['deviceId'] = liveRailTarget.deviceId;
+      res['linkIndex'] = liveRailTarget.linkIndex;
+      res['transport'] = liveRailTarget.useNativeDll ? 'native-dll' : 'openocd';
+    } else if (liveRailTarget.useNativeDll || liveRailTarget.linkIndex !== target.linkIndex) {
+      // R22-nit-10: surface structured transport & live slot index when promoted.
+      res['linkIndex'] = liveRailTarget.linkIndex;
+      res['transport'] = liveRailTarget.useNativeDll ? 'native-dll' : 'openocd';
     }
     return res;
   },
@@ -4837,11 +4559,48 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
         { reason: 'posix-multi-dll-unsupported', deviceCount: target.deviceCount }
       );
     }
-    const fw = await withMcpDeviceLock('mrvc_check_wchlink_firmware', target, optRoot, () => {
+    const fwOutcome = await withMcpDeviceLock('mrvc_check_wchlink_firmware', target, optRoot, async () => {
       const signal = currentCall.getStore();
       if (signal?.aborted) throw new ToolError(CANCELLED_MESSAGE);
-      return checkWCHLinkFirmware(install, undefined, process.platform, target.linkIndex, signal);
+      // R3-P3-3 / R21-P3-14: on Windows when targeting a resolved probe (`deviceName`)
+      // or a legacy single slot-0 probe (`guardDeviceName`), route through
+      // `runWlinkPreflight` (`queryChipId: false`) so hotplug slot drift or
+      // disappearance is detected via `CH375GetDeviceName`.
+      const expectedFwDevName = target.device?.deviceName ?? target.guardDeviceName;
+      if (process.platform === 'win32' && expectedFwDevName) {
+        const pre = await runWlinkPreflight(install, {
+          linkIndex: target.linkIndex ?? 0,
+          queryChipId: false,
+          expectedDeviceName: expectedFwDevName,
+          wchLinkDll: resolveWchLinkDll(install) ?? undefined,
+          signal,
+        });
+        if (signal?.aborted || pre.cancelled) throw new ToolError(CANCELLED_MESSAGE);
+        const slotGuard = evaluatePreflightSlotGuard({
+          platform: process.platform,
+          expectedDeviceName: expectedFwDevName,
+          slotStatus: pre.slotStatus,
+          matchedIndex: pre.matchedIndex,
+          firmwareError: pre.firmware.error,
+          preflightUnavailable: pre.preflightUnavailable,
+          useNativeDll: target.useNativeDll,
+          operation: 'firmware check',
+        });
+        if (!slotGuard.ok) {
+          return {
+            fw: { state: 'error' as const, error: slotGuard.reason },
+            linkIndex: target.linkIndex,
+          };
+        }
+        return {
+          fw: pre.firmware,
+          linkIndex: slotGuard.matchedIndex ?? target.linkIndex,
+        };
+      }
+      const fwRes = await checkWCHLinkFirmware(install, undefined, process.platform, target.linkIndex, signal);
+      return { fw: fwRes, linkIndex: target.linkIndex };
     });
+    const fw = fwOutcome.fw;
     if (currentCall.getStore()?.aborted) throw new ToolError(CANCELLED_MESSAGE);
     const response: Record<string, unknown> = {
       ok: fw.state !== 'error',
@@ -4853,7 +4612,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
     };
     if (target.multi) {
       response['deviceId'] = target.deviceId;
-      response['linkIndex'] = target.linkIndex;
+      response['linkIndex'] = fwOutcome.linkIndex;
     }
     if (fw.error) response['error'] = fw.error;
     if (fw.state === 'upgrade-needed') {
@@ -4981,7 +4740,7 @@ const handlers: Record<string, (args: Record<string, unknown>) => Promise<Record
       }
       throw new ToolError('no template matches series="' + (series || '-') + '" rtos="' + (rtos || '-') + '" chip="' + chip + '"' + availHint);
     }
-    return { sdkRoot: sdkRoot(install.resourcesDir), count, templates };
+    return { sdkRoot: sdkRoot(install), count, templates };
   },
 
   // the ONE write tool outside withBackup: it never touches an existing
@@ -5036,20 +4795,7 @@ function isAbsoluteParentDir(p: string): boolean {
   return path.isAbsolute(p);
 }
 
-/** the JSON body of a failed tools/call: the message plus any structured
- *  fields the error carried (duck-typed — a ToolError must stay recognisable
- *  whatever the compile target does to classes) */
-function toolErrorBody(e: unknown): Record<string, unknown> {
-  const message = e instanceof Error ? e.message : String(e);
-  const extra = (e as { extra?: unknown } | null)?.extra;
-  const fields = extra && typeof extra === 'object' ? (extra as Record<string, unknown>) : {};
-  return { ...fields, ok: false, error: message };
-}
 
-/** a tool-execution error in the MCP result shape */
-function toolErrorResult(extra: Record<string, unknown>): { content: Array<{ type: string; text: string }>; isError: true } {
-  return { content: [{ type: 'text', text: JSON.stringify(extra, null, 2) }], isError: true };
-}
 
 /** dispatch one tools/call. Unknown tool names are a protocol-level error
  *  (returned as a thrown ToolError); handler failures become tool results
@@ -5122,6 +4868,16 @@ export async function callTool(
           return globalLockHeldStore.run(true, invoke).finally(() => lock.handle.release());
         })
       );
+    }
+    // R16-P3-6 / R17-P3-7: strictly read-only, synchronous inspection actions
+    // (`mrvc_manage_configurations` list & `mrvc_set_build_exclusion` check)
+    // bypass SERIALIZED_TOOLS & link-lock probe so they never queue behind an
+    // active build or flash session.
+    if (
+      (name === 'mrvc_manage_configurations' && safeArgs['action'] === 'list') ||
+      (name === 'mrvc_set_build_exclusion' && safeArgs['action'] === 'check')
+    ) {
+      return await invoke();
     }
     if (SERIALIZED_TOOLS.has(name)) {
       return await serializeProject(optRoot, () => {

@@ -271,6 +271,7 @@ export async function modifySolutionToolchainCmd(store: ProjectStore, item?: unk
         continue;
       }
       cp.setOptionValue('target.rvGcc', value);
+      cp.syncCommandPrefixForRvGcc(value);
       cp.save();
       store.reloadProject(p);
       ok++;

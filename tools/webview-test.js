@@ -825,6 +825,309 @@ async function driveConfirmOverlay(html) {
       fs.rmSync(treeRoot, { recursive: true, force: true });
     }
 
+    // 0.4.2 missing-toolchain reminder navigation: ConfigView.show(proj, page) renders
+    // the requested page, posts selectPage to an existing panel, and ignores unknown pages
+    const viewJump = new ConfigView(standaloneStore, standaloneCtx);
+    await viewJump.show(projS, 'dlset');
+    const jumpPanel = stubPanel;
+    const jumpHtml = jumpPanel.webview.html;
+    const jumpInitialOk = jumpHtml.includes('showPage("dlset")');
+    await viewJump.show(projS, 'target');
+    const jumpExistingOk =
+      jumpPanel.webview.html === jumpHtml &&
+      jumpPanel.revealCount >= 1 &&
+      jumpPanel.webview._posted.some((m) => m.command === 'selectPage' && m.page === 'target');
+    const viewJumpBad = new ConfigView(standaloneStore, standaloneCtx);
+    await viewJumpBad.show(projS, 'no-such-page');
+    const jumpBadOk = stubPanel.webview.html.includes('showPage("target")') && !stubPanel.webview.html.includes('no-such-page');
+    viewJump.dispose();
+    viewJumpBad.dispose();
+    check(
+      '0.4.2: ConfigView.show initial page renders, existing panel gets selectPage, unknown page falls back to target',
+      jumpInitialOk && jumpExistingOk && jumpBadOk,
+      JSON.stringify({ jumpInitialOk, jumpExistingOk, jumpBadOk })
+    );
+
+    // R3-P2-2: prefix-only legacy .cproject (command.prefix="riscv-wch-elf-", no target.rvGcc)
+    // renders GCC12 selected (not browser-default GCC8), no-op Apply stays byte-identical, and
+    // switching to GCC8 writes target.rvGcc.8 + syncs command.prefix="riscv-none-embed-".
+    {
+      const pfxDir = path.join(r14W, 'PrefixOnlyLegacy');
+      fs.mkdirSync(pfxDir, { recursive: true });
+      fs.writeFileSync(path.join(pfxDir, 'PrefixOnlyLegacy.wvproj'), '');
+      fs.writeFileSync(path.join(pfxDir, '.project'), '<?xml version="1.0"?><projectDescription><name>PrefixOnlyLegacy</name></projectDescription>');
+      const pfxCproj = path.join(pfxDir, '.cproject');
+      const pfxXml =
+        '<?xml version="1.0" encoding="UTF-8"?>\n<cproject><storageModule moduleId="org.eclipse.cdt.core.settings"><cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="obj" artifactName="${ProjName}"><folderInfo><toolChain id="t1">' +
+        '<option id="p1" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.command.prefix" value="riscv-wch-elf-" valueType="string"/>' +
+        '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration></storageModule></cproject>';
+      fs.writeFileSync(pfxCproj, pfxXml, 'utf-8');
+      fs.writeFileSync(path.join(pfxDir, '.template'), 'Series=CH32V30X\r\nMCU=CH32V307VCT6\r\nAddress=0x08000000\r\n');
+      const projPfx = {
+        root: pfxDir,
+        projectName: 'PrefixOnlyLegacy',
+        projectDisplayName: 'PrefixOnlyLegacy',
+        cproject: Cproject.load(pfxDir, { repairProject: false }),
+        projectFile: readProjectFile(pfxDir),
+        template: readTemplate(pfxDir),
+        toolchain: () => null,
+        logicPathOf: () => undefined,
+        reload() {
+          this.cproject = Cproject.load(pfxDir, { repairProject: false });
+        },
+        buildDir: path.join(pfxDir, 'obj'),
+        hexPath: path.join(pfxDir, 'obj', 'PrefixOnlyLegacy.hex'),
+      };
+      const storePfx = { active: projPfx, all: [projPfx], onDidChange: () => ({ dispose() {} }), get: (r) => (r === pfxDir ? projPfx : undefined) };
+      const viewPfx = new ConfigView(storePfx, standaloneCtx);
+      await viewPfx.show(projPfx, 'target');
+      const pfxPanel = stubPanel;
+      const rendered12 = /<option value="12" selected>WCH Toolchain \(GCC12\)<\/option>/.test(pfxPanel.webview.html);
+      const initPfx = Object.fromEntries(viewPfx.initialFor(pfxDir) ?? []);
+      // No-op Apply echoing initial baseline ('12') leaves .cproject byte-identical
+      for (const h of pfxPanel.webview._handlers) await h({ command: 'save', values: { ...initPfx, tc: '12' } });
+      const noopIdentical = fs.readFileSync(pfxCproj, 'utf-8') === pfxXml;
+      // Switching to GCC8 writes target.rvGcc.8 and updates command.prefix -> riscv-none-embed-
+      for (const h of pfxPanel.webview._handlers) await h({ command: 'save', values: { ...initPfx, tc: '8' } });
+      const cpAfter8 = Cproject.load(pfxDir, { repairProject: false });
+      const { findMissingRequestedToolchain } = require('../out/core/toolchain.js');
+      const gcc8OnlyInst = { root: '', toolchains: [{ name: 'GCC8', dir: '/fake/gcc8', compilerC: '/fake/gcc8/bin/riscv-none-embed-gcc' }] };
+      const missingAfter8 = findMissingRequestedToolchain(gcc8OnlyInst, 'auto', cpAfter8.rvGccVersion, cpAfter8.explicitStoredPrefix);
+      viewPfx.dispose();
+      check(
+        'R3-P2-2: prefix-only legacy project renders GCC12 selected, preserves no-op Apply, and switches cleanly to GCC8',
+        rendered12 &&
+          noopIdentical &&
+          cpAfter8.rvGccVersion === '8' &&
+          cpAfter8.explicitStoredPrefix === 'riscv-none-embed-' &&
+          missingAfter8 === null,
+        JSON.stringify({ rendered12, noopIdentical, rvGcc: cpAfter8.rvGccVersion, pref: cpAfter8.explicitStoredPrefix, missingAfter8 })
+      );
+    }
+
+    // R20-P3-17 / R20-P3-18 / R20-nit-8:
+    // (a) literal `target.rvGcc` value="default" renders `(current) default` selected and stays byte-identical on unmodified Apply (no flip to GCC8/riscv-none-embed-);
+    // (b) absent `target.rvGcc` + custom prefix renders `(default)` selected, unmodified Apply leaves absent, picking GCC8 writes rvGcc.8 while preserving custom prefix;
+    // (c) Cproject.syncCommandPrefixForRvGcc (shared by configView/syncPage/solutionLife) syncs WCH prefix and preserves custom prefix.
+    {
+      const defDir = path.join(r14W, 'LiteralDefaultRvGcc');
+      fs.mkdirSync(defDir, { recursive: true });
+      fs.writeFileSync(path.join(defDir, 'LiteralDefaultRvGcc.wvproj'), '');
+      fs.writeFileSync(path.join(defDir, '.project'), '<?xml version="1.0"?><projectDescription><name>LiteralDefaultRvGcc</name></projectDescription>');
+      const defCproj = path.join(defDir, '.cproject');
+      const defXml =
+        '<?xml version="1.0" encoding="UTF-8"?>\n<cproject><storageModule moduleId="org.eclipse.cdt.core.settings"><cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="obj" artifactName="${ProjName}"><folderInfo><toolChain id="t1">' +
+        '<option id="r1" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc" value="default" valueType="enumerated"/>' +
+        '<option id="p1" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.command.prefix" value="riscv-wch-elf-" valueType="string"/>' +
+        '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration></storageModule></cproject>';
+      fs.writeFileSync(defCproj, defXml, 'utf-8');
+      fs.writeFileSync(path.join(defDir, '.template'), 'Series=CH32V30X\r\nMCU=CH32V307VCT6\r\nAddress=0x08000000\r\n');
+      const projDef = {
+        root: defDir,
+        projectName: 'LiteralDefaultRvGcc',
+        projectDisplayName: 'LiteralDefaultRvGcc',
+        cproject: Cproject.load(defDir, { repairProject: false }),
+        projectFile: readProjectFile(defDir),
+        template: readTemplate(defDir),
+        toolchain: () => null,
+        logicPathOf: () => undefined,
+        reload() {
+          this.cproject = Cproject.load(defDir, { repairProject: false });
+        },
+        buildDir: path.join(defDir, 'obj'),
+        hexPath: path.join(defDir, 'obj', 'LiteralDefaultRvGcc.hex'),
+      };
+      const storeDef = { active: projDef, all: [projDef], onDidChange: () => ({ dispose() {} }), get: (r) => (r === defDir ? projDef : undefined) };
+      const viewDef = new ConfigView(storeDef, standaloneCtx);
+      await viewDef.show(projDef, 'target');
+      const defPanel = stubPanel;
+      const renderedCurDefault = /<option value="default" selected>\(current\) default<\/option>/.test(defPanel.webview.html);
+      const initDef = Object.fromEntries(viewDef.initialFor(defDir) ?? []);
+      for (const h of defPanel.webview._handlers) await h({ command: 'save', values: { ...initDef, tc: 'default' } });
+      const literalDefaultUnchanged = fs.readFileSync(defCproj, 'utf-8') === defXml;
+      viewDef.dispose();
+
+      // Absent rvGcc + custom prefix
+      const custDir = path.join(r14W, 'CustomPrefixNoRvGcc');
+      fs.mkdirSync(custDir, { recursive: true });
+      fs.writeFileSync(path.join(custDir, 'CustomPrefixNoRvGcc.wvproj'), '');
+      fs.writeFileSync(path.join(custDir, '.project'), '<?xml version="1.0"?><projectDescription><name>CustomPrefixNoRvGcc</name></projectDescription>');
+      const custCproj = path.join(custDir, '.cproject');
+      const custXml =
+        '<?xml version="1.0" encoding="UTF-8"?>\n<cproject><storageModule moduleId="org.eclipse.cdt.core.settings"><cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="obj" artifactName="${ProjName}"><folderInfo><toolChain id="t1">' +
+        '<option id="p1" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.command.prefix" value="my-custom-rv-" valueType="string"/>' +
+        '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration></storageModule></cproject>';
+      fs.writeFileSync(custCproj, custXml, 'utf-8');
+      fs.writeFileSync(path.join(custDir, '.template'), 'Series=CH32V30X\r\nMCU=CH32V307VCT6\r\nAddress=0x08000000\r\n');
+      const projCust = {
+        root: custDir,
+        projectName: 'CustomPrefixNoRvGcc',
+        projectDisplayName: 'CustomPrefixNoRvGcc',
+        cproject: Cproject.load(custDir, { repairProject: false }),
+        projectFile: readProjectFile(custDir),
+        template: readTemplate(custDir),
+        toolchain: () => null,
+        logicPathOf: () => undefined,
+        reload() {
+          this.cproject = Cproject.load(custDir, { repairProject: false });
+        },
+        buildDir: path.join(custDir, 'obj'),
+        hexPath: path.join(custDir, 'obj', 'CustomPrefixNoRvGcc.hex'),
+      };
+      const storeCust = { active: projCust, all: [projCust], onDidChange: () => ({ dispose() {} }), get: (r) => (r === custDir ? projCust : undefined) };
+      const viewCust = new ConfigView(storeCust, standaloneCtx);
+      await viewCust.show(projCust, 'target');
+      const custPanel = stubPanel;
+      const renderedDefOpt = /<option value="default" selected>\(default\)<\/option>/.test(custPanel.webview.html);
+      const initCust = Object.fromEntries(viewCust.initialFor(custDir) ?? []);
+      // Explicitly pick GCC8 -> must write target.rvGcc.8 while preserving custom prefix
+      for (const h of custPanel.webview._handlers) await h({ command: 'save', values: { ...initCust, tc: '8' } });
+      const cpCustAfter = Cproject.load(custDir, { repairProject: false });
+      viewCust.dispose();
+
+      // Shared Cproject.syncCommandPrefixForRvGcc check (including R21-nit-19 dotless rvGcc12/15 spelling)
+      const cpSync = Cproject.load(defDir, { repairProject: false });
+      cpSync.setOptionValue('target.rvGcc', 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.15');
+      cpSync.syncCommandPrefixForRvGcc('ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.15');
+      const dottedSyncPref = cpSync.explicitStoredPrefix;
+      cpSync.syncCommandPrefixForRvGcc('ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc12');
+      const dotless12Pref = cpSync.explicitStoredPrefix;
+      cpSync.syncCommandPrefixForRvGcc('ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc15');
+      const dotless15Pref = cpSync.explicitStoredPrefix;
+      check(
+        'R20-P3-17 / R20-P3-18 / R20-nit-8 / R21-nit-19: literal default rvGcc stays untouched on Apply; absent rvGcc lets explicit GCC8 save while preserving custom prefix; syncCommandPrefixForRvGcc handles dotted and dotless rvGcc spellings',
+        renderedCurDefault &&
+          literalDefaultUnchanged &&
+          renderedDefOpt &&
+          cpCustAfter.rvGccVersion === '8' &&
+          cpCustAfter.explicitStoredPrefix === 'my-custom-rv-' &&
+          dottedSyncPref === 'riscv32-wch-elf-' &&
+          dotless12Pref === 'riscv-wch-elf-' &&
+          dotless15Pref === 'riscv32-wch-elf-',
+        JSON.stringify({
+          renderedCurDefault,
+          literalDefaultUnchanged,
+          renderedDefOpt,
+          custRv: cpCustAfter.rvGccVersion,
+          custPref: cpCustAfter.explicitStoredPrefix,
+          dottedSyncPref,
+          dotless12Pref,
+          dotless15Pref,
+        })
+      );
+
+      // R21-nit-8 (hermetic — never skipped when EVT tree is absent): directly drive
+      // BOTH real call sites `SyncPage` (syncPage.ts:261) and `modifySolutionToolchainCmd`
+      // (solutionLife.ts:274) and assert target `.cproject` updates `command.prefix` on disk.
+      const { SyncPage } = require('../out/vscode/syncPage.js');
+      const { modifySolutionToolchainCmd } = require('../out/vscode/solutionLife.js');
+      const syncTgtDir = path.join(r14W, 'SyncTargetHerm');
+      const solTgtDir = path.join(r14W, 'SolTargetHerm');
+      fs.mkdirSync(syncTgtDir, { recursive: true });
+      fs.mkdirSync(solTgtDir, { recursive: true });
+      const mkHermRv8 = (dir, name) => {
+        fs.writeFileSync(path.join(dir, `${name}.wvproj`), '<project/>');
+        fs.writeFileSync(path.join(dir, '.project'), `<?xml version="1.0"?><projectDescription><name>${name}</name></projectDescription>`);
+        fs.writeFileSync(
+          path.join(dir, '.cproject'),
+          '<?xml version="1.0"?><cproject><storageModule moduleId="org.eclipse.cdt.core.settings">' +
+            '<cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem">' +
+            '<configuration name="obj" artifactName="${ProjName}"><folderInfo>' +
+            '<toolChain superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.toolchain.base">' +
+            '<option id="o.rv" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc" value="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.8" valueType="enumerated"/>' +
+            '<option id="o.cp" superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.command.prefix" value="riscv-none-embed-" valueType="string"/>' +
+            '</toolChain></folderInfo></configuration></storageModule></cconfiguration></storageModule></cproject>'
+        );
+      };
+      mkHermRv8(syncTgtDir, 'SyncTargetHerm');
+      mkHermRv8(solTgtDir, 'SolTargetHerm');
+      const syncProjObj = {
+        root: syncTgtDir,
+        projectName: 'SyncTargetHerm',
+        cproject: Cproject.load(syncTgtDir, { repairProject: false }),
+        template: { values: {} },
+        toolchain: () => undefined,
+        reload() { this.cproject = Cproject.load(syncTgtDir, { repairProject: false }); },
+        buildDir: path.join(syncTgtDir, 'obj'),
+      };
+      const solProjObj = {
+        root: solTgtDir,
+        projectName: 'SolTargetHerm',
+        cproject: Cproject.load(solTgtDir, { repairProject: false }),
+        template: { values: {} },
+        toolchain: () => undefined,
+        reload() { this.cproject = Cproject.load(solTgtDir, { repairProject: false }); },
+        buildDir: path.join(solTgtDir, 'obj'),
+      };
+      const origWithProg = vscodeStub.window.withProgress;
+      const origCreateQp = vscodeStub.window.createQuickPick;
+      const origShowInfo = vscodeStub.window.showInformationMessage;
+      vscodeStub.window.withProgress = (_o, fn) => fn({ report() {} }, { isCancellationRequested: false });
+      try {
+        const syncStore = { active: syncProjObj, all: [syncProjObj], reloadProject(p) { p.reload(); } };
+        const sp = new SyncPage(syncStore);
+        sp.open();
+        const spPanel = stubPanel;
+        const RVBASE = 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.';
+        for (const h of spPanel.webview._handlers) {
+          h({ command: 'applySync', items: [{ suffix: 'target.rvGcc', type: 'enum', enumBase: RVBASE, value: '15' }] });
+        }
+        await new Promise((r) => setTimeout(r, 120));
+        const syncAfter15 = Cproject.load(syncTgtDir, { repairProject: false });
+        // Also verify verbatim dotless rvGcc12 via SyncPage (R21-nit-19 + R21-nit-8)
+        for (const h of spPanel.webview._handlers) {
+          h({
+            command: 'applySync',
+            items: [{ suffix: 'target.rvGcc', type: 'enum', enumBase: RVBASE, value: 'ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc12', raw: true }],
+          });
+        }
+        await new Promise((r) => setTimeout(r, 120));
+        const syncAfterDotless12 = Cproject.load(syncTgtDir, { repairProject: false });
+
+        // Drive solutionLife.ts modifySolutionToolchainCmd -> GCC15
+        vscodeStub.window.createQuickPick = () => {
+          let acceptCb;
+          const qp = {
+            items: [],
+            activeItems: [],
+            selectedItems: [],
+            placeholder: '',
+            ignoreFocusOut: false,
+            onDidAccept(cb) { acceptCb = cb; return { dispose() {} }; },
+            onDidHide() { return { dispose() {} }; },
+            show() {
+              qp.selectedItems = [qp.items.find((x) => x.version === '15')];
+              setImmediate(() => acceptCb && acceptCb());
+            },
+            dispose() {},
+          };
+          return qp;
+        };
+        vscodeStub.window.showInformationMessage = (_m, _o, btn) => Promise.resolve(btn);
+        const solStore = { active: solProjObj, all: [solProjObj], reloadProject(p) { p.reload(); } };
+        await modifySolutionToolchainCmd(solStore);
+        const solAfter15 = Cproject.load(solTgtDir, { repairProject: false });
+        check(
+          'R21-nit-8 / R21-nit-19 (hermetic): SyncPage and modifySolutionToolchainCmd call sites both mirror command.prefix on disk (including dotless rvGcc12)',
+          syncAfter15.rvGccVersion === '15' &&
+            syncAfter15.explicitStoredPrefix === 'riscv32-wch-elf-' &&
+            syncAfterDotless12.rvGccVersion === '12' &&
+            syncAfterDotless12.explicitStoredPrefix === 'riscv-wch-elf-' &&
+            solAfter15.rvGccVersion === '15' &&
+            solAfter15.explicitStoredPrefix === 'riscv32-wch-elf-',
+          JSON.stringify({
+            sync15: { rv: syncAfter15.rvGccVersion, pref: syncAfter15.explicitStoredPrefix },
+            sync12: { rv: syncAfterDotless12.rvGccVersion, pref: syncAfterDotless12.explicitStoredPrefix },
+            sol15: { rv: solAfter15.rvGccVersion, pref: solAfter15.explicitStoredPrefix },
+          })
+        );
+      } finally {
+        vscodeStub.window.withProgress = origWithProg;
+        vscodeStub.window.createQuickPick = origCreateQp;
+        vscodeStub.window.showInformationMessage = origShowInfo;
+      }
+    }
+
     viewS.dispose();
     fs.rmSync(r14W, { recursive: true, force: true });
   }

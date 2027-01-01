@@ -129,6 +129,29 @@ try {
     const macDarwin = mkDir('MounRiver Studio 3.app', 'Contents', 'Resources', 'app', 'resources', 'darwin');
     check('resourcesDir: macOS .app resolves Contents/Resources/app/resources/darwin', testEnv.resourcesDir(fakeMacApp, 'darwin') === macDarwin);
 
+    const fakeMrs32 = mkDir('fake-mrs32-custom');
+    mkFile(JSON.stringify({ nameShort: 'MounRiver Studio 3' }), 'fake-mrs32-custom', 'IDE', 'resources', 'app', 'product.json');
+    mkFile('', 'fake-mrs32-custom', 'IDE', 'MounRiver Studio 3.exe');
+    mkFile(
+      JSON.stringify({ components_folder: 'wchcomp', external_resources_path: '../MRSResources' }),
+      'fake-mrs32-custom',
+      'IDE',
+      'registry.json'
+    );
+    const fake32Wch = mkDir('fake-mrs32-custom', 'MRSResources', 'wchcomp', 'WCH');
+    mkFile('{}', 'fake-mrs32-custom', 'MRSResources', 'wchcomp', 'WCH', 'manifest.json');
+    check(
+      'isMrsInstall/resourcesDir: MRS 3.2.0 split tree with custom components_folder resolves (no SKIP)',
+      testEnv.isMrsInstall(fakeMrs32, 'mrs3') === true &&
+        testEnv.resourcesDir(fakeMrs32) === path.join(ROOT, 'fake-mrs32-custom', 'MRSResources')
+    );
+    withEnv({ MRVC_TEST_MRS3: fakeMrs32, MRS3_HOME: undefined }, () => {
+      check(
+        'toolchainDir(mrs3): split custom components_folder resolves under MRSResources/<components_folder>/WCH',
+        testEnv.toolchainDir('mrs3') === path.join(fake32Wch, 'Toolchain')
+      );
+    });
+
     withEnv(
       {
         MRVC_TEST_MRS2: `  ${fakeMrs2}  `,

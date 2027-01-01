@@ -100,8 +100,8 @@ async function runWizard(store: ProjectStore, artifactType: 'exe' | 'lib'): Prom
   }
   await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: t('newProjectScanning'), cancellable: false },
-    () => Promise.resolve(scanTemplates(install.resourcesDir))
-  ).then((db) => pickTemplate(db, sdkRoot(install.resourcesDir)))
+    () => Promise.resolve(scanTemplates(install))
+  ).then((db) => pickTemplate(db, sdkRoot(install)))
     .then(async (template) => {
       if (!template) return;
       const name = await vscode.window.showInputBox({

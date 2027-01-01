@@ -1,5 +1,45 @@
 # MRVC 更新日志
 
+## V0.4.2（2027-01-01）
+
+- **MounRiver Studio 3.2.0 自动版本检测与新安装目录布局适配**：
+  - 自动读取 `<appDir>/extensions/mrs-team.mrs-vscode/update/version.txt`（MRS 官方版本源）并结合 `IDE/registry.json`（`external_resources_path` / `components_folder`）与 `components/WCH/manifest.json` 区分 **MRS ≤ 3.1.0 经典布局**（`classic`）与 **MRS 3.2.0+ 新布局**（`mrs3.2`，Windows 拆分为 `IDE/` 与 `MRSResources/`，且 `components/WCH/` 扁平化为 `LinkUtility`、`ISPTool`、`CommunicationLib`、`Firmware_Link`、`WCHToolKit`、`WCHGUIDesigner`、`WCHTouchKeyTool`，不再嵌套 `Others/`；`others/Build_Tools`、`others/HexBinStudio`、`others/LinkDrv` 仍留在 `IDE/resources/app/resources/win32/others`）。
+  - 所有调用 MRS 安装路径的模块统一透明适配（含启动门禁、构建与 `make`/工具链、OpenOCD 与原生 DLL 烧录/预检/固件检测/DAP 切换、多 WCH-Link 枚举、芯片库与 SVD、新建工程模板、MRS Tools 工具集、使用 MounRiver IDE 打开/编译/校验、Info 视图展示具体版本号及 MCP `mrvc_get_install_info`），并兼容用户直接将路径指向 `IDE/` 或 `MRSResources/` 子目录及目录拷贝迁移。
+  - `Toolchain/sub_manifest.json` 自动跳过 MRS 3.2.0 中标记 `status < 0` 且磁盘未安装的可选工具链（如默认未下载的 GCC8/GCC12），并在 `selectToolchain` 中优先匹配磁盘实际存在的工具链（如 GCC15），避免旧工程配置命中不存在的编译器目录。
+  - **编译前缺失工具链提醒与一键跳转属性页**：执行编译、重建、单文件编译、重建全部配置或批量编译时，若工程 `.cproject` 或 `mrvc.toolchain` 指定的工具链尚未安装，先自动重探一次当前 MRS 安装（在 MRS 内新装工具链后无需重启 VS Code 即可生效），仍缺失时中止编译（重建类先校验再清理，不误删既有产物）并弹出提醒列出当前已安装工具链，点击**打开工程属性**直接打开该工程的属性页并定位到 **Target Processor** 以便修改工具链（清理操作不受阻塞）；MCP 的 `mrvc_build`（含 `configs: "all"`，不含 `clean`）与 `mrvc_compile_file` 同步校验 `.cproject` 所需工具链并在缺失时先于清理/生成返回结构化拒绝（`reason: "toolchain-not-installed"`，附所需与已安装工具链清单）。
+  - **新建工程适配 MRS 3.2.0 去重 SDK 模板（`SRC/` 合并）**：`scanTemplates` 自动忽略 `<series>/SRC` 共享源码目录；`createProjectFromTemplate` 在解压芯片模板后自动补齐 `<series>/SRC/`（含 `CH32V203CCT.zip` → `CH32V205/SRC` 映射）中缺失的 `Core/`、`Debug/`、`Peripheral/`、`Startup/` 等文件，同时保留芯片 zip 中的专属文件（如 `Ld/Link.ld`、`Peripheral/inc/ch32v30x.h`）。
+- **架构瘦身与模块解耦**：
+  - 将 `wlink.ts` 拆分为 `wlinkBridge.ts`（进程树管理、PE 位宽探测、CommunicationLib 解析、PowerShell 桥安全校验与程序集缓存）、`wlinkScripts.ts`（Windows P/Invoke 脚本生成）与 `wlink.ts`（统一门面与跨平台执行器，完整保留既有导出）。
+  - 将 `mcp/tools.ts` 拆出 `toolSchemas.ts`（工具目录、JSON Schema 与编译选项表）与 `toolProcess.ts`（子进程追踪、中止上下文与串行队列）。
+  - 回归测试按主题拆分为独立分组（随开发工具目录一起维护）。
+- **烧录提速与预检合并**：
+  - **合并下载前双次 DLL 预检**：新增 `runWlinkPreflight`（Windows 单次 PowerShell / POSIX 单次 koffi 会话），在同一次 `OpenDevice → CompareVersion → CloseDevice` 会话内完成固件版本检查与目标芯片型号校验（Windows 同步补齐 `expectedDeviceName` CH375 槽位实时核验；缺少 `wchlink.wcfg`/`McuCompilerDll.dll` 或脚本前置准备失败时仅对传统 index-0 OpenOCD 静默放行，原生通道与硬件错误始终 fail-closed），每次单设备下载与批量烧录逐台减少 1 次完整进程与 USB 往返。
+  - **Windows PowerShell C# 桥接程序集缓存**：所有 WCH-Link 枚举、预检、烧录、上下电、DAP 切换与属性页硬件操作的 P/Invoke 封装（含 `Win32.Native.SetDllDirectory`）按位宽与源码哈希原子编译缓存到 `~/.mrvc/ps-cache/`（支持 `MRVC_PS_CACHE_DIR` 覆盖，缓存 DLL 损坏时自动删除自愈，异常时回退内联 `Add-Type`），热路径跳过 `csc.exe` 编译。
+  - **`scanChipDb` 内存缓存**：按 SDK 目录、架构目录及各系列 `NoneOS` / `<series>-flash.json` 的 `mtime` 缓存芯片库解析结果，避免重复扫描 40+ 个 SDK JSON 文件且原地更新既有系列 SDK 时即时失效。
+- **状态栏快捷入口与编译后 FLASH / RAM 占用对比**：
+  - 新增可配置开关 `mrvc.statusBar.enabled`（默认开启）：底部状态栏提供**活动工程与编译配置秒切**（`mrvc.quickSwitchConfig`，点击直接 QuickPick 切换活动配置或工程，无需打开属性页）、一键 **Build / Download**、**WCH-Link 目标**与**最近编译 FLASH/RAM 占用与增减量**（`mrvc.showMemoryUsage`）。
+  - 新增 `src/core/memoryUsage.ts`：解析工程链接脚本（`.ld`，含 CH32H417 括号 `ORIGIN`/`LENGTH` 表达式与 `RAM_CODE` 可执行 SRAM）`MEMORY` 区间与 GNU `size` 输出（优先取最后一张匹配产物的 Berkeley 表），自动计算 FLASH（`text + data`）与 RAM（`data + bss`）占比及相对上次编译的字节增减（如 `Flash 7.0% (+128B) · RAM 3.1% (-16B)`，快照持久化至 `~/.mrvc/memory-snapshots.json` 跨重启与扩展/MCP 共享），并同步在 MCP `mrvc_build`（含 `configs: "all"` 逐配置）成功响应中返回结构化 `memoryUsage` 与 `memorySummary`。
+- **一键生成硬件调试配置（`launch.json`）**：
+  - 新增命令与工程右键菜单 **MRVC: Generate Debug Configuration (launch.json)**（`mrvc.generateDebugConfig`，静态库工程自动拒绝），支持生成 **Cortex-Debug**（`marus25.cortex-debug`，单核工程）与内置 **C/C++ OpenOCD + GDB**（`cppdbg`，直接复用 `ms-vscode.cpptools`）两种配置；双核工程（CH32H417 `wch-dual-core.cfg`）仅提供 `cppdbg` 并提供**独立启动 OpenOCD**（主/从核均可单独 F5，同时配置双核端口、默认 3333/3334 可由 `.kernel` 自定义且校验互异）与**附着到对端已运行的 OpenOCD**（协同双核调试，不重复拉起 OpenOCD，从核自动附加 `set breakpoint always-inserted on`）两种模式——**双核同时调试时须一核选 Launch、对端核选 Attach**（若工作区或对端核的 `.vscode/launch.json` 已存在对端核的双核 Launch 配置，生成当前核时自动将 Attach 置于首位；支持多根工作区、`${workspaceFolder:<Name>}` 与 `${workspaceRoot}` 变量）；所有 `.kernel` 端口与 `openocd.config` 经严格校验防注入；自动带入当前配置主产物（统一规范自定义 `artifactExtension`）、GDB 路径、OpenOCD 及板级配置、经芯片库精准匹配的 MRS SDK `.svd` 文件（ARM 无 SVD 系列不跨架构误配 RISC-V），Linux/macOS 自动注入已绑定 WCH-Link 的 `adapter serial`（双核支持按 `.kernel` `mate` 相对或绝对路径回退继承合法对端核工程绑定）；采用无损 JSONC 片段合并原子写入 `.vscode/launch.json`（保留用户注释与已有配置、支持纯注释/UTF-8 BOM 文件、保留权限与重试、拒绝含悬空链接在内的符号链接）。
+- **SDI PRINT 监视器多探针并发与自动重连**：
+  - `sdiMonitor.ts` 由全局单终端升级为按串口隔离的多会话管理（macOS 归一 `/dev/cu.*` 与 `/dev/tty.*` 键），支持同时监控多台 WCH-Link 的 SDI PRINT 输出；停止命令在存在 ≥2 个会话时弹出选择框支持单独停止或一键全部停止。
+  - 新增设置 `mrvc.sdiPrint.autoReconnect`（默认开启，串口因拔插或烧录复位意外断开时自动轮询重连）与 `mrvc.sdiPrint.timestamps`（默认关闭，按行附加本地 `HH:MM:SS.mmm` 时间戳，支持跨 chunk CRLF 归并）。
+- **双/多 WCH-Link 配置作用域与 Windows 原生 DLL 烧录可靠性修复**：
+  - **资源作用域与绑定优先路由**：`mrvc.wchlink.multiDevice` 与 `mrvc.wchlink.defaultDevice` 声明 `"scope": "resource"`，并新增包含性安全的 `resolveEffectiveWchLinkConfig(projectRoot)`（同时读取子工程本地 `.vscode/settings.json` JSONC），修复多根工作区或父目录下子工程在文件夹级开启 `multiDevice` 被 VS Code 丢弃回退 `index 0` 的问题；已写入 `.vscode/mrvc/wchlink-target.json` 稳定绑定的工程在接入 ≥ 2 台 RV 探针时始终按绑定探针路由（Info 视图、状态栏与 SDI 监视器同步生效），不再因未勾选开关而静默落到 `index 0` 空闲探针。
+  - **Windows `McuCompilerDll` 原生通道时序、句柄生命周期与内核超时加固**：
+    1. 烧录与上下电脚本在调用 `McuCompiler_Opt33VOut` / `Opt50VOut` 前先执行 `McuCompiler_GetDeviceVersion` 初始化 DLL 内部 `g_linkId`，修复 `linkIndex ≥ 1` 探针供电控制必返 `code = 100` 的问题；
+    2. 在 `MRSFunc_FlashOperationExB`（及 `sdiPrint`）自管理会话前显式 `CloseDevice()` 并留出 USB 释放间隔，消除外层 `OpenDevice` 句柄未关导致的 0 µs 强制重开竞态；
+    3. 直接绑定 `WCHLinkDll64.dll` / `WCHLinkDll.dll` 的 `CH375SetTimeoutEx($idx, 2500, 5000, 2500, 2500)`（`StdCall`），补齐 `McuCompilerDll` 硬编码只给 `index 0` 设置内核端点超时而导致 `linkIndex ≥ 1` 无超时的缺陷；
+    4. `runWlinkPreflight` 回传重定位后的真实槽位 `matchedIndex` 并在 `flash.ts` 动态同步 `linkIndex` / `useNativeDll`（兼容 `index 0 ↔ index ≥ 1` 热插拔漂移），预检与正式烧录之间加入 100 ms USB/SDI 稳定间隔；
+    5. 补全 `describeMrsFuncError`（`100..118`、`120..124`、`10002`、`10007`、`10009`）。
+  - **芯片库 `ARM` / `RISC-V` 同名系列消歧与芯片 ID 回退**：修复 `chipdb.ts` 中 `seriesForTemplate` 按字母序扫描架构目录导致 `RISC-V/CH56X`（id=3）、`RISC-V/CH57X`（id=2）误命中 `ARM/CH56X`、`ARM/CH57X`（id=0）使原生通道芯片系列 ID 变 0 的问题；新增 `inferChipIdFromSources` 与预检 `mcuId` 兜底，兼容缺失 `.template` 芯片字段的 EVT 工程。
+- **健壮性修复与细节校正**：
+  - **内存占用读数与调试配置**：GNU `size` 输出同一张表内列出多个文件时按目标产物文件名选取对应行（不再固定取首行而误报其他产物）；链接脚本 `MEMORY` 域解析支持同一行多个区域、跨行 `ORIGIN`/`LENGTH` 表达式、位移/位运算与三元表达式及 GNU ld 合法区域名字符；内存占用快照在扩展与 MCP 侧改用非阻塞锁竞争等待与按主机/存活 PID 的安全过期回收，读写侧持久化失败均输出节流诊断提示；同一工作区存在同名工程时 `launch.json` 调试条目按工程相对目录自动区分，更改构建产物配置或重命名/移动工程目录（旧目录已不存在）后重复生成仍原地幂等更新条目，`.wvproj` 中以 Windows 反斜杠书写的 `mate` 相对路径在 Linux/macOS 上同样正确解析并继承对端核的 WCH-Link 绑定。
+  - **电源/下载槽位校验、工具链同步与实时重载**：Windows 手动掉电复位、下载、固件检测与 MCP 电源/烧录工具对默认单探针 `slot 0` 同样执行 `CH375GetDeviceName` 实时槽位校验并在热插拔漂移至 `slot ≥ 1` 时自动提升到原生通道（缺失或校验失败均 fail-closed 且本地化提示）；属性页、跨工程同步与方案工具链更新在修改 `target.rvGcc` 时自动同步标准 WCH `*.command.prefix`（保留自定义前缀）；单工程编译/清理/单文件编译/清理全部配置与批量重建在执行前实时核验磁盘 `.cproject`，并在文件损坏或缺失时 fail-closed（绝不沿用过期内存模型或先清理再失败）；新建 `CH32V203CCT` 工程在 SDK 缺少 `CH32V205/SRC` 时明确返回警告提示；中文界面下原生通道预检 `mcuId ≥ 10000` 诊断信息全量本地化。
+  - **设置、缓存与 SDI 监视器**：子工程 `.vscode/settings.json` 中嵌套对象形式的 `mrvc.wchlink.*` 同样生效；`MRVC_PS_CACHE_DIR` 仅接受绝对路径（相对值回退默认缓存目录）；临时 PowerShell 脚本写入失败时清理已创建的临时目录；SDI PRINT 监视器在串口先报 `error` 再关闭时仍按断开处理并自动重连，纯 `\r` 换行的输出每行也带时间戳。
+  - **工具链与任务时序容错**：自定义工具链条目字段类型异常、安装路径/版本等设置值类型异常时按缺省值处理，不再中断扩展激活、安装自动填充或工具链选择；`artifactExtension` 读取时去除前导点并拒绝写入带点的值；C 与 C++ 切换时同步镜像非空的 `outputPrefix`，避免自定义输出前缀丢失；`.kernel` 的 GDB 端口只接受合法整数（1–65535）白名单字段；`*.wvproj` 先删后建的原子保存不再把工程逐出（较慢重建时自动恢复）；多配置重编译与构建按实时 `.cproject` 的配置名逐次重新定位，构建期间外部增删改名配置不会重复或漏编；工程树文件监视覆盖 `.kernel` / `*.wvproj`，外部修改即时刷新缓存的核信息。
+  - **MCP 队列与拒绝细化**：只读的配置列表与排除检查不再排在建/烧录队列之后；工程结构写工具纳入串行队列与烧录互斥探测；独立工具链遇到显式多设备参数直接返回需完整 IDE 的说明而不要求确认无法成功的强制烧录；`mrvc_flash` 原生通道在 `.template` 缺芯片信息时优先使用 WCH-Link 实时返回的 MCU 家族 ID（缺失或异常一律拒绝），强制烧录的提示与凭据保留说明与实际行动保持一致。
+
 ## V0.4.1（2026-12-22）
 
 - **IntelliSense 编译数据库轻量换行格式与孤儿清理**：`.vscode/mrvc/cc/*.json`（各工程库、`_shared.json`、`_active.json`）由整行紧凑 JSON 改为**每条编译记录一行**（`[\n  {...},\n  {...}\n]\n`），保持与单行几乎一致的文件体积与 `cpptools` 解析速度，同时避免编辑器打开超长单行卡顿并方便 `Ctrl+F` 检索；每次刷新自动清理 `.vscode/mrvc/cc/` 中已不存在工程（工程名与路径哈希均未匹配且非 `_shared.json`/`_active.json`）的残留 `.json` 文件。

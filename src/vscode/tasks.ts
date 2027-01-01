@@ -5,7 +5,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
-import { ProjectStore, MrsProject, MrsSolution, msg, getInstall } from './projects';
+import { ProjectStore, MrsProject, MrsSolution, msg, getInstall, refreshInstallCache } from './projects';
 import { nodeLogicPath } from './logicPath';
 import { Cproject, duplicateConfigNames, foldPathOnPlatform } from '../core/cproject';
 import { activeDirSharedOutput, buildOutputFiles, generateMakefiles, imageKeepNames, legacyPrintSizeCleanOverride, objectTargetFor, singleFileMakeArg } from '../core/makefile';
@@ -15,7 +15,7 @@ import { recordBuildOutputs, snapshotExistingOutputs } from '../core/outputHisto
 import { t } from '../core/i18n';
 import { buildRecordFile } from '../core/buildLog';
 import { writeBuildTaskWrapper, writeCleanTaskWrapper } from '../core/taskWrapper';
-import { ToolchainInfo, resolveMakeExe, selectToolchain } from '../core/toolchain';
+import { ToolchainInfo, MissingToolchainInfo, findMissingRequestedToolchain, resolveMakeExe, selectToolchain } from '../core/toolchain';
 import { downloadProject } from './flash';
 import type { DownloadPin } from './flash';
 import { linkOpActiveForProject } from './powerCycle';
@@ -115,6 +115,73 @@ export interface BuildAllResult {
   project: string;
   ok: boolean;
   detail: string;
+  /** Set when this project failed because its configured toolchain is not installed */
+  missingToolchainProject?: MrsProject;
+  /** Source of the missing toolchain request ('project' or 'setting') — R20-nit-11 */
+  missingToolchainSource?: 'project' | 'setting';
+}
+
+/** Re-probe the active install ONCE if the requested toolchain appears missing
+ *  (so installing GCC8/GCC12 in MounRiver Studio while VS Code is open takes
+ *  effect immediately without reloading the window).
+ *  R20-P3-20: if `refreshInstallCache()` transiently returns `getInstall() === null`,
+ *  NEVER discard the initial `missing` result (which would fail-open into clean/build). */
+function checkBuildToolchainInstalled(
+  project: MrsProject,
+  cp: Pick<Cproject, 'rvGccVersion' | 'storedPrefix'> & { explicitStoredPrefix?: string },
+  toolchainReq: string
+): { install: ReturnType<typeof getInstall>; missing: MissingToolchainInfo | null } {
+  const storedPrefix = 'explicitStoredPrefix' in cp ? cp.explicitStoredPrefix : cp.storedPrefix;
+  const initialInstall = getInstall();
+  const initialMissing = findMissingRequestedToolchain(initialInstall, toolchainReq, cp.rvGccVersion, storedPrefix);
+  if (initialMissing && initialInstall) {
+    refreshInstallCache();
+    const freshInstall = getInstall();
+    if (typeof project.expireToolchainMemo === 'function') project.expireToolchainMemo();
+    if (!freshInstall) {
+      return { install: null, missing: initialMissing };
+    }
+    const freshMissing = findMissingRequestedToolchain(freshInstall, toolchainReq, cp.rvGccVersion, storedPrefix);
+    return { install: freshInstall, missing: freshMissing };
+  }
+  return { install: initialInstall, missing: initialMissing };
+}
+
+/** Notify the user that the configured toolchain is not installed and offer
+ *  one-click navigation to Project Properties (Target Processor page) so they
+ *  can switch to an installed toolchain. Non-blocking so any build progress
+ *  spinner closes immediately. */
+function promptMissingToolchain(project: MrsProject, missing: MissingToolchainInfo, configName?: string): void {
+  const targetLabel = configName ? `${project.projectName} [${configName}]` : project.projectName;
+  const availableText = missing.available.length ? missing.available.join(', ') : t('toolchainNoneInstalled');
+  const openProps = t('openProjectProperties');
+  if (missing.source === 'setting') {
+    const openSettings = t('openToolchainSettings');
+    void vscode.window
+      .showWarningMessage(
+        t('toolchainNotInstalledSetting', missing.requested, availableText),
+        openProps,
+        openSettings
+      )
+      .then((pick) => {
+        if (pick === openProps) {
+          void vscode.commands.executeCommand('mrvc.configure', { project, page: 'target' });
+        } else if (pick === openSettings) {
+          void vscode.commands.executeCommand('workbench.action.openSettings', 'mrvc.toolchain');
+        }
+      });
+    return;
+  }
+  void vscode.window
+    .showWarningMessage(
+      t('toolchainNotInstalledProject', missing.requested, targetLabel, availableText),
+      openProps
+    )
+    .then((pick) => {
+      if (pick === openProps) {
+        void vscode.commands.executeCommand('mrvc.configure', { project, page: 'target' });
+      }
+    });
 }
 
 interface BatchOptions {
@@ -157,6 +224,12 @@ export function buildMakeArgs(kind: 'build' | 'clean' | 'rebuild', jobs: number,
   }
   args.push(kind === 'clean' ? 'clean' : 'all');
   return args;
+}
+
+/** Type-safe read of `mrvc.toolchain` (non-string or blank values fall back to `'auto'`). */
+function readToolchainSetting(cfg: vscode.WorkspaceConfiguration): string {
+  const raw = cfg.get<unknown>('toolchain', 'auto');
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : 'auto';
 }
 
 /** the `mrvc.build.verbose` value (only the known modes are accepted) */
@@ -358,7 +431,7 @@ export class BuildManager {
    */
   async buildAll(): Promise<void> {
     const cfg = vscode.workspace.getConfiguration('mrvc');
-    const toolchainReq = cfg.get<string>('toolchain', 'auto');
+    const toolchainReq = readToolchainSetting(cfg);
     const jobs = parallelJobsSetting();
     const analysis = cfg.get<boolean>('build.analysis', false);
     return this.runBatch(this.store.all, {
@@ -378,7 +451,7 @@ export class BuildManager {
       return;
     }
     const cfg = vscode.workspace.getConfiguration('mrvc');
-    const toolchainReq = cfg.get<string>('toolchain', 'auto');
+    const toolchainReq = readToolchainSetting(cfg);
     const jobs = parallelJobsSetting();
     const analysis = cfg.get<boolean>('build.analysis', false);
     return this.runBatch(members, {
@@ -393,7 +466,7 @@ export class BuildManager {
   /** Clean then build every loaded project, one project at a time. */
   async rebuildAll(): Promise<void> {
     const cfg = vscode.workspace.getConfiguration('mrvc');
-    const toolchainReq = cfg.get<string>('toolchain', 'auto');
+    const toolchainReq = readToolchainSetting(cfg);
     const jobs = parallelJobsSetting();
     const analysis = cfg.get<boolean>('build.analysis', false);
     return this.runBatch(this.store.all, {
@@ -482,14 +555,38 @@ export class BuildManager {
       return;
     }
     const cfg = vscode.workspace.getConfiguration('mrvc');
-    const toolchainReq = cfg.get<string>('toolchain', 'auto');
+    const toolchainReq = readToolchainSetting(cfg);
     const jobs = parallelJobsSetting();
     const analysis = cfg.get<boolean>('build.analysis', false);
     const verbosity = buildVerbosity();
     const cleanFlags = buildMakeArgs('clean', jobs, verbosity).slice(0, -1);
+    const hasDiskReload = typeof project.reloadIfDiskChanged === 'function';
+    // P3-1: fail-closed when `.cproject` was deleted or corrupted ahead of the
+    // file watcher — never fall back to cached configuration names and clean
+    // Phase 1 before failing with ENOENT in Phase 2. Lightweight unit-test stubs
+    // without `reloadIfDiskChanged` keep the in-memory fallback.
+    if (hasDiskReload) {
+      try {
+        project.reloadIfDiskChanged();
+      } catch (e) {
+        vscode.window.showErrorMessage(t('makefileGenFailed', msg(e)));
+        return;
+      }
+    }
+    const readLiveConfigNames = (): string[] =>
+      hasDiskReload || fs.existsSync(path.join(project.root, '.cproject'))
+        ? Cproject.load(project.root, { repairProject: false }).configurationNames
+        : project.cproject.configurationNames;
     // file order — index 0 is the ACTIVE configuration, and every name is
-    // also that configuration's output directory (MRS: name = 输出目录名)
-    const names = project.cproject.configurationNames;
+    // also that configuration's output directory (MRS: name = 输出目录名).
+    // R19-P3-10: read live `.cproject` from disk instead of watcher-cached names.
+    let names: string[];
+    try {
+      names = readLiveConfigNames();
+    } catch (e) {
+      vscode.window.showErrorMessage(t('makefileGenFailed', msg(e)));
+      return;
+    }
     if (!names.length) {
       vscode.window.showErrorMessage(t('makefileGenFailed', '.cproject: no <cconfiguration> found'));
       return;
@@ -502,6 +599,38 @@ export class BuildManager {
     const dupes = duplicateConfigNames(names);
     if (dupes.length) {
       void vscode.window.showWarningMessage(t('cfgDuplicateBuildNotice', dupes.join('", "'), project.projectName));
+    }
+
+    // Pre-flight every configuration's toolchain BEFORE phase 1: a rebuild
+    // must not clean configurations whose build will then be refused for a
+    // missing toolchain. (Phase 2 keeps its own per-config check as a guard
+    // against changes made while the clean phase runs.)
+    let effectiveInstall = install;
+    let effectiveMakeExe = makeExe;
+    for (let i = 0; i < names.length; i++) {
+      let cpCfg: Cproject | undefined;
+      try {
+        cpCfg = Cproject.loadConfigAt(project.root, i, { repairProject: false });
+      } catch (e) {
+        // R22-P3-8: fail closed BEFORE Phase 1 cleans any configuration whenever
+        // a real on-disk `.cproject` has an unloadable configuration (e.g. a
+        // non-active `<cconfiguration>` missing `<toolChain>`).
+        if (hasDiskReload || fs.existsSync(path.join(project.root, '.cproject'))) {
+          vscode.window.showErrorMessage(t('makefileGenFailed', msg(e)));
+          return;
+        }
+        continue; // lightweight unit-test stub without on-disk `.cproject`
+      }
+      if (!cpCfg) continue;
+      const tcCheck = checkBuildToolchainInstalled(project, cpCfg, toolchainReq);
+      if (tcCheck.missing) {
+        promptMissingToolchain(project, tcCheck.missing, cpCfg.configName ?? names[i]);
+        return;
+      }
+      if (tcCheck.install) {
+        effectiveInstall = tcCheck.install;
+        effectiveMakeExe = resolveMakeExe(effectiveInstall) ?? effectiveMakeExe;
+      }
     }
 
     // from the first clean on, a make may run: hold the single-build guard
@@ -521,12 +650,12 @@ export class BuildManager {
         // everything anyway
         if (!fs.existsSync(path.join(dir, 'makefile'))) break;
         const cleanTask = new vscode.Task(
-          { type: 'mrvc-clean', project: project.projectName, root: project.root },
+          { type: 'mrvc-clean', configName: name, project: project.projectName, root: project.root },
           `MRVC: clean [${name}] - ${project.projectName}`,
           'MRVC',
           wrapperExecution(
-            this.writeCleanWrapper(project.root, dir, makeExe, cleanFlags, install.label),
-            [install.makeBin, process.env['PATH'] ?? ''].filter(Boolean).join(path.delimiter)
+            this.writeCleanWrapper(project.root, dir, effectiveMakeExe, cleanFlags, effectiveInstall.label),
+            [effectiveInstall.makeBin, process.env['PATH'] ?? ''].filter(Boolean).join(path.delimiter)
           ),
           []
         );
@@ -562,11 +691,24 @@ export class BuildManager {
 
       // ---- phase 2: build every configuration, first failure aborts ----
       // reload the project being built (NOT store.active: it can change while
-      // the clean phase awaits); the config models below must come from this
-      // project's fresh XML (round16 perf P1 review)
+      // the clean phase awaits); re-read live `.cproject` configuration names
+      // so configurations added/renamed/deleted during Phase 1 are reflected
+      // accurately (R19-P3-10).
       this.store.reloadProjectQuiet(project);
-      for (let i = 0; i < names.length; i++) {
-        const name = names[i];
+      let phase2Names: string[];
+      try {
+        phase2Names = readLiveConfigNames();
+      } catch (e) {
+        vscode.window.showErrorMessage(t('makefileGenFailed', msg(e)));
+        return;
+      }
+      if (!phase2Names.length) {
+        vscode.window.showErrorMessage(t('makefileGenFailed', '.cproject: no <cconfiguration> found'));
+        return;
+      }
+      let builtCount = 0;
+      for (let i = 0; i < phase2Names.length; i++) {
+        const name = phase2Names[i];
         if (token?.isCancellationRequested) {
           vscode.window.showInformationMessage(t('buildCancelled', project.projectName));
           return;
@@ -578,13 +720,35 @@ export class BuildManager {
         let cpConfig: Cproject;
         let tc: ToolchainInfo | null;
         let generated: ReturnType<typeof generateMakefiles> | undefined;
+        let liveIdx = i;
         try {
+          // R17-P3-11 / R18-P3-13: re-read live `.cproject` from disk on every
+          // iteration (never stale watcher-cached `project.cproject`) and verify
+          // `cpConfig.configName === name` so external reorders/renames mid-Phase-2
+          // never duplicate one configuration or silently skip another.
+          const liveNames = readLiveConfigNames();
+          liveIdx = liveNames[i] === name ? i : liveNames.indexOf(name);
+          if (liveIdx < 0) {
+            throw new Error(`configuration [${name}] no longer exists in .cproject`);
+          }
           // repairProject:false — the caller just reloaded the project (472)
           // and this is a read/build model; the default would re-run the
           // stale-link repair probe once per configuration (round16 perf P1,
           // same flag deleteAllConfigsOne already passes)
-          cpConfig = Cproject.loadConfigAt(project.root, i, { repairProject: false });
-          tc = selectToolchain(install, toolchainReq, cpConfig.rvGccVersion, cpConfig.storedPrefix);
+          cpConfig = Cproject.loadConfigAt(project.root, liveIdx, { repairProject: false });
+          if (cpConfig.configName !== name) {
+            throw new Error(`configuration index ${liveIdx} resolved to [${cpConfig.configName}] instead of [${name}]`);
+          }
+          const tcCheck = checkBuildToolchainInstalled(project, cpConfig, toolchainReq);
+          if (tcCheck.missing) {
+            promptMissingToolchain(project, tcCheck.missing, cpConfig.configName);
+            return;
+          }
+          if (tcCheck.install) {
+            effectiveInstall = tcCheck.install;
+            effectiveMakeExe = resolveMakeExe(effectiveInstall) ?? effectiveMakeExe;
+          }
+          tc = selectToolchain(effectiveInstall, toolchainReq, cpConfig.rvGccVersion, cpConfig.storedPrefix);
         } catch (e) {
           vscode.window.showErrorMessage(t('makefileGenFailed', msg(e)));
           return;
@@ -606,23 +770,33 @@ export class BuildManager {
         const buildDir = path.join(project.root, cpConfig.configName);
         const candidateOutputs = generated?.outputs ?? candidateBuildOutputs(cpConfig);
         const preBuildSnap = snapshotExistingOutputs(buildDir, candidateOutputs);
+        const recordFile =
+          liveIdx === 0 ? buildRecordFile(project.root) : sideRecordFile(project.root, 'mrvc-rebuildall-config-record.log');
         const wrapper = this.writeBuildWrapper(
           project.root,
           buildDir,
-          makeExe,
+          effectiveMakeExe,
           buildMakeArgs('build', jobs, verbosity),
           // only the ACTIVE configuration's build feeds the canonical record —
           // later configurations must not overwrite what download target
           // resolution and "Show Full Build Output" read
-          i === 0 ? buildRecordFile(project.root) : sideRecordFile(project.root, 'mrvc-rebuildall-config-record.log'),
-          install.label,
+          recordFile,
+          effectiveInstall.label,
           cpConfig.artifactType === 'staticLib' ? t('buildFinished', `${cpConfig.targetName}.a`) : undefined
         );
         const task = new vscode.Task(
-          { type: 'mrvc-build', task: `MRVC: build [${name}]`, project: project.projectName, root: project.root },
+          {
+            type: 'mrvc-build',
+            task: `MRVC: build [${name}]`,
+            configName: cpConfig.configName,
+            configIndex: liveIdx,
+            recordFile,
+            project: project.projectName,
+            root: project.root,
+          },
           `MRVC: build [${name}] - ${project.projectName}`,
           'MRVC',
-          wrapperExecution(wrapper, [path.join(tc.dir, 'bin'), install.makeBin, process.env['PATH'] ?? ''].filter(Boolean).join(path.delimiter), buildDir),
+          wrapperExecution(wrapper, [path.join(tc.dir, 'bin'), effectiveInstall.makeBin, process.env['PATH'] ?? ''].filter(Boolean).join(path.delimiter), buildDir),
           ['$mrvcgcc']
         );
         task.group = vscode.TaskGroup.Build;
@@ -654,8 +828,9 @@ export class BuildManager {
           vscode.window.showErrorMessage(t('rebuildAllBuildFailed', name, code ?? 'unknown'));
           return;
         }
+        builtCount++;
       }
-      vscode.window.showInformationMessage(t('rebuildAllConfigsDone', project.projectName, names.length));
+      vscode.window.showInformationMessage(t('rebuildAllConfigsDone', project.projectName, builtCount));
     } finally {
       this.releaseBuild(buildKey, guardToken);
     }
@@ -698,6 +873,15 @@ export class BuildManager {
       vscode.window.showErrorMessage(t('makeNotFound', install?.makeBin ?? '?'));
       return;
     }
+    // R21-P3-9: refresh `.cproject` ahead of the file watcher so externally
+    // added, removed, or renamed configurations are cleaned accurately (failing
+    // closed when `.cproject` is missing or corrupt).
+    try {
+      project.reloadIfDiskChanged?.();
+    } catch (e) {
+      vscode.window.showErrorMessage(t('makefileGenFailed', msg(e)));
+      return;
+    }
     const cleanFlags = buildMakeArgs('clean', parallelJobsSetting(), buildVerbosity()).slice(0, -1);
     const names = project.cproject.configurationNames;
     const dupes = duplicateConfigNames(names);
@@ -717,7 +901,7 @@ export class BuildManager {
         // never built — nothing to clean in this configuration
         if (!fs.existsSync(path.join(dir, 'makefile'))) continue;
         const cleanTask = new vscode.Task(
-          { type: 'mrvc-clean', project: project.projectName, root: project.root },
+          { type: 'mrvc-clean', configName: name, project: project.projectName, root: project.root },
           `MRVC: clean [${name}] - ${project.projectName}`,
           'MRVC',
           wrapperExecution(
@@ -875,7 +1059,8 @@ export class BuildManager {
     if (install) {
       // which installation the batch uses — the two install settings are
       // either-or, so make the active one visible up front
-      channel.appendLine('MRS: ' + install.label + ' (' + install.root + ')');
+      const verTag = install.mrsVersion ? ` ${install.mrsVersion}` : '';
+      channel.appendLine('MRS: ' + install.label + verTag + ' (' + install.root + ')');
     }
     this.buildAllRunning = true;
     const results: BuildAllResult[] = [];
@@ -912,12 +1097,48 @@ export class BuildManager {
       vscode.window.showWarningMessage(t('batchCancelled', opts.label, results.length - failed.length, results.length, failed.length));
     } else if (failed.length) {
       const names = failed.map((r) => r.project).join(', ');
+      // R20-nit-7 / R20-nit-11: surface ALL projects with a missing toolchain
+      // (single -> jump directly; multiple -> QuickPick selector) and also offer
+      // "Open Toolchain Settings" whenever `mrvc.toolchain` triggered the block.
+      const missingResults = failed.filter((r) => r.missingToolchainProject);
+      const missingTargets = missingResults.map((r) => r.missingToolchainProject!);
+      const hasSettingSource = missingResults.some((r) => r.missingToolchainSource === 'setting');
+      const openProps =
+        missingTargets.length === 1
+          ? t('openProjectProperties')
+          : missingTargets.length > 1
+            ? t('openProjectPropertiesCount', String(missingTargets.length))
+            : undefined;
+      const openSettings = hasSettingSource ? t('openToolchainSettings') : undefined;
+      const buttons = [
+        ...(openProps ? [openProps] : []),
+        ...(openSettings ? [openSettings] : []),
+        'Show Output',
+      ];
       void vscode.window
         .showWarningMessage(
           t('batchFinishedFailed', opts.label, results.length - failed.length, results.length, failed.length, names),
-          'Show Output'
+          ...buttons
         )
-        .then((pick) => pick === 'Show Output' && channel.show(true));
+        .then(async (pick) => {
+          if (pick === 'Show Output') {
+            channel.show(true);
+          } else if (openSettings && pick === openSettings) {
+            void vscode.commands.executeCommand('workbench.action.openSettings', 'mrvc.toolchain');
+          } else if (openProps && pick === openProps && missingTargets.length) {
+            if (missingTargets.length === 1) {
+              void vscode.commands.executeCommand('mrvc.configure', { project: missingTargets[0], page: 'target' });
+            } else {
+              const picked = await vscode.window.showQuickPick(
+                missingTargets.map((proj) => ({ label: proj.projectName, description: proj.root, project: proj })),
+                { placeHolder: t('pickMissingToolchainProject') }
+              );
+              if (picked) {
+                void vscode.commands.executeCommand('mrvc.configure', { project: picked.project, page: 'target' });
+              }
+            }
+          }
+        });
     } else {
       vscode.window.showInformationMessage(t('batchFinishedAll', opts.label, results.length, seconds));
     }
@@ -925,11 +1146,34 @@ export class BuildManager {
 
   /** Clean one project, then build it fresh; a failed clean fails the rebuild. */
   private async rebuildOne(p: MrsProject, install: NonNullable<ReturnType<typeof getInstall>>, toolchainReq: string, jobs: number, analysis: boolean): Promise<BuildAllResult> {
-    const cleaned = await this.cleanOne(p, install);
+    // R20-P3-16: refresh `.cproject` from disk BEFORE the pre-clean toolchain
+    // gate so external edits (MRS / git / MCP) are caught before `cleanOne` wipes outputs.
+    try {
+      if (typeof p.reloadIfDiskChanged === 'function') p.reloadIfDiskChanged();
+      else if (fs.existsSync(path.join(p.root, '.cproject')) && typeof p.reload === 'function') p.reload();
+    } catch (e) {
+      return { project: p.projectName, ok: false, detail: msg(e) };
+    }
+    // Detect a missing toolchain BEFORE cleaning: a rebuild must not wipe the
+    // outputs it then refuses to regenerate (matches single-project Rebuild,
+    // whose toolchain check runs before its clean task).
+    const tcCheck = checkBuildToolchainInstalled(p, p.cproject, toolchainReq);
+    if (tcCheck.missing) {
+      const avail = tcCheck.missing.available.length ? tcCheck.missing.available.join(', ') : t('toolchainNoneInstalled');
+      return {
+        project: p.projectName,
+        ok: false,
+        detail: t('toolchainMissingBatchDetail', tcCheck.missing.requested, avail),
+        missingToolchainProject: p,
+        missingToolchainSource: tcCheck.missing.source,
+      };
+    }
+    const effective = tcCheck.install ?? install;
+    const cleaned = await this.cleanOne(p, effective);
     if (!cleaned.ok) {
       return { project: p.projectName, ok: false, detail: `clean failed: ${cleaned.detail}` };
     }
-    return this.buildOne(p, install, toolchainReq, jobs, analysis);
+    return this.buildOne(p, effective, toolchainReq, jobs, analysis);
   }
 
   /** Delete output entries (keepImages: spare 工程名.hex/.bin); never throws. */
@@ -1043,6 +1287,13 @@ export class BuildManager {
     if (anyBuildActive(p.root)) {
       return Promise.resolve({ project: p.projectName, ok: true, detail: t('buildBusySkip') });
     }
+    // R4-P3-3: refresh `.cproject` from disk if changed ahead of the file
+    // watcher so batch Clean All targets the live active configuration directory.
+    try {
+      if (typeof p.reloadIfDiskChanged === 'function') p.reloadIfDiskChanged();
+    } catch (e) {
+      return Promise.resolve({ project: p.projectName, ok: false, detail: msg(e) });
+    }
     if (!fs.existsSync(path.join(p.buildDir, 'makefile'))) {
       return Promise.resolve({ project: p.projectName, ok: true, detail: t('nothingToClean') });
     }
@@ -1058,7 +1309,7 @@ export class BuildManager {
     let task: vscode.Task;
     try {
       task = new vscode.Task(
-        { type: 'mrvc-clean-all', project: p.projectName, root: p.root },
+        { type: 'mrvc-clean-all', configName: p.cproject.configName, project: p.projectName, root: p.root },
         'MRVC: Clean All',
         'MRVC',
         wrapperExecution(
@@ -1146,6 +1397,7 @@ export class BuildManager {
     if (anyBuildActive(p.root)) return Promise.resolve(fail(t('buildAlreadyRunning', p.projectName)));
     let toolchainBinDir = '';
     let buildDir = '';
+    let effectiveInstall = install;
     let generated: ReturnType<typeof generateMakefiles> | undefined;
     try {
       p.reload();
@@ -1155,7 +1407,17 @@ export class BuildManager {
       // record the make's outputs under the NEW configuration's directory
       // (round16 perf P1 review P3-1, same class as runInner)
       buildDir = p.buildDir;
-      const tc = p.toolchain(install, toolchainReq);
+      const tcCheck = checkBuildToolchainInstalled(p, p.cproject, toolchainReq);
+      if (tcCheck.missing) {
+        const avail = tcCheck.missing.available.length ? tcCheck.missing.available.join(', ') : t('toolchainNoneInstalled');
+        return Promise.resolve({
+          ...fail(t('toolchainMissingBatchDetail', tcCheck.missing.requested, avail)),
+          missingToolchainProject: p,
+          missingToolchainSource: tcCheck.missing.source,
+        });
+      }
+      if (tcCheck.install) effectiveInstall = tcCheck.install;
+      const tc = p.toolchain(effectiveInstall, toolchainReq);
       if (!tc) return Promise.resolve(fail('no RISC-V toolchain found'));
       toolchainBinDir = path.join(tc.dir, 'bin');
       generated = generateMakefiles(p.cproject, tc, { analysis });
@@ -1179,12 +1441,19 @@ export class BuildManager {
     }
     let task: vscode.Task;
     try {
-      const wrapper = this.writeBuildWrapper(p.root, buildDir, resolveMakeExe(install), buildMakeArgs('build', jobs, buildVerbosity()), buildRecordFile(p.root), install.label);
+      const wrapper = this.writeBuildWrapper(p.root, buildDir, resolveMakeExe(effectiveInstall), buildMakeArgs('build', jobs, buildVerbosity()), buildRecordFile(p.root), effectiveInstall.label);
       task = new vscode.Task(
-        { type: 'mrvc-build-all', project: p.projectName, root: p.root },
+        {
+          type: 'mrvc-build-all',
+          configName: p.cproject.configName,
+          configIndex: 0,
+          recordFile: buildRecordFile(p.root),
+          project: p.projectName,
+          root: p.root,
+        },
         'MRVC: Build All',
         'MRVC',
-        wrapperExecution(wrapper, [toolchainBinDir, install.makeBin, process.env['PATH'] ?? ''].filter(Boolean).join(path.delimiter), buildDir),
+        wrapperExecution(wrapper, [toolchainBinDir, effectiveInstall.makeBin, process.env['PATH'] ?? ''].filter(Boolean).join(path.delimiter), buildDir),
         ['$mrvcgcc']
       );
       task.presentationOptions = { reveal: vscode.TaskRevealKind.Silent, panel: vscode.TaskPanelKind.Shared, clear: true };
@@ -1296,8 +1565,28 @@ export class BuildManager {
   ): Promise<void> {
     if (token?.isCancellationRequested) return;
 
-    const install = getInstall();
-    const tc = project.toolchain(install, vscode.workspace.getConfiguration('mrvc').get('toolchain', 'auto'));
+    // R20-P3-19 / R4-P3-3: reload from disk when `.cproject` changed ahead of
+    // the file watcher for `clean` as well as `build`/`rebuild` so Clean targets
+    // the live active configuration/output directory (clean still bypasses the
+    // missing-toolchain gate below).
+    try {
+      if (typeof project.reloadIfDiskChanged === 'function') project.reloadIfDiskChanged();
+    } catch (e) {
+      vscode.window.showErrorMessage(t('makefileGenFailed', msg(e)));
+      return;
+    }
+    const rawTc = vscode.workspace.getConfiguration('mrvc').get<unknown>('toolchain', 'auto');
+    const toolchainReq = typeof rawTc === 'string' && rawTc.trim() ? rawTc.trim() : 'auto';
+    let install = getInstall();
+    if (kind !== 'clean') {
+      const tcCheck = checkBuildToolchainInstalled(project, project.cproject, toolchainReq);
+      install = tcCheck.install;
+      if (tcCheck.missing) {
+        promptMissingToolchain(project, tcCheck.missing);
+        return;
+      }
+    }
+    const tc = project.toolchain(install, toolchainReq);
     if (!tc) {
       vscode.window.showErrorMessage(t('noToolchainFound'));
       return;
@@ -1380,7 +1669,15 @@ export class BuildManager {
               buildDir
             );
     const task = new vscode.Task(
-      { type: 'mrvc-build', task: target, project: project.projectName, root: project.root },
+      {
+        type: 'mrvc-build',
+        task: target,
+        configName: project.cproject.configName,
+        configIndex: 0,
+        ...(kind !== 'clean' ? { recordFile: buildRecordFile(project.root) } : {}),
+        project: project.projectName,
+        root: project.root,
+      },
       project.projectName ? `${target} - ${project.projectName}` : target,
       'MRVC',
       shell,
@@ -1393,7 +1690,7 @@ export class BuildManager {
         // visible clean task first, then the full build — a failed clean must
         // not masquerade as a successful rebuild
       const cleanTask = new vscode.Task(
-        { type: 'mrvc-clean', project: project.projectName, root: project.root },
+        { type: 'mrvc-clean', configName: project.cproject.configName, project: project.projectName, root: project.root },
         `MRVC: clean - ${project.projectName}`,
           'MRVC',
           wrapperExecution(this.writeCleanWrapper(project.root, buildDir, makeExe, cleanFlags, install.label), envPath),
@@ -1516,6 +1813,18 @@ export class BuildManager {
       vscode.window.showErrorMessage(t('compileFileNotSource', base));
       return;
     }
+    // Reload from disk when `.cproject`/`.project` changed ahead of the watcher:
+    // the eligibility checks below (logic path, build exclusion, output dir)
+    // and the toolchain precheck must use the live model, and a corrupt/missing
+    // `.cproject` fails closed before any precheck or makefile write.
+    if (typeof project.reloadIfDiskChanged === 'function') {
+      try {
+        project.reloadIfDiskChanged();
+      } catch (e) {
+        vscode.window.showErrorMessage(t('makefileGenFailed', msg(e)));
+        return;
+      }
+    }
     // the tree row's logic keying: a root-INTERNAL link's children carry the
     // link root in linkedName — the makefile rule (and the obj/ path) exists
     // under the LINK logic dir, not the physical directory the row's fsPath
@@ -1587,8 +1896,22 @@ export class BuildManager {
     buildKey: string,
     token?: vscode.CancellationToken
   ): Promise<void> {
-    const install = getInstall();
-    const tc = project.toolchain(install, vscode.workspace.getConfiguration('mrvc').get('toolchain', 'auto'));
+    const rawTc = vscode.workspace.getConfiguration('mrvc').get<unknown>('toolchain', 'auto');
+    const toolchainReq = typeof rawTc === 'string' && rawTc.trim() ? rawTc.trim() : 'auto';
+    // R20-P3-19: reload from disk when `.cproject` changed ahead of the watcher.
+    try {
+      if (typeof project.reloadIfDiskChanged === 'function') project.reloadIfDiskChanged();
+    } catch (e) {
+      vscode.window.showErrorMessage(t('makefileGenFailed', msg(e)));
+      return;
+    }
+    const tcCheck = checkBuildToolchainInstalled(project, project.cproject, toolchainReq);
+    const install = tcCheck.install;
+    if (tcCheck.missing) {
+      promptMissingToolchain(project, tcCheck.missing);
+      return;
+    }
+    const tc = project.toolchain(install, toolchainReq);
     if (!tc) {
       vscode.window.showErrorMessage(t('noToolchainFound'));
       return;

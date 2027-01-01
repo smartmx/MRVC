@@ -137,6 +137,52 @@ try {
   check('info: a download without SDIPrintf changes the row', rows[2].iconPath.id === 'circle-slash');
   resetSdiPrintfStatus();
 
+  // 5b. 0.4.2 MRS 3.2.0 config row: version suffix; the MRSResources line is for the split layout only
+  {
+    const origSelect32 = projectsStub.selectMrsInstall;
+    try {
+      projectsStub.selectMrsInstall = () => ({
+        install: {
+          label: 'MounRiver Studio 3',
+          kind: 'ide',
+          root: 'D:/MRS32',
+          ideRoot: 'D:/MRS32/IDE',
+          resourcesDir: 'D:/MRS32/MRSResources',
+          appResourcesDir: 'D:/MRS32/IDE/resources/app/resources/win32',
+          mrsVersion: '3.2.0',
+          layout: 'mrs3.2',
+          toolchains: [],
+        },
+        pinnedFellBack: undefined,
+      });
+      rows = view.getChildren();
+      check(
+        'info: split MRS 3.2 config row shows version suffix and the MRSResources path',
+        String(rows[0].label).includes('(3.2.0)') && String(rows[0].tooltip).includes('MRSResources: D:/MRS32/MRSResources')
+      );
+      projectsStub.selectMrsInstall = () => ({
+        install: {
+          label: 'MounRiver Studio 3',
+          kind: 'ide',
+          root: '/opt/MRS32',
+          resourcesDir: '/opt/MRS32/resources/app/resources/linux',
+          appResourcesDir: '/opt/MRS32/resources/app/resources/linux',
+          mrsVersion: '3.2.0',
+          layout: 'mrs3.2',
+          toolchains: [],
+        },
+        pinnedFellBack: undefined,
+      });
+      rows = view.getChildren();
+      check(
+        'info: single-tree MRS 3.2 config row shows version but no bogus MRSResources line',
+        String(rows[0].label).includes('(3.2.0)') && !String(rows[0].tooltip).includes('MRSResources:')
+      );
+    } finally {
+      projectsStub.selectMrsInstall = origSelect32;
+    }
+  }
+
   // 6. no active project: the reset row degrades to a dash without a command
   const emptyView = new InfoTreeProvider({ active: undefined });
   rows = emptyView.getChildren();
@@ -169,7 +215,8 @@ try {
       Boolean(wRowReqIde) && /Requires MounRiver IDE/i.test(String(wRowReqIde.label)) && wRowReqIde.iconPath.id === 'warning'
     );
     projectsStub.selectMrsInstall = origSelect;
-    // 7c. bound project with multiDevice=true -> shows bound label; with multiDevice=false -> shows (multi-device off)
+    // 7c. bound project displays active bound label regardless of multiDevice switch
+    // (explicit saved project bindings route downloads even when multiDevice is false)
     writeWchLinkBinding(tmpProj, { deviceId: 'sn:INFO_LINK1', label: '#0 WCH-Link [SN:INFO_LINK1]' });
     settings = { 'wchlink.multiDevice': true };
     rows = boundView.getChildren();
@@ -178,12 +225,13 @@ try {
     rows = boundView.getChildren();
     const wRowBoundOff = rows.find((r) => r.description === 'WCH-Link');
     check(
-      'info: bound project displays bound label (multi on) and multi-device-off tag (multi off)',
+      'info: bound project displays active bound label with multi on and multi off',
       Boolean(wRowBoundOn) &&
         String(wRowBoundOn.label).includes('INFO_LINK1') &&
         Boolean(wRowBoundOff) &&
         String(wRowBoundOff.label).includes('INFO_LINK1') &&
-        /multi-device off/i.test(String(wRowBoundOff.label))
+        !/multi-device off/i.test(String(wRowBoundOff.label)) &&
+        wRowBoundOff.command?.command === 'mrvc.selectWchLink'
     );
     settings = {};
   } finally {

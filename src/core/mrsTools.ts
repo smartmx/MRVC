@@ -1,15 +1,21 @@
 /**
  * MRS Tools launcher paths (pure Node) — resolves the external tools that
- * MRS2/MRS3's Tools menu starts. Two layouts, matching MRS:
- *   component layout: <res>/components/WCH/Others/<comp>/default/<exe>
- *   flat others layout: <res>/others/<dir>/<exe>
+ * MRS2/MRS3's Tools menu starts across both classic (<= 3.1.0) and MRS 3.2.0+
+ * layouts:
+ *   classic <= 3.1.0:
+ *     component layout: <res>/components/WCH/Others/<comp>/default/<exe>
+ *     flat others:      <appRes>/others/<dir>/<exe>
+ *   MRS 3.2.0+:
+ *     flat components:  <components>/<LinkUtility|ISPTool|WCHTouchKeyTool|WCHGUIDesigner|WCHToolKit>/default/<exe>
+ *     flat others:      <appRes>/others/HexBinStudio/HexBinStudio.exe
+ *     COMTransmit:      external WCH app (`C:\WCH.CN\App\COMTransmit*\COMTransmit.exe`) when not bundled
  * Every entry is existence-checked: the GUI tools ship only in the Windows
  * installs, so on Linux/macOS (and for a standalone toolchain root) all of
  * them resolve to '' and the commands degrade to a not-found message.
  */
 import * as fs from 'fs';
 import * as path from 'path';
-import { MrsInstall } from './toolchain';
+import { appResourcesDirOf, isMrsVersionAtLeast, MrsInstall, resolveWchComponentDir, WchComponentKey } from './toolchain';
 
 export interface MrsTools {
   linkUtility: string;
@@ -24,27 +30,57 @@ export interface MrsTools {
   wchToolKit: string;
 }
 
+/** Optional external COMTransmit lookup (matching MRS 3.2.0's `callComTransmit`
+ *  which scans `C:\WCH.CN\App\COMTransmit*\COMTransmit.exe` after COMTransmit
+ *  was unbundled from the IDE tree). */
+function findExternalComTransmit(appBase = 'C:\\WCH.CN\\App'): string {
+  try {
+    if (!fs.existsSync(appBase)) return '';
+    for (const entry of fs.readdirSync(appBase)) {
+      if (!entry.toLowerCase().includes('comtransmit')) continue;
+      const cand = path.join(appBase, entry, 'COMTransmit.exe');
+      if (fs.existsSync(cand)) return cand;
+    }
+  } catch {
+    // ignore unreadable directory
+  }
+  return '';
+}
+
 /** resolve every tool executable; empty string = that component is missing.
  *  linkUtility is existence-checked like the rest (0.3.7 round1 P3.1 exposed
  *  it: `install.linkUtilityExe` is only the EXPECTED path, and the old
  *  all-six gate happened to mask the unchecked value — with one key per tool
  *  it would have shown a launcher whose exe is absent) */
-export function resolveMrsTools(install: MrsInstall): MrsTools {
-  const wchOthers = path.join(install.resourcesDir, 'components', 'WCH', 'Others');
-  const othersFlat = path.join(install.resourcesDir, 'others');
-  const tool = (base: string, rel: string): string => {
-    const p = path.join(base, rel);
+export function resolveMrsTools(install: MrsInstall, opts?: { externalAppBase?: string }): MrsTools {
+  const appRes = appResourcesDirOf(install);
+  const othersFlat = path.join(appRes, 'others');
+  const compTool = (key: WchComponentKey, exeName: string): string => {
+    const p = path.join(resolveWchComponentDir(install, key), exeName);
     return fs.existsSync(p) ? p : '';
   };
-  const linkUtility = install.linkUtilityExe ?? '';
+  const flatTool = (rel: string): string => {
+    const p = path.join(othersFlat, rel);
+    return fs.existsSync(p) ? p : '';
+  };
+  const linkUtilityCand = install.linkUtilityExe ?? '';
+  const linkUtility =
+    linkUtilityCand && fs.existsSync(linkUtilityCand)
+      ? linkUtilityCand
+      : compTool('LinkUtility', 'WCH-LinkUtility.exe');
+  const isMrs32 = install.layout === 'mrs3.2' || isMrsVersionAtLeast(install.mrsVersion, 3, 2, 0);
+  const bundledComTransmit = flatTool(path.join('COMTransmit', 'COMTransmit.exe'));
+  const comTransmit =
+    bundledComTransmit ||
+    (isMrs32 && install.kind === 'ide' ? findExternalComTransmit(opts?.externalAppBase) : '');
   return {
-    linkUtility: linkUtility && fs.existsSync(linkUtility) ? linkUtility : '',
-    ispStudio: tool(wchOthers, path.join('WCHISPTool', 'default', 'WchIspStudio.exe')),
-    touchkeyTool: tool(wchOthers, path.join('WCHTouchKeyTool', 'default', 'WCHTouchKeyTool.exe')),
-    uiDesigner: tool(wchOthers, path.join('WCHGUIDesigner', 'default', 'WCHGUIDesigner.exe')),
-    hexBinStudio: tool(othersFlat, path.join('HexBinStudio', 'HexBinStudio.exe')),
-    comTransmit: tool(othersFlat, path.join('COMTransmit', 'COMTransmit.exe')),
-    wchToolKit: tool(wchOthers, path.join('WCHToolKit', 'default', 'WCHToolKit.exe')),
+    linkUtility,
+    ispStudio: compTool('ISPTool', 'WchIspStudio.exe'),
+    touchkeyTool: compTool('WCHTouchKeyTool', 'WCHTouchKeyTool.exe'),
+    uiDesigner: compTool('WCHGUIDesigner', 'WCHGUIDesigner.exe'),
+    hexBinStudio: flatTool(path.join('HexBinStudio', 'HexBinStudio.exe')),
+    comTransmit,
+    wchToolKit: compTool('WCHToolKit', 'WCHToolKit.exe'),
   };
 }
 

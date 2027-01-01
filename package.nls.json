@@ -89,5 +89,8 @@
   "command.mrvc.file.delete.title": "Delete",
   "command.mrvc.file.reveal.title": "Open Containing Folder",
   "command.mrvc.excludeFromBuild.title": "Exclude From Build",
-  "command.mrvc.includeFromBuild.title": "Include From Build"
+  "command.mrvc.includeFromBuild.title": "Include From Build",
+  "command.mrvc.quickSwitchConfig.title": "Switch Active Build Configuration",
+  "command.mrvc.showMemoryUsage.title": "Show Last FLASH/RAM Usage",
+  "command.mrvc.generateDebugConfig.title": "Generate Debug Configuration (launch.json)"
 }

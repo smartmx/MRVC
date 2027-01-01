@@ -388,21 +388,29 @@ export class Cproject {
     return kind.includes('buildArtefactType.staticLib') ? 'staticLib' : 'exe';
   }
 
-  /** artifact extension (inner configuration attribute, default "elf") */
+  /** artifact extension (inner configuration attribute, default "elf"; strips leading dots for R16-P3-10 parity) */
   get artifactExtension(): string {
-    return this.buildConfigEl.attr('artifactExtension') ?? 'elf';
+    const raw = (this.buildConfigEl.attr('artifactExtension') ?? 'elf').trim().replace(/^\.+/, '');
+    return raw || 'elf';
   }
 
   /** C/C++ linker <tool> elements — where MRS2 stores outputPrefix */
   private linkerToolEls(): XElement[] {
     if (!this.toolChain) return [];
-    return this.toolChain.childrenNamed('tool').filter((t) => {
+    const list = this.toolChain.childrenNamed('tool').filter((t) => {
       const sc = t.attr('superClass') ?? '';
       return sc.endsWith('.tool.c.linker') || sc.endsWith('.tool.cpp.linker');
     });
+    // R16-P3-17: prefer the active project language's linker tool so an empty
+    // c.linker outputPrefix never shadows a non-empty cpp.linker prefix in C++ projects.
+    return list.sort((a, b) => {
+      const aOwn = (a.attr('superClass') ?? '').endsWith(this.isCpp ? '.tool.cpp.linker' : '.tool.c.linker') ? 0 : 1;
+      const bOwn = (b.attr('superClass') ?? '').endsWith(this.isCpp ? '.tool.cpp.linker' : '.tool.c.linker') ? 0 : 1;
+      return aOwn - bOwn;
+    });
   }
 
-  /** artifact output prefix (linker tool attribute, default empty) */
+  /** artifact output prefix (active-language linker tool attribute, default empty) */
   get outputPrefix(): string {
     const linkers = this.linkerToolEls();
     for (const t of linkers) {
@@ -499,14 +507,21 @@ export class Cproject {
    * project's own language first, so a read never silently falls back to the
    * GCC8 default just because of a spelling.
    */
-  get storedPrefix(): string {
+  /** Explicitly stored compiler prefix in `.cproject` (`undefined` when
+   *  neither language-specific nor bare `command.prefix` is written — unlike
+   *  `storedPrefix`, never fabricates the GCC8 default). */
+  get explicitStoredPrefix(): string | undefined {
     const own = this.isCpp ? 'cpp' : 'c';
     const other = this.isCpp ? 'c' : 'cpp';
     for (const suffix of [`${own}.command.prefix`, 'command.prefix', `${other}.command.prefix`]) {
       const value = this.optionValue(suffix);
       if (value) return value;
     }
-    return 'riscv-none-embed-';
+    return undefined;
+  }
+
+  get storedPrefix(): string {
+    return this.explicitStoredPrefix ?? 'riscv-none-embed-';
   }
 
   /** rvGcc enumeration value suffix: "8" | "12" | "15" | undefined */
@@ -962,6 +977,41 @@ export class Cproject {
     opt.setAttr('value', value);
   }
 
+  /** Keep any already-present standard WCH `*.command.prefix` options in sync
+   *  when `target.rvGcc` is explicitly changed to GCC8 / GCC12 / GCC15 so
+   *  MounRiver Studio and MRVC agree on the toolchain (R20-P3-18, R20-nit-8,
+   *  R21-nit-19). Supports dotted (`...target.rvGcc.12`), dotless
+   *  (`...target.rvGcc12`), and bare (`"12"`) spellings; preserves custom
+   *  (non-WCH) prefixes untouched. */
+  syncCommandPrefixForRvGcc(rvGccValue: string | undefined): void {
+    if (!rvGccValue) return;
+    const trimmed = rvGccValue.trim();
+    const m = trimmed.match(/rvGcc\.?(\d+)$/);
+    const choice = m
+      ? m[1]
+      : trimmed.includes('.')
+        ? trimmed.slice(trimmed.lastIndexOf('.') + 1)
+        : trimmed;
+    const nextPrefix =
+      choice === '8'
+        ? 'riscv-none-embed-'
+        : choice === '12'
+          ? 'riscv-wch-elf-'
+          : choice === '15'
+            ? 'riscv32-wch-elf-'
+            : undefined;
+    if (!nextPrefix) return;
+    const known = new Set(['riscv-none-embed-', 'riscv-wch-elf-', 'riscv32-wch-elf-']);
+    for (const prefSuffix of ['c.command.prefix', 'cpp.command.prefix', 'command.prefix']) {
+      const opt = this.option(prefSuffix);
+      if (!opt) continue;
+      const cur = (opt.attr('value') ?? '').trim();
+      if (!cur || known.has(cur)) {
+        this.setOptionValue(prefSuffix, nextPrefix);
+      }
+    }
+  }
+
   setOptionBool(suffix: string, value: boolean, create = false): void {
     this.rev++;
     const opt = this.option(suffix);
@@ -1005,6 +1055,24 @@ export class Cproject {
         this.setOptionValue(twin, undefined);
       }
       mirrored++;
+    }
+    // R16-P3-17 / R3-P3-2: covering mirror of `outputPrefix` from `c.linker` to
+    // `cpp.linker` when converting C -> C++ (increments `mirrored` & `this.rev`
+    // so callers save even when no `option.c.*` nodes changed, and overwrites or
+    // clears stale prefixes left on `cpp.linker` from an earlier round-trip).
+    if (this.toolChain) {
+      const cLinker = this.toolChain.childrenNamed('tool').find((t) => (t.attr('superClass') ?? '').endsWith('.tool.c.linker'));
+      const cppLinker = this.toolChain.childrenNamed('tool').find((t) => (t.attr('superClass') ?? '').endsWith('.tool.cpp.linker'));
+      if (cLinker && cppLinker) {
+        const cPrefix = cLinker.attr('outputPrefix') ?? '';
+        const cppPrefix = cppLinker.attr('outputPrefix') ?? '';
+        if (cPrefix !== cppPrefix) {
+          if (cPrefix) cppLinker.setAttr('outputPrefix', cPrefix);
+          else delete cppLinker.attrs['outputPrefix'];
+          this.rev++;
+          mirrored++;
+        }
+      }
     }
     return mirrored;
   }
@@ -1131,6 +1199,27 @@ export class Cproject {
     tool.removeChild(el);
     this.rev++;
     return true;
+  }
+
+  /** Covering mirror of `outputPrefix` from `cpp.linker` into `c.linker` when
+   *  converting C++ -> C so a custom prefix configured (or cleared) in C++ mode
+   *  stays consistent when switching back to C (R17-P3-16 / R3-P3-2).
+   *  Returns true when modified. */
+  ensureCOutputPrefixFromCpp(): boolean {
+    if (!this.toolChain) return false;
+    const cLinker = this.toolChain.childrenNamed('tool').find((t) => (t.attr('superClass') ?? '').endsWith('.tool.c.linker'));
+    const cppLinker = this.toolChain.childrenNamed('tool').find((t) => (t.attr('superClass') ?? '').endsWith('.tool.cpp.linker'));
+    if (cLinker && cppLinker) {
+      const cppPrefix = cppLinker.attr('outputPrefix') ?? '';
+      const cPrefix = cLinker.attr('outputPrefix') ?? '';
+      if (cppPrefix !== cPrefix) {
+        if (cppPrefix) cLinker.setAttr('outputPrefix', cppPrefix);
+        else delete cLinker.attrs['outputPrefix'];
+        this.rev++;
+        return true;
+      }
+    }
+    return false;
   }
 
   /** the same option in the other language (c.<x> <-> cpp.<x>), when present */
@@ -1289,6 +1378,9 @@ export function validateBuildIdentityField(
   }
   if (field === 'artifactName' && options?.allowProjNameMacro && trimmed === '${ProjName}') {
     return undefined;
+  }
+  if (field === 'artifactExtension' && /^\./.test(trimmed)) {
+    return `${field} must not start with "." (use "${trimmed.replace(/^\.+/, '') || 'elf'}" instead of "${trimmed}")`;
   }
   // '=' joins the reject set: a make target/variable name cannot carry it
   // ("a=b.elf: $(OBJS)" dies with "recipe commences before first target").

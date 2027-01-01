@@ -12,6 +12,7 @@ import * as path from 'path';
 import { execFileSync } from 'child_process';
 import { renameProject } from './projectFile';
 import { Cproject } from './cproject';
+import type { MrsInstall } from './toolchain';
 
 export interface TemplateChip {
   /** series folder, e.g. CH32V307 */
@@ -30,14 +31,26 @@ export interface SdkTemplates {
   series: Map<string, Map<string, TemplateChip[]>>;
 }
 
-/** the SDK component dir inside an MRS install (MRS2 findAllSDKOrigin) */
-export function sdkRoot(resourcesDir: string): string {
-  return path.join(resourcesDir, 'components', 'WCH', 'SDK', 'default');
+export type SdkRootInput =
+  | string
+  | (Pick<MrsInstall, 'resourcesDir'> & Partial<Pick<MrsInstall, 'components' | 'kind'>>);
+
+/** the SDK component dir inside an MRS install (MRS2 findAllSDKOrigin; accepts
+ *  either a resourcesDir string or a MrsInstall object so custom
+ *  `components_folder` in MRS 3.2.0 `registry.json` resolves accurately too). */
+export function sdkRoot(resourcesDirOrInstall: SdkRootInput): string {
+  if (typeof resourcesDirOrInstall === 'string') {
+    return path.join(resourcesDirOrInstall, 'components', 'WCH', 'SDK', 'default');
+  }
+  if (resourcesDirOrInstall.kind !== 'toolchain' && resourcesDirOrInstall.components) {
+    return path.join(resourcesDirOrInstall.components, 'SDK', 'default');
+  }
+  return path.join(resourcesDirOrInstall.resourcesDir, 'components', 'WCH', 'SDK', 'default');
 }
 
 /** enumerate every template zip MRS2's wizard would offer */
-export function scanTemplates(resourcesDir: string): SdkTemplates {
-  const root = sdkRoot(resourcesDir);
+export function scanTemplates(resourcesDirOrInstall: SdkRootInput): SdkTemplates {
+  const root = sdkRoot(resourcesDirOrInstall);
   const out: SdkTemplates = { arch: 'RISC-V', series: new Map() };
   for (const arch of ['RISC-V', 'ARM']) {
     const archDir = path.join(root, arch);
@@ -64,6 +77,10 @@ export function scanTemplates(resourcesDir: string): SdkTemplates {
       }
       for (const os of osDirs) {
         if (!os.isDirectory()) continue;
+        // MRS 3.2.0 stores deduplicated series-wide sources in `<series>/SRC/`
+        // (copied into newly created projects alongside the chip zip) — never
+        // surface `SRC` as an RTOS option.
+        if (os.name.toUpperCase() === 'SRC') continue;
         const chips: TemplateChip[] = [];
         let files: fs.Dirent[];
         try {
@@ -196,6 +213,88 @@ export function extractZipArchivePosix(zip: string, dest: string): void {
   throw new Error('no unzip tool available (both unzip and bsdtar missing) — install "unzip" and retry');
 }
 
+/** Resolve the MRS 3.2.0+ deduplicated shared `SRC/` directory for a template
+ *  zip (`<SDK>/<ARCH>/<SERIES>/SRC`, with MRS 3.2.0's `CH32V203CCT.zip` ->
+ *  `CH32V205/SRC` override). Requires an exact-case `'SRC'` entry (never
+ *  matches a lowercase `src/` folder on case-insensitive Windows/macOS) and,
+ *  when `expectedSeries` is supplied, verifies the zip sits under that series
+ *  folder. Returns undefined on classic <= 3.1.0 SDKs where no `SRC` exists. */
+export function templateSharedSrcDir(zipPath: string, expectedSeries?: string): string | undefined {
+  const absZip = path.resolve(zipPath);
+  const seriesDir = path.dirname(path.dirname(absZip));
+  if (expectedSeries && path.basename(seriesDir).toLowerCase() !== expectedSeries.trim().toLowerCase()) {
+    return undefined;
+  }
+  const hasExactSrcDir = (parent: string): string | undefined => {
+    try {
+      const entries = fs.readdirSync(parent, { withFileTypes: true });
+      const hit = entries.find((e) => e.name === 'SRC' && e.isDirectory());
+      return hit ? path.join(parent, hit.name) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  // MRS 3.2.0's CH32V203/CCT chip ships its shared sources exclusively in the
+  // sibling CH32V205/SRC directory (no fallback to CH32V203/SRC, matching real
+  // MRS 3.2.0's mrs-team.mrs-vscode extension — R20-P3-23).
+  if (
+    path.basename(absZip).toLowerCase() === 'ch32v203cct.zip' &&
+    path.basename(seriesDir).toLowerCase() === 'ch32v203'
+  ) {
+    return hasExactSrcDir(path.resolve(absZip, '../../../CH32V205'));
+  }
+  return hasExactSrcDir(seriesDir);
+}
+
+/** Check whether an extracted template project already contains startup/core
+ *  sources (self-contained MRS 3.0.0/classic templates, RTOS templates, or ARM
+ *  templates like CH563/CH579), so missing shared `<series>/SRC` warnings only
+ *  fire for genuinely deduplicated templates lacking their shared sources
+ *  (R22-P3-7, R22-nit-8). */
+function hasProjectStartupOrCore(dir: string, depth = 0): boolean {
+  if (depth > 3) return false;
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const low = entry.name.toLowerCase();
+      if (entry.isDirectory()) {
+        if (low === 'core' || low === 'startup' || low === 'rvmsis' || low === 'cmsis' || (depth === 0 && low === 'src')) {
+          return true;
+        }
+        if (!low.startsWith('.') && hasProjectStartupOrCore(path.join(dir, entry.name), depth + 1)) {
+          return true;
+        }
+      } else if (entry.isFile()) {
+        if (low.endsWith('.s') || low.endsWith('.asm') || low.includes('startup')) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/** Recursively copy files from `srcDir` into `dstDir` ONLY where the target
+ *  file does not already exist (chip-specific files extracted from the
+ *  template zip take precedence over series-wide `SRC/` files, matching
+ *  MRS 3.2.0's `copyFolder(SRC) + decompress(zip)` semantics without hitting
+ *  .NET ZipFile.ExtractToDirectory overwrite conflicts). */
+function copyMissingTree(srcDir: string, dstDir: string): void {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const src = path.join(srcDir, entry.name);
+    const dst = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyMissingTree(src, dst);
+    } else if (entry.isFile()) {
+      if (!fs.existsSync(dst)) {
+        fs.copyFileSync(src, dst);
+      }
+    }
+  }
+}
+
 export function createProjectFromTemplate(template: TemplateChip, opts: CreateProjectOptions): CreateProjectResult {
   const name = opts.projectName.trim();
   // PowerShell metacharacters are rejected in addition to filesystem-illegal
@@ -304,6 +403,43 @@ export function createProjectFromTemplate(template: TemplateChip, opts: CreatePr
         // keep the partial dir rather than masking the extraction error
       }
       throw new Error(`Template extraction failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  // MRS 3.2.0+ deduplicated SDK templates: supplement extracted chip files with
+  // any missing files from `<series>/SRC/` (Core/, Debug/, Peripheral/src/,
+  // Startup/, etc.) while preserving chip-specific files from the zip (e.g.
+  // Ld/Link.ld, Peripheral/inc/ch32v30x.h).
+  const sharedSrc = templateSharedSrcDir(zip, template.series);
+  let sharedSrcWarning: string | undefined;
+  if (sharedSrc) {
+    try {
+      copyMissingTree(sharedSrc, projectRoot);
+    } catch (e) {
+      try {
+        fs.rmSync(projectRoot, { recursive: true, force: true });
+      } catch {
+        // keep partial dir rather than masking copy error
+      }
+      throw new Error(`Template shared SRC copy failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  } else {
+    // R22-P3-7 / R22-nit-8: only warn when the zip lives in a real SDK series
+    // folder (`<series>/<os>/<chip>.zip`) AND the extracted template genuinely
+    // lacks startup/core sources (i.e. deduplicated template on an incomplete
+    // SDK). Self-contained classic templates (e.g. MRS 3.0.0 CH32V203CCT.zip)
+    // and ARM templates already carry Startup/Core and stay silent.
+    const seriesDir = path.dirname(path.dirname(zip));
+    const seriesName = path.basename(seriesDir);
+    const inMatchingSeries =
+      Boolean(template.series?.trim()) && seriesName.toLowerCase() === template.series.trim().toLowerCase();
+    if (inMatchingSeries && !hasProjectStartupOrCore(projectRoot)) {
+      const expectedSrcLabel =
+        path.basename(zip).toLowerCase() === 'ch32v203cct.zip' && seriesName.toLowerCase() === 'ch32v203'
+          ? 'CH32V205/SRC'
+          : `${seriesName}/SRC`;
+      sharedSrcWarning =
+        `SDK shared source directory ${expectedSrcLabel} was not found — created project without series shared sources (Core/Debug/Peripheral/Startup)`;
     }
   }
 
@@ -486,16 +622,18 @@ export function createProjectFromTemplate(template: TemplateChip, opts: CreatePr
         }
       }
       const renameWarn = `project rename failed (${e instanceof Error ? e.message : String(e)}) — files were restored to the pre-rename state; the project is created as "${actual}" instead of "${name}"`;
+      const combinedWarn = [sharedSrcWarning, libWarning, renameWarn].filter(Boolean).join('; ');
       return {
         projectRoot,
         finalName: actual,
         artifactType: actualArtifactType,
-        warning: libWarning ? `${libWarning}; ${renameWarn}` : renameWarn,
+        warning: combinedWarn,
       };
     }
   }
-  return libWarning
-    ? { projectRoot, finalName: name, artifactType: actualArtifactType, warning: libWarning }
+  const combinedWarn = [sharedSrcWarning, libWarning].filter(Boolean).join('; ');
+  return combinedWarn
+    ? { projectRoot, finalName: name, artifactType: actualArtifactType, warning: combinedWarn }
     : { projectRoot, finalName: name, artifactType: actualArtifactType };
 }
 

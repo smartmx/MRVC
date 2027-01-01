@@ -101,6 +101,7 @@ const endOnlyListeners = new Set();
 function emitEndOnly(execution) {
   for (const cb of [...endOnlyListeners]) cb({ execution });
 }
+const executedCommands = [];
 const vscodeStub = {
   EventEmitter,
   ProcessExecution,
@@ -109,6 +110,12 @@ const vscodeStub = {
   TaskRevealKind: { Always: 1, Silent: 2, Never: 3 },
   TaskPanelKind: { Shared: 1, Dedicated: 2, New: 3 },
   ProgressLocation: { Notification: 15 },
+  commands: {
+    executeCommand: (cmd, ...args) => {
+      executedCommands.push({ cmd, args });
+      return Promise.resolve();
+    },
+  },
   workspace: {
     workspaceFolders: [],
     getConfiguration: () => ({
@@ -846,6 +853,512 @@ function cleanCount() {
       'R13-P3-10: compileFile start rejections (Error/string/null, en/zh-cn) surface compileFileStartFailed and release guard',
       cfEnOk && cfZhStrOk && cfZhNullOk
     );
+
+    // (h) Missing configured toolchain prompt on compile: aborts compile, shows reminder
+    // with "Open Project Properties" button, clicking opens mrvc.configure on page:'target';
+    // clean is NOT blocked; setting-sourced missing toolchain also offers Settings;
+    // installing the toolchain mid-session re-probes via refreshInstallCache and succeeds.
+    {
+      const origGetInst = projects.getInstall;
+      const origShowWarn = vscodeStub.window.showWarningMessage;
+      const prevTcSetting = settings['toolchain'];
+      let nextWarnPick = null;
+      const warnCalls = [];
+      vscodeStub.window.showWarningMessage = (m, ...btns) => {
+        messages.push(String(m));
+        warnCalls.push({ message: String(m), buttons: btns });
+        const chosen = typeof nextWarnPick === 'function' ? nextWarnPick(btns) : nextWarnPick;
+        return Promise.resolve(chosen);
+      };
+      vscodeStub.tasks.executeTask = origExec;
+      const tcRoot = path.join(root, 'fake-mrs-tc');
+      const gcc15Bin = path.join(tcRoot, 'GCC15', 'bin');
+      const gcc12Bin = path.join(tcRoot, 'GCC12', 'bin');
+      fs.mkdirSync(gcc15Bin, { recursive: true });
+      const gccSuffix = process.platform === 'win32' ? '.exe' : '';
+      const gcc15Exe = path.join(gcc15Bin, 'riscv32-wch-elf-gcc');
+      fs.writeFileSync(gcc15Exe + gccSuffix, '');
+      const gcc15Info = { name: 'GCC15', dir: path.join(tcRoot, 'GCC15'), compilerC: gcc15Exe, prefix: 'riscv32-wch-elf-' };
+      let installedList = [gcc15Info];
+      projects.getInstall = () => ({
+        root: tcRoot,
+        makeBin: '/fake/mrs/bin',
+        label: 'Fake MRS 3.2',
+        resourcesDir: tcRoot,
+        toolchains: installedList,
+      });
+      const projNeed12 = {
+        ...proj,
+        cproject: {
+          ...proj.cproject,
+          rvGccVersion: '12',
+          storedPrefix: 'riscv-wch-elf-',
+        },
+        expireToolchainMemo() {},
+      };
+      try {
+        // 1. Build with GCC12 missing -> aborts, warns in zh-cn, clicking button opens Project Properties on 'target'
+        i18n.setLanguage('zh-cn');
+        settings['toolchain'] = 'auto';
+        executed.length = 0;
+        warnCalls.length = 0;
+        executedCommands.length = 0;
+        nextWarnPick = (btns) => btns[0];
+        await manager.run('build', projNeed12);
+        await tick();
+        const buildWarnOk =
+          executed.length === 0 &&
+          warnCalls.length === 1 &&
+          warnCalls[0].message.includes('GCC12') &&
+          warnCalls[0].message.includes('GCC15') &&
+          warnCalls[0].buttons[0] === '打开工程属性' &&
+          executedCommands.length === 1 &&
+          executedCommands[0].cmd === 'mrvc.configure' &&
+          executedCommands[0].args[0]?.project === projNeed12 &&
+          executedCommands[0].args[0]?.page === 'target';
+
+        // 2. Clean with GCC12 missing -> NOT blocked by missing toolchain
+        fs.mkdirSync(projNeed12.buildDir, { recursive: true });
+        fs.writeFileSync(path.join(projNeed12.buildDir, 'makefile'), '# ok\n');
+        executed.length = 0;
+        warnCalls.length = 0;
+        await manager.run('clean', projNeed12);
+        const cleanNotBlockedOk = executed.length === 1 && warnCalls.length === 0;
+
+        // 3. compileFile with GCC12 missing -> aborts & opens Project Properties on click
+        i18n.setLanguage('en');
+        executed.length = 0;
+        warnCalls.length = 0;
+        executedCommands.length = 0;
+        nextWarnPick = (btns) => btns[0];
+        await manager.compileFile({ project: projNeed12, fsPath: mainC });
+        await tick();
+        const cfMissingOk =
+          executed.length === 0 &&
+          warnCalls.length === 1 &&
+          warnCalls[0].message.includes('GCC12') &&
+          warnCalls[0].buttons[0] === 'Open Project Properties' &&
+          executedCommands[0]?.cmd === 'mrvc.configure' &&
+          executedCommands[0]?.args[0]?.page === 'target';
+
+        // 4. Setting mrvc.toolchain = 'GCC8' (not installed) -> offers BOTH Project Properties & Toolchain Settings
+        settings['toolchain'] = 'GCC8';
+        executed.length = 0;
+        warnCalls.length = 0;
+        executedCommands.length = 0;
+        nextWarnPick = (btns) => btns[1];
+        await manager.run('build', projNeed12);
+        await tick();
+        const settingMissingOk =
+          executed.length === 0 &&
+          warnCalls.length === 1 &&
+          warnCalls[0].message.includes('GCC8') &&
+          warnCalls[0].buttons.includes('Open Project Properties') &&
+          warnCalls[0].buttons.includes('Open Toolchain Settings') &&
+          executedCommands[0]?.cmd === 'workbench.action.openSettings' &&
+          executedCommands[0]?.args[0] === 'mrvc.toolchain';
+
+        // 5. buildAll with missing GCC12 -> fails member cleanly and offers Open Project Properties on batch toast
+        settings['toolchain'] = 'auto';
+        store.all = [projNeed12];
+        executed.length = 0;
+        warnCalls.length = 0;
+        executedCommands.length = 0;
+        nextWarnPick = (btns) => btns[0];
+        await manager.buildAll();
+        await tick();
+        const batchMissingOk =
+          executed.length === 0 &&
+          warnCalls.length === 1 &&
+          warnCalls[0].buttons[0] === 'Open Project Properties' &&
+          executedCommands[0]?.cmd === 'mrvc.configure' &&
+          executedCommands[0]?.args[0]?.project === projNeed12;
+
+        // 5b. rebuildAll with missing GCC12 -> the clean phase must NOT run for a project that cannot build
+        executed.length = 0;
+        warnCalls.length = 0;
+        executedCommands.length = 0;
+        nextWarnPick = (btns) => btns[0];
+        await manager.rebuildAll();
+        await tick();
+        const rebuildAllMissingOk =
+          executed.length === 0 &&
+          warnCalls.length === 1 &&
+          warnCalls[0].buttons[0] === 'Open Project Properties' &&
+          executedCommands[0]?.cmd === 'mrvc.configure' &&
+          executedCommands[0]?.args[0]?.project === projNeed12 &&
+          executedCommands[0]?.args[0]?.page === 'target';
+
+        // 6. Installing GCC12 mid-session: the first probe still misses, refreshInstallCache()
+        //    swaps in the re-probed install and expireToolchainMemo() drops the memo -> build proceeds
+        fs.mkdirSync(gcc12Bin, { recursive: true });
+        const gcc12Exe = path.join(gcc12Bin, 'riscv-wch-elf-gcc');
+        fs.writeFileSync(gcc12Exe + gccSuffix, '');
+        const origRefresh = projects.refreshInstallCache;
+        let refreshed = 0;
+        let expired = 0;
+        projects.refreshInstallCache = () => {
+          refreshed++;
+          installedList = [gcc15Info, { name: 'GCC12', dir: path.join(tcRoot, 'GCC12'), compilerC: gcc12Exe, prefix: 'riscv-wch-elf-' }];
+          origRefresh();
+        };
+        projNeed12.expireToolchainMemo = () => {
+          expired++;
+        };
+        executed.length = 0;
+        warnCalls.length = 0;
+        try {
+          await manager.run('build', projNeed12);
+        } finally {
+          projects.refreshInstallCache = origRefresh;
+        }
+        const recoveredBuildOk = refreshed === 1 && expired === 1 && executed.length === 1 && warnCalls.length === 0;
+
+        check(
+          'missing-toolchain prompt: build/compileFile/setting/buildAll/rebuildAll warn and open Project Properties on target page; clean is unaffected; rebuildAll skips clean; newly installed toolchain re-probes and builds immediately',
+          buildWarnOk && cleanNotBlockedOk && cfMissingOk && settingMissingOk && batchMissingOk && rebuildAllMissingOk && recoveredBuildOk
+        );
+
+        // R3-P2-1: sibling MrsProject.toolchain memo must invalidate automatically when
+        // install.toolchains gains a newly installed toolchain (even when only the first
+        // project called expireToolchainMemo and install.root stayed identical).
+        {
+          const sibDir = path.join(root, 'SiblingNeed12');
+          fs.mkdirSync(sibDir, { recursive: true });
+          fs.writeFileSync(path.join(sibDir, 'SiblingNeed12.wvproj'), '<project/>');
+          fs.writeFileSync(path.join(sibDir, '.project'), '<?xml version="1.0"?><projectDescription><name>SiblingNeed12</name></projectDescription>');
+          fs.writeFileSync(
+            path.join(sibDir, '.cproject'),
+            '<?xml version="1.0"?><cproject><cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="obj" artifactName="${ProjName}"><folderInfo><toolChain>' +
+              '<option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc" value="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.12" valueType="enumerated"/>' +
+              '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration></cproject>'
+          );
+          const sibProj = new projects.MrsProject(sibDir);
+          const inst15Only = { root: tcRoot, flavor: 'mrs3', label: 'MRS3', makeBin: '', toolchains: [gcc15Info] };
+          const inst15And12 = {
+            root: tcRoot,
+            flavor: 'mrs3',
+            label: 'MRS3',
+            makeBin: '',
+            toolchains: [gcc15Info, { name: 'GCC12', dir: path.join(tcRoot, 'GCC12'), compilerC: gcc12Exe, prefix: 'riscv-wch-elf-' }],
+          };
+          const beforeTc = sibProj.toolchain(inst15Only, 'auto');
+          // Do NOT call sibProj.expireToolchainMemo() — simulate sibling project after another project triggered refreshInstallCache()
+          const afterTc = sibProj.toolchain(inst15And12, 'auto');
+          check(
+            'R3-P2-1: sibling MrsProject.toolchain memo invalidates when install.toolchains changes under same install.root',
+            beforeTc?.name === 'GCC15' && afterTc?.name === 'GCC12',
+            JSON.stringify({ before: beforeTc?.name, after: afterTc?.name })
+          );
+
+          // R20-P3-15: classic layout `status:2` pre-listed toolchain (same `install.toolchains` array,
+          // binary appears on disk later) invalidates MrsProject.toolchain memo without reload or expireToolchainMemo.
+          const classic12Bin = path.join(tcRoot, 'ClassicGCC12', 'bin');
+          const classic12Exe = path.join(classic12Bin, 'riscv-wch-elf-gcc');
+          const classicInst = {
+            root: tcRoot,
+            flavor: 'mrs3',
+            label: 'ClassicMRS3',
+            makeBin: '',
+            toolchains: [
+              gcc15Info,
+              { name: 'GCC12', dir: path.join(tcRoot, 'ClassicGCC12'), compilerC: classic12Exe, prefix: 'riscv-wch-elf-' },
+            ],
+          };
+          const classicBefore = sibProj.toolchain(classicInst, 'auto');
+          fs.mkdirSync(classic12Bin, { recursive: true });
+          fs.writeFileSync(classic12Exe + gccSuffix, '');
+          const classicAfter = sibProj.toolchain(classicInst, 'auto');
+          check(
+            'R20-P3-15: classic status:2 pre-listed toolchain invalidates memo automatically once compiler binary appears on disk',
+            classicBefore?.name === 'GCC15' && classicAfter?.name === 'GCC12',
+            JSON.stringify({ classicBefore: classicBefore?.name, classicAfter: classicAfter?.name })
+          );
+
+          // R20-P3-16 / R20-P3-19: external on-disk `.cproject` edit (same byte length: `.15` -> `.12`)
+          // ahead of file watcher is caught BEFORE clean in rebuildAll AND before makefile gen in run('build') / compileFile.
+          const extDir = path.join(root, 'ExtMutProj');
+          fs.mkdirSync(path.join(extDir, 'obj'), { recursive: true });
+          fs.writeFileSync(path.join(extDir, 'ExtMutProj.wvproj'), '<project/>');
+          fs.writeFileSync(path.join(extDir, '.project'), '<?xml version="1.0"?><projectDescription><name>ExtMutProj</name></projectDescription>');
+          const extCprojXml = (ver) =>
+            '<?xml version="1.0"?><cproject><cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="obj" artifactName="${ProjName}"><folderInfo><toolChain>' +
+            `<option superClass="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc" value="ilg.gnumcueclipse.managedbuild.cross.riscv.option.target.rvGcc.${ver}" valueType="enumerated"/>` +
+            '</toolChain></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration></cproject>';
+          fs.writeFileSync(path.join(extDir, '.cproject'), extCprojXml('15'));
+          fs.writeFileSync(path.join(extDir, 'obj', 'makefile'), 'clean:\n\t@echo clean\n');
+          fs.writeFileSync(path.join(extDir, 'main.c'), 'int main(){return 0;}\n');
+          const extProj = new projects.MrsProject(extDir);
+          // Only GCC15 installed
+          installedList = [gcc15Info];
+          // Externally mutate `.cproject` on disk to rvGcc=12 WITHOUT calling extProj.reload()
+          fs.writeFileSync(path.join(extDir, '.cproject'), extCprojXml('12'));
+          settings['toolchain'] = 'auto';
+          store.all = [extProj];
+          executed.length = 0;
+          warnCalls.length = 0;
+          await manager.rebuildAll();
+          const p316Ok = executed.length === 0 && warnCalls.length === 1;
+          // Reload back to 15, then mutate on disk to 12 again for single-project build & compileFile (R20-P3-19)
+          fs.writeFileSync(path.join(extDir, '.cproject'), extCprojXml('15'));
+          extProj.reload();
+          fs.writeFileSync(path.join(extDir, '.cproject'), extCprojXml('12'));
+          executed.length = 0;
+          warnCalls.length = 0;
+          await manager.run('build', extProj);
+          const p319BuildOk = executed.length === 0 && warnCalls.length === 1 && warnCalls[0].message.includes('GCC12');
+          fs.writeFileSync(path.join(extDir, '.cproject'), extCprojXml('15'));
+          extProj.reload();
+          fs.writeFileSync(path.join(extDir, '.cproject'), extCprojXml('12'));
+          executed.length = 0;
+          warnCalls.length = 0;
+          await manager.compileFile({ project: extProj, fsPath: path.join(extDir, 'main.c') });
+          const p319CfOk = executed.length === 0 && warnCalls.length === 1 && warnCalls[0].message.includes('GCC12');
+          check(
+            'R20-P3-16 / R20-P3-19: external .cproject edit (.15 -> .12) ahead of watcher is caught before clean in rebuildAll and before build/compileFile',
+            p316Ok && p319BuildOk && p319CfOk,
+            JSON.stringify({ p316Ok, p319BuildOk, p319CfOk })
+          );
+
+          // R20-P3-19 follow-up: an external build-exclusion edit ahead of the watcher must be
+          // honoured by compileFile's pre-checks (they must run on the live .cproject, not the stale cache)
+          const extCprojExcl = (excl) =>
+            extCprojXml('15').replace(
+              '<sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries>',
+              `<sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""${excl ? ' excluding="main.c"' : ''}/></sourceEntries>`
+            );
+          fs.writeFileSync(path.join(extDir, '.cproject'), extCprojExcl(false));
+          extProj.reload();
+          fs.writeFileSync(path.join(extDir, '.cproject'), extCprojExcl(true));
+          executed.length = 0;
+          warnCalls.length = 0;
+          messages.length = 0;
+          await manager.compileFile({ project: extProj, fsPath: path.join(extDir, 'main.c') });
+          const exclLiveOk =
+            executed.length === 0 && messages.length === 1 && /excluded from the build/i.test(String(messages[0]));
+          check(
+            'R20-P3-19 follow-up: external exclusion edit ahead of watcher is honoured by compileFile pre-checks (no task, excluded message)',
+            exclLiveOk,
+            JSON.stringify({ executed: executed.length, messages })
+          );
+          // restore the fixture state expected by the following R20-P3-20 check (missing GCC12)
+          fs.writeFileSync(path.join(extDir, '.cproject'), extCprojXml('12'));
+          extProj.reload();
+
+          // R20-P3-20: if refreshInstallCache() transiently makes getInstall() return null,
+          // checkBuildToolchainInstalled must fail-closed (preserve initialMissing, never clean/fallback-build).
+          const origGetInst20 = projects.getInstall;
+          const origRefresh20 = projects.refreshInstallCache;
+          let refreshedNull = false;
+          projects.getInstall = () =>
+            refreshedNull
+              ? null
+              : {
+                  root: tcRoot,
+                  makeBin: '/fake/mrs/bin',
+                  label: 'Fake MRS 3.2',
+                  resourcesDir: tcRoot,
+                  toolchains: [gcc15Info],
+                };
+          projects.refreshInstallCache = () => {
+            refreshedNull = true;
+          };
+          executed.length = 0;
+          warnCalls.length = 0;
+          store.all = [extProj];
+          try {
+            await manager.rebuildAll();
+          } finally {
+            projects.getInstall = origGetInst20;
+            projects.refreshInstallCache = origRefresh20;
+          }
+          check(
+            'R20-P3-20: transient getInstall()===null after refreshInstallCache fails closed (no clean, no fallback build)',
+            refreshedNull === true && executed.length === 0 && warnCalls.length === 1,
+            JSON.stringify({ refreshedNull, executed: executed.length, warns: warnCalls.length })
+          );
+
+          // R20-nit-7 / R20-nit-11: batch toast offers count button + QuickPick for >=2 missing projects
+          // AND offers "Open Toolchain Settings" when mrvc.toolchain setting triggered the refusal.
+          const projNeed12B = { ...projNeed12, projectName: 'Need12B', root: path.join(root, 'Need12B') };
+          store.all = [projNeed12, projNeed12B];
+          settings['toolchain'] = 'GCC8';
+          executed.length = 0;
+          warnCalls.length = 0;
+          executedCommands.length = 0;
+          nextWarnPick = (btns) => btns.find((b) => /Settings/.test(b));
+          await manager.buildAll();
+          await tick();
+          const nit7And11Ok =
+            warnCalls.length === 1 &&
+            warnCalls[0].buttons.some((b) => /\(2\)/.test(b)) &&
+            warnCalls[0].buttons.includes('Open Toolchain Settings') &&
+            executedCommands[0]?.cmd === 'workbench.action.openSettings' &&
+            executedCommands[0]?.args[0] === 'mrvc.toolchain';
+          check(
+            'R20-nit-7 / R20-nit-11: batch toast surfaces multi-project count button and Open Toolchain Settings when setting caused refusal',
+            nit7And11Ok,
+            JSON.stringify({ buttons: warnCalls[0]?.buttons, cmds: executedCommands })
+          );
+
+          // R4-P3-3: single-project clean & batch cleanAll also reload `.cproject` from disk
+          // when active configuration name changed externally ahead of the file watcher.
+          const clDir = path.join(root, 'CleanDiskSwitch');
+          fs.mkdirSync(path.join(clDir, 'obj'), { recursive: true });
+          fs.mkdirSync(path.join(clDir, 'rel'), { recursive: true });
+          fs.writeFileSync(path.join(clDir, 'CleanDiskSwitch.wvproj'), '<project/>');
+          fs.writeFileSync(path.join(clDir, '.project'), '<?xml version="1.0"?><projectDescription><name>CleanDiskSwitch</name></projectDescription>');
+          const clXml = (cfgName) =>
+            `<?xml version="1.0"?><cproject><cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="${cfgName}" artifactName="\${ProjName}"><folderInfo><toolChain/></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration></cproject>`;
+          fs.writeFileSync(path.join(clDir, '.cproject'), clXml('obj'));
+          fs.writeFileSync(path.join(clDir, 'obj', 'makefile'), 'clean:\n\t@echo clean-obj\n');
+          fs.writeFileSync(path.join(clDir, 'rel', 'makefile'), 'clean:\n\t@echo clean-rel\n');
+          const clProj = new projects.MrsProject(clDir);
+          // Externally switch active configuration on disk from `obj` -> `rel` without calling clProj.reload()
+          fs.writeFileSync(path.join(clDir, '.cproject'), clXml('rel'));
+          settings['toolchain'] = 'auto';
+          installedList = [gcc15Info];
+          executed.length = 0;
+          await manager.run('clean', clProj);
+          const singleCleanHitRel = executed.length === 1 && executed[0].definition?.configName === 'rel';
+          // Reset back to `obj`, then externally mutate to `rel` again for batch cleanAll
+          fs.writeFileSync(path.join(clDir, '.cproject'), clXml('obj'));
+          clProj.reload();
+          fs.writeFileSync(path.join(clDir, '.cproject'), clXml('rel'));
+          store.all = [clProj];
+          executed.length = 0;
+          await manager.cleanAll();
+          const batchCleanHitRel = executed.length === 1 && executed[0].definition?.configName === 'rel';
+          check(
+            'R4-P3-3: single-project clean and batch cleanAll reload external .cproject config changes before resolving buildDir',
+            singleCleanHitRel && batchCleanHitRel,
+            JSON.stringify({ singleCleanHitRel, batchCleanHitRel, defs: executed.map((e) => e.definition) })
+          );
+
+          // R21-P3-9: cleanAllConfigs reloads external `.cproject` config additions ahead of file watcher
+          const prevNoteTreeDirs = store.noteTreeDirs;
+          store.noteTreeDirs = () => {};
+          fs.writeFileSync(path.join(clDir, '.cproject'), clXml('obj'));
+          clProj.reload();
+          const twoCfgXml =
+            '<?xml version="1.0"?><cproject>' +
+            '<cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="obj" artifactName="${ProjName}"><folderInfo><toolChain/></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>' +
+            '<cconfiguration id="c2"><storageModule moduleId="cdtBuildSystem"><configuration name="rel" artifactName="${ProjName}"><folderInfo><toolChain/></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>' +
+            '</cproject>';
+          fs.writeFileSync(path.join(clDir, '.cproject'), twoCfgXml);
+          executed.length = 0;
+          await manager.cleanAllConfigs({ project: clProj });
+          const cleanAllCfgsHit = executed.map((e) => e.definition?.configName);
+          check(
+            'R21-P3-9: cleanAllConfigs reloads externally added .cproject configurations ahead of watcher',
+            cleanAllCfgsHit.includes('obj') && cleanAllCfgsHit.includes('rel') && cleanAllCfgsHit.length === 2,
+            JSON.stringify(cleanAllCfgsHit)
+          );
+
+          // R21-P3-10: corrupt `.cproject` must NOT poison `cprojectDiskRaw` — 1st AND 2nd call
+          // to reloadIfDiskChanged / run('build') / rebuildAll must fail closed (0 clean, 0 build)!
+          fs.writeFileSync(path.join(clDir, '.cproject'), clXml('obj'));
+          clProj.reload();
+          fs.writeFileSync(path.join(clDir, '.cproject'), '<?xml version="1.0"?><cproject/>');
+          let err1 = false;
+          let err2 = false;
+          try { clProj.reloadIfDiskChanged(); } catch { err1 = true; }
+          try { clProj.reloadIfDiskChanged(); } catch { err2 = true; }
+          store.all = [clProj];
+          executed.length = 0;
+          await manager.run('build', clProj);
+          await manager.run('build', clProj);
+          await manager.rebuildAll();
+          await manager.rebuildAll();
+          const corruptTasksRan = executed.length;
+          check(
+            'R21-P3-10: corrupt .cproject does not poison cprojectDiskRaw (repeated reloadIfDiskChanged/build/rebuildAll all fail closed with 0 tasks)',
+            err1 && err2 && corruptTasksRan === 0,
+            JSON.stringify({ err1, err2, corruptTasksRan })
+          );
+
+          // R21-P3-11: deleted `.cproject` OR `.cproject` replaced by directory must fail closed
+          // on reloadIfDiskChanged, build, clean, cleanAllConfigs, and rebuildAll (0 tasks).
+          fs.writeFileSync(path.join(clDir, '.cproject'), clXml('obj'));
+          clProj.reload();
+          fs.unlinkSync(path.join(clDir, '.cproject'));
+          let missingThrew = false;
+          try { clProj.reloadIfDiskChanged(); } catch { missingThrew = true; }
+          executed.length = 0;
+          await manager.run('build', clProj);
+          await manager.run('clean', clProj);
+          await manager.cleanAllConfigs({ project: clProj });
+          await manager.rebuildAllConfigs({ project: clProj });
+          await manager.rebuildAll();
+          const missingTasksRan = executed.length;
+          // Replace `.cproject` with a directory
+          fs.mkdirSync(path.join(clDir, '.cproject'));
+          let dirThrew = false;
+          try { clProj.reloadIfDiskChanged(); } catch { dirThrew = true; }
+          executed.length = 0;
+          await manager.run('build', clProj);
+          await manager.rebuildAllConfigs({ project: clProj });
+          const dirTasksRan = executed.length;
+          fs.rmSync(path.join(clDir, '.cproject'), { recursive: true, force: true });
+          check(
+            'R21-P3-11 / 2027-01-01 P3-1: deleted or directory-replaced .cproject throws in reloadIfDiskChanged and blocks build/clean/cleanAllConfigs/rebuildAllConfigs/rebuildAll',
+            missingThrew && missingTasksRan === 0 && dirThrew && dirTasksRan === 0,
+            JSON.stringify({ missingThrew, missingTasksRan, dirThrew, dirTasksRan })
+          );
+
+          // R22-P3-8: rebuildAllConfigs pre-flight must fail closed (0 cleans, 0 builds) when
+          // `.cproject` exists but a non-active `<cconfiguration>` is broken (e.g. missing `<toolChain>`).
+          const brokenNonActiveXml =
+            '<?xml version="1.0"?><cproject>' +
+            '<cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="obj" artifactName="${ProjName}"><folderInfo><toolChain/></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>' +
+            '<cconfiguration id="c2"><storageModule moduleId="cdtBuildSystem"><configuration name="rel" artifactName="${ProjName}"><folderInfo/><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration>' +
+            '</cproject>';
+          fs.writeFileSync(path.join(clDir, '.cproject'), brokenNonActiveXml);
+          clProj.reload();
+          executed.length = 0;
+          await manager.rebuildAllConfigs({ project: clProj });
+          const brokenNonActiveTasks = executed.length;
+          check(
+            'R22-P3-8: rebuildAllConfigs fails closed before Phase 1 clean when a non-active configuration lacks <toolChain>',
+            brokenNonActiveTasks === 0,
+            JSON.stringify({ brokenNonActiveTasks, defs: executed.map((e) => e.definition) })
+          );
+
+          // R22-nit-6 / R22-nit-7: when `.cproject` changes externally while `.template` is
+          // unreadable (replaced by a directory), reload() keeps the previous template cleanly
+          // so cleanAllConfigs succeeds on the FIRST run, AND later restoring `.template` is
+          // picked up on the next reloadIfDiskChanged()!
+          fs.writeFileSync(path.join(clDir, '.template'), 'MCU=OLD_MCU\n');
+          fs.writeFileSync(path.join(clDir, '.cproject'), clXml('obj'));
+          clProj.reload();
+          fs.unlinkSync(path.join(clDir, '.template'));
+          fs.mkdirSync(path.join(clDir, '.template'));
+          fs.writeFileSync(path.join(clDir, '.cproject'), clXml('rel'));
+          executed.length = 0;
+          await manager.cleanAllConfigs({ project: clProj });
+          const firstCleanOk =
+            executed.length === 1 &&
+            executed[0].definition?.configName === 'rel' &&
+            clProj.cproject.configName === 'rel' &&
+            clProj.template.values['MCU'] === 'OLD_MCU';
+          fs.rmSync(path.join(clDir, '.template'), { recursive: true, force: true });
+          fs.writeFileSync(path.join(clDir, '.template'), 'MCU=NEW_MCU\n');
+          const retriedTemplate = clProj.reloadIfDiskChanged();
+          const templateRecovered = retriedTemplate === true && clProj.template.values['MCU'] === 'NEW_MCU';
+          if (prevNoteTreeDirs === undefined) delete store.noteTreeDirs;
+          else store.noteTreeDirs = prevNoteTreeDirs;
+          check(
+            'R22-nit-6 / R22-nit-7: unreadable .template keeps previous template so cleanAllConfigs succeeds on first run, and restoring .template retries cleanly',
+            firstCleanOk && templateRecovered,
+            JSON.stringify({ firstCleanOk, retriedTemplate, mcuAfter: clProj.template.values['MCU'] })
+          );
+        }
+      } finally {
+        settings['toolchain'] = prevTcSetting;
+        projects.getInstall = origGetInst;
+        vscodeStub.window.showWarningMessage = origShowWarn;
+      }
+    }
   } finally {
     i18n.setLanguage('en');
     store.all = prevAll;

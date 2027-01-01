@@ -4,11 +4,13 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { foldPathOnPlatform } from './core/cproject';
+import { Cproject, foldPathOnPlatform } from './core/cproject';
 import { ProjectStore, MrsProject, MrsSolution, msg, installGate, getInstall, selectMrsInstall } from './vscode/projects';
 import { autoFillInstalls } from './vscode/installAutoFill';
 import { ProjectTreeProvider, TreeDecorations } from './vscode/tree';
 import { InfoTreeProvider } from './vscode/infoTree';
+import { MrvcStatusBar, quickSwitchConfigCmd } from './vscode/statusBar';
+import { classifyBuildTaskForMemory, formatMemorySummary, measureBuildMemoryUsageAsync, primaryArtifactPath, resolveConfigIndexForMemory, setMemorySnapshotWarnHandler } from './core/memoryUsage';
 import { BuildManager } from './vscode/tasks';
 import { flashAllWchLinksCmd, flashProject, openLinkUtility, openMrsTerminal, releaseActiveLinkUtilityLocks } from './vscode/flash';
 import { linkOpActive, powerOffResetCmd } from './vscode/powerCycle';
@@ -53,6 +55,7 @@ import { registerAsmNavigation } from './vscode/asmNavigation';
 import { registerAsmInactiveRegions } from './vscode/asmInactive';
 import { addProjectToSolutionCmd, addProjectsByBatchCmd, setBuildOrderCmd, closeSolutionCmd, modifySolutionToolchainCmd, recoverSolutionPath } from './vscode/solutionLife';
 import { generateCMakeListCmd, exportAsCMakeCmd } from './vscode/cmakeExport';
+import { generateDebugConfigCmd } from './vscode/debugConfig';
 import { exportMcpServerCmd } from './vscode/mcpExport';
 import { buildRecordFile } from './core/buildLog';
 import { setLanguage, vscodeLanguageIsChinese, t } from './core/i18n';
@@ -110,6 +113,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // UI language: mrvc.language ('auto' follows VSCode's display language)
   const langCfg = vscode.workspace.getConfiguration('mrvc').get<string>('language', 'auto');
   setLanguage(langCfg === 'zh-cn' || (langCfg === 'auto' && vscodeLanguageIsChinese(vscode.env.language)) ? 'zh-cn' : 'en');
+  // R20-P3-12 / R4-P3-1: surface throttled memory-snapshot persistence warnings
+  // (unsafe symlink/dir, persistent I/O errors, corrupt backup failures) to users.
+  setMemorySnapshotWarnHandler((m) => {
+    void vscode.window.showWarningMessage(m);
+  });
   // first-run disclaimer: VSCode runs no code at install time, so first
   // ACTIVATION is the earliest reliable point; globalState marks it seen —
   // once per installation, never re-nags on window reloads
@@ -151,17 +159,22 @@ function continueActivate(context: vscode.ExtensionContext): void {
   // started, and picks up later changes (the gate's adopt button, the
   // mrsVersion pin buttons).
   const syncActiveFlavor = (): void => {
-    void vscode.commands.executeCommand('setContext', 'mrvc.mrs3Active', selectMrsInstall().install?.flavor === 'mrs3');
-    void vscode.commands.executeCommand('setContext', 'mrvc.mrsIdeActive', selectMrsInstall().install?.kind === 'ide');
-    // the `…` menu's Windows GUI tool entries (LinkUtility/ISP/TouchKey/UI
-    // Designer/HexBin/COMTransmit) hide unless the ACTIVE install actually
-    // carries them on disk — Linux/macOS IDE layouts and pure-toolchain
-    // roots ship none of them (0.3.7, disk-verified). One context key PER
-    // tool (round1 P3.1): a single missing exe hides only its own entry,
-    // never the working ones
-    const available = mrsToolAvailability(selectMrsInstall().install);
-    for (const key of Object.keys(MRS_TOOL_CONTEXT_KEYS) as Array<keyof typeof MRS_TOOL_CONTEXT_KEYS>) {
-      void vscode.commands.executeCommand('setContext', MRS_TOOL_CONTEXT_KEYS[key], available[key]);
+    try {
+      const inst = selectMrsInstall().install;
+      void vscode.commands.executeCommand('setContext', 'mrvc.mrs3Active', inst?.flavor === 'mrs3');
+      void vscode.commands.executeCommand('setContext', 'mrvc.mrsIdeActive', inst?.kind === 'ide');
+      // the `…` menu's Windows GUI tool entries (LinkUtility/ISP/TouchKey/UI
+      // Designer/HexBin/COMTransmit) hide unless the ACTIVE install actually
+      // carries them on disk — Linux/macOS IDE layouts and pure-toolchain
+      // roots ship none of them (0.3.7, disk-verified). One context key PER
+      // tool (round1 P3.1): a single missing exe hides only its own entry,
+      // never the working ones
+      const available = mrsToolAvailability(inst);
+      for (const key of Object.keys(MRS_TOOL_CONTEXT_KEYS) as Array<keyof typeof MRS_TOOL_CONTEXT_KEYS>) {
+        void vscode.commands.executeCommand('setContext', MRS_TOOL_CONTEXT_KEYS[key], available[key]);
+      }
+    } catch {
+      // malformed user settings must never crash extension activation (R17-P3-14)
     }
   };
   syncActiveFlavor();
@@ -487,7 +500,43 @@ function startExtension(context: vscode.ExtensionContext): void {
   context.subscriptions.push(configView); // dispose panels + store listener on deactivation
 
   // ---- global UI context keys (menu/keybinding gating) ----
-  // no status bar items: the tree stays the single MRVC surface
+  const statusBar = new MrvcStatusBar(store);
+  let statusBarDirTimer: NodeJS.Timeout | undefined;
+  context.subscriptions.push(
+    statusBar,
+    store.onDidChange(() => statusBar.refresh()),
+    store.onTreeDirsChanged(() => {
+      // R17-P3-9: external / MCP / Delete Output file removals trigger
+      // onTreeDirsChanged — refresh status bar (debounced 250ms) so stale
+      // FLASH/RAM items disappear automatically.
+      if (statusBarDirTimer) clearTimeout(statusBarDirTimer);
+      statusBarDirTimer = setTimeout(() => {
+        statusBarDirTimer = undefined;
+        statusBar.refresh();
+      }, 250);
+    }),
+    {
+      dispose: () => {
+        if (statusBarDirTimer) {
+          clearTimeout(statusBarDirTimer);
+          statusBarDirTimer = undefined;
+        }
+      },
+    },
+    onWchLinkBindingChanged(() => statusBar.refresh()),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (
+        e.affectsConfiguration('mrvc.statusBar') ||
+        e.affectsConfiguration('mrvc.wchlink') ||
+        e.affectsConfiguration('mrvc.mrs2InstallPath') ||
+        e.affectsConfiguration('mrvc.mrs3InstallPath') ||
+        e.affectsConfiguration('mrvc.toolchainOnlyPath') ||
+        e.affectsConfiguration('mrvc.mrsVersion')
+      ) {
+        statusBar.refresh();
+      }
+    })
+  );
   const refreshContext = () => {
     vscode.commands.executeCommand('setContext', 'mrvc.hasActiveProject', !!store.active);
     vscode.commands.executeCommand('setContext', 'mrvc.hasProjects', store.all.length > 0);
@@ -653,6 +702,43 @@ function startExtension(context: vscode.ExtensionContext): void {
 
   reg('mrvc.openProject', () => store.openProject());
   reg('mrvc.openFolder', () => store.openFolder());
+  reg('mrvc.quickSwitchConfig', () =>
+    quickSwitchConfigCmd(
+      store,
+      (p) => {
+        intellisenseCache.invalidate([p.root]);
+        scheduleIntellisenseRebuild(500);
+      },
+      (p) => {
+        // R16-P3-18 / R17-P3-12: cancel pending tree/editor context timers before
+        // switching so an older debounced timer cannot revert this explicit switch.
+        if (ctxTimer) {
+          clearTimeout(ctxTimer);
+          ctxTimer = undefined;
+        }
+        if (editorCtxTimer) {
+          clearTimeout(editorCtxTimer);
+          editorCtxTimer = undefined;
+        }
+        const key = foldPathOnPlatform(p.root);
+        if (ctxProject?.key !== key) {
+          ctxProject = { key, root: p.root, projectName: p.projectName };
+          switchContext(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '', p.root, p.projectName);
+        }
+      }
+    )
+  );
+  reg('mrvc.showMemoryUsage', () => {
+    // R17-P3-9: sync status-bar visibility before reading so a deleted ELF hides
+    // the stale indicator immediately even if the user clicks it directly.
+    statusBar.refresh();
+    const rep = statusBar.getActiveMemoryReport();
+    if (!rep) {
+      vscode.window.showInformationMessage(t('memoryUsageNoReport'));
+      return;
+    }
+    vscode.window.showInformationMessage(`${rep.projectName} [${rep.configName}] — ${formatMemorySummary(rep)}`);
+  });
   reg('mrvc.clearIntelliSenseCache', () => void clearIntelliSenseCacheCommand());
   // the Flag commands refresh decorations through this (fileOps cannot
   // reach the decoration provider instance directly)
@@ -685,6 +771,9 @@ function startExtension(context: vscode.ExtensionContext): void {
   reg('mrvc.closeSolution', (item?: unknown) => closeSolutionCmd(store, item));
   reg('mrvc.generateCMakeList', (item?: { project?: unknown }) => generateCMakeListCmd(store, item));
   reg('mrvc.exportAsCMake', (item?: { project?: unknown }) => exportAsCMakeCmd(store, item));
+  reg('mrvc.generateDebugConfig', (item?: { project?: unknown }) =>
+    generateDebugConfigCmd(store, item as { project?: MrsProject } | undefined)
+  );
   // MRS2 showFullBuildOutput: open the recorded full make output of the
   // active project (written by the build wrapper's PowerShell tee script)
   reg('mrvc.createProject', () => createProjectCmd(store));
@@ -719,7 +808,9 @@ function startExtension(context: vscode.ExtensionContext): void {
   reg('mrvc.clean', (item?: { project?: unknown }) => build.run('clean', (item as { project?: MrsProject })?.project));
   reg('mrvc.flashUtility', () => openLinkUtility());
   reg('mrvc.flash', (item?: { project?: unknown }) => flashProject(store, (item as { project?: MrsProject })?.project));
-  reg('mrvc.configure', (item?: { project?: unknown }) => configView.show((item as { project?: MrsProject })?.project));
+  reg('mrvc.configure', (item?: { project?: unknown; page?: string }) =>
+    configView.show((item as { project?: MrsProject } | undefined)?.project, typeof item?.page === 'string' ? item.page : undefined)
+  );
   reg('mrvc.addLinkedFolder', (item?: { project?: unknown }) => addLinkedFolderCmd(store, (item as { project?: MrsProject })?.project));
   reg('mrvc.removeLinkedFolder', (item?: unknown) => removeLinkedFolderCmd(store, item as { linkedName?: string; project?: MrsProject } | undefined));
   reg('mrvc.changeLinkedFolder', (item?: unknown) => changeLinkedFolderPathCmd(store, item as { linkedName?: string; project?: MrsProject } | undefined));
@@ -1067,9 +1158,40 @@ function startExtension(context: vscode.ExtensionContext): void {
       })
     );
   }
+  // R22-nit-20: monotonic per-(projectRoot, configName) sequence counter so an
+  // older async `measureBuildMemoryUsageAsync` cannot overwrite a newer build's
+  // (or a subsequent Clean's) status-bar memory report under lock contention.
+  const memoryReportSeq = new Map<string, number>();
+  const bumpMemoryReportSeq = (projRoot: string, configName?: string): number => {
+    const rootKey = foldPathOnPlatform(path.resolve(projRoot));
+    if (!configName) {
+      let next = 1;
+      for (const [k, v] of memoryReportSeq) {
+        if (k.startsWith(rootKey + '\0')) {
+          memoryReportSeq.set(k, v + 1);
+          if (v + 1 > next) next = v + 1;
+        }
+      }
+      const wildKey = `${rootKey}\0`;
+      const prevWild = memoryReportSeq.get(wildKey) ?? 0;
+      memoryReportSeq.set(wildKey, Math.max(prevWild + 1, next));
+      return memoryReportSeq.get(wildKey)!;
+    }
+    const key = `${rootKey}\0${configName}`;
+    const next = (memoryReportSeq.get(key) ?? 0) + 1;
+    memoryReportSeq.set(key, next);
+    return next;
+  };
   context.subscriptions.push(
     vscode.tasks.onDidEndTaskProcess((e) => {
-      const def = e.execution.task.definition as { type?: string; task?: string; root?: string };
+      const def = e.execution.task.definition as {
+        type?: string;
+        task?: string;
+        root?: string;
+        configName?: string;
+        configIndex?: number;
+        recordFile?: string;
+      };
       const t = def.type ?? '';
       const root = def.root;
       if (isTreeHeavyTask(t)) {
@@ -1086,7 +1208,70 @@ function startExtension(context: vscode.ExtensionContext): void {
       const buildSucceeded =
         (isMrvcBuild && e.exitCode === 0) ||
         (isMrsBuild && (e.exitCode === 0 || (e.exitCode === undefined && mrsFinished)));
+
+      // 0.4.2 (R16-P3-9 / R16-P3-12): clear stale status-bar memory report on
+      // succeeded clean tasks, and measure using pinned task config + recordFile
+      // on succeeded build tasks so Clean / Delete / external config switches
+      // never pollute status bar or zero out real deltas.
+      const memAction = e.exitCode === 0 ? classifyBuildTaskForMemory(def) : 'skip';
+      if (memAction === 'clear' && root) {
+        bumpMemoryReportSeq(root, def.configName);
+        statusBar.clearMemoryReport(root, def.configName);
+      }
+
       if (buildSucceeded) {
+        if (memAction === 'measure' && root) {
+          const builtProj = store.all.find((x) => ProjectStore.key(x.root) === ProjectStore.key(root));
+          const install = getInstall();
+          if (builtProj && install) {
+            try {
+              // R17-P3-10 / R18-P3-14: resolve against LIVE on-disk `.cproject`
+              // configuration names (never stale watcher-cached `builtProj.cproject`)
+              // and verify `cpForMem.configName === pinnedName` so external reorders
+              // or deletions mid-build never pollute another configuration.
+              const liveRootCp = Cproject.load(builtProj.root, { repairProject: false });
+              const cfgTaskMatch = (def.task ?? '').match(/^MRVC: build \[(.+)\]$/);
+              const pinnedName = def.configName || cfgTaskMatch?.[1];
+              const memIdx = resolveConfigIndexForMemory(liveRootCp.configurationNames, def);
+              if (memIdx >= 0) {
+                const cpForMem =
+                  memIdx === 0
+                    ? liveRootCp
+                    : Cproject.loadConfigAt(builtProj.root, memIdx, { repairProject: false });
+                if (!pinnedName || cpForMem.configName === pinnedName) {
+                  const memRootKey = foldPathOnPlatform(path.resolve(builtProj.root));
+                  const memSeqKey = `${memRootKey}\0${cpForMem.configName}`;
+                  if (cpForMem.artifactType === 'staticLib' || !fs.existsSync(primaryArtifactPath(cpForMem))) {
+                    bumpMemoryReportSeq(builtProj.root, cpForMem.configName);
+                    statusBar.clearMemoryReport(builtProj.root, cpForMem.configName);
+                  } else {
+                    const rawTc = vscode.workspace.getConfiguration('mrvc').get<unknown>('toolchain', 'auto');
+                    const tc = builtProj.toolchain(install, typeof rawTc === 'string' && rawTc.trim() ? rawTc.trim() : 'auto');
+                    const recFile = def.recordFile ?? buildRecordFile(builtProj.root);
+                    const recText = fs.existsSync(recFile) ? fs.readFileSync(recFile, 'utf-8') : undefined;
+                    const projRootForStatus = builtProj.root;
+                    const reqSeq = bumpMemoryReportSeq(projRootForStatus, cpForMem.configName);
+                    void measureBuildMemoryUsageAsync({
+                      cp: cpForMem,
+                      sizeExe: tc?.size,
+                      buildOutputText: recText,
+                    })
+                      .then((rep) => {
+                        if (rep && memoryReportSeq.get(memSeqKey) === reqSeq) {
+                          statusBar.recordMemoryReport(rep, projRootForStatus);
+                        }
+                      })
+                      .catch(() => {
+                        // memory measurement is strictly best-effort
+                      });
+                  }
+                }
+              }
+            } catch {
+              // memory measurement is strictly best-effort
+            }
+          }
+        }
         const shouldHeal =
           lastIntellisenseGlobalError ||
           (failedIntellisenseRoots.size > 0 &&
@@ -1124,9 +1309,14 @@ function startExtension(context: vscode.ExtensionContext): void {
 
   // the install notes (an invalid configured path, a pin that had to fall back,
   // both paths valid) surface once at startup — getInstall() is their entry
-  void getInstall();
+  try {
+    void getInstall();
+  } catch {
+    // malformed user settings must never crash extension activation (R17-P3-14)
+  }
 }
 
 export function deactivate(): void {
+  setMemorySnapshotWarnHandler(undefined);
   releaseActiveLinkUtilityLocks();
 }

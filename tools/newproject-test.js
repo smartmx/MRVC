@@ -26,9 +26,188 @@ const RES = MRS_ROOT
 check('sdkRoot joins resourcesWin32', sdkRoot(RES).endsWith(path.join('components', 'WCH', 'SDK', 'default')));
 check('chipDbRoot agrees on SDK location', path.basename(chipDbRoot(RES)) === 'default');
 
+// Hermetic pure-JS store-method ZIP builder (R21-nit-10): runs on ALL platforms
+// and clean CI hosts without PowerShell or a real MRS SDK installation.
+function writeMinimalZip(zipFile, files) {
+  const crcTable = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crcTable[i] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const [name, content] of Object.entries(files)) {
+    const nameBuf = Buffer.from(name.replace(/\\/g, '/'), 'utf8');
+    const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+    const crc = crc32(dataBuf);
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(dataBuf.length, 18);
+    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+    locals.push(local, dataBuf);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(dataBuf.length, 20);
+    central.writeUInt32LE(dataBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    centrals.push(central);
+    offset += local.length + dataBuf.length;
+  }
+  const cdSize = centrals.reduce((s, b) => s + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(centrals.length, 8);
+  eocd.writeUInt16LE(centrals.length, 10);
+  eocd.writeUInt32LE(cdSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  fs.writeFileSync(zipFile, Buffer.concat([...locals, ...centrals, eocd]));
+}
+
+// Hermetic MRS 3.2.0 shared `<series>/SRC` overlay + CH32V203CCT -> CH32V205/SRC
+// mapping + missing CH32V205/SRC warning (R20-P3-23 / R21-nit-10 / R21-nit-17).
+// Runs unconditionally on every platform even when no real MRS SDK is installed.
+{
+  const { templateSharedSrcDir } = require('../out/core/newProject.js');
+  const HERM_WS = path.join(__dirname, '..', '.scratch', 'newproject-hermetic');
+  fs.rmSync(HERM_WS, { recursive: true, force: true });
+  fs.mkdirSync(HERM_WS, { recursive: true });
+  try {
+    const fakeSdk32 = path.join(HERM_WS, 'fake-sdk32', 'components', 'WCH', 'SDK', 'default');
+    const v203None = path.join(fakeSdk32, 'RISC-V', 'CH32V203', 'NoneOS');
+    const v203Src = path.join(fakeSdk32, 'RISC-V', 'CH32V203', 'SRC');
+    const v205Src = path.join(fakeSdk32, 'RISC-V', 'CH32V205', 'SRC');
+    fs.mkdirSync(v203None, { recursive: true });
+    fs.mkdirSync(path.join(v203Src, 'Core'), { recursive: true });
+    fs.mkdirSync(path.join(v205Src, 'Core'), { recursive: true });
+    fs.writeFileSync(path.join(v203Src, 'Core', 'core_v203.c'), '// v203\n');
+    fs.writeFileSync(path.join(v205Src, 'Core', 'core_v205.c'), '// v205\n');
+    fs.writeFileSync(path.join(v203Src, 'Link.ld'), 'GENERIC_LD');
+    const v203Zip = path.join(v203None, 'CH32V203C8T.zip');
+    const v203CctZip = path.join(v203None, 'CH32V203CCT.zip');
+    writeMinimalZip(v203Zip, {
+      '.project': '<?xml version="1.0"?><projectDescription><name>Tpl</name></projectDescription>',
+      '.cproject':
+        '<?xml version="1.0"?><cproject><storageModule moduleId="org.eclipse.cdt.core.settings"><cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="obj" artifactName="${ProjName}"><folderInfo><toolChain/></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration></storageModule></cproject>',
+      'Link.ld': 'CHIP_SPECIFIC_LD',
+    });
+    fs.copyFileSync(v203Zip, v203CctZip);
+    const scanFake32 = scanTemplates(path.join(HERM_WS, 'fake-sdk32'));
+    const hasSrcAsOs = scanFake32.series.get('CH32V203')?.has('SRC') === true;
+    const createdC8t = createProjectFromTemplate(
+      { series: 'CH32V203', os: 'NoneOS', chip: 'CH32V203C8T', zipPath: v203Zip },
+      { projectName: 'SrcOverlayApp', parentDir: HERM_WS, artifactType: 'exe' }
+    );
+    const createdCct = createProjectFromTemplate(
+      { series: 'CH32V203', os: 'NoneOS', chip: 'CH32V203CCT', zipPath: v203CctZip },
+      { projectName: 'CctOverlayApp', parentDir: HERM_WS, artifactType: 'exe' }
+    );
+    check(
+      'MRS 3.2.0 SDK SRC overlay (hermetic): skips SRC as RTOS, copies missing SRC files without overwriting zip files, and maps CH32V203CCT -> CH32V205/SRC',
+      !hasSrcAsOs &&
+        templateSharedSrcDir(v203Zip) === v203Src &&
+        templateSharedSrcDir(v203CctZip) === v205Src &&
+        fs.existsSync(path.join(createdC8t.projectRoot, 'Core', 'core_v203.c')) &&
+        fs.readFileSync(path.join(createdC8t.projectRoot, 'Link.ld'), 'utf-8') === 'CHIP_SPECIFIC_LD' &&
+        fs.existsSync(path.join(createdCct.projectRoot, 'Core', 'core_v205.c')) &&
+        !createdCct.warning
+    );
+    const otherCctZip = path.join(fakeSdk32, 'RISC-V', 'CH32V999', 'NoneOS', 'CH32V203CCT.zip');
+    check(
+      'MRS 3.2.0 SDK SRC overlay (hermetic): CH32V203CCT -> CH32V205/SRC override only applies under the CH32V203 series; NoneOS stays listed and CCT gets no v203-only core',
+      templateSharedSrcDir(otherCctZip, 'CH32V999') === undefined &&
+        templateSharedSrcDir(otherCctZip) !== v205Src &&
+        (scanFake32.series.get('CH32V203')?.get('NoneOS')?.length ?? 0) >= 1 &&
+        !fs.existsSync(path.join(createdCct.projectRoot, 'Core', 'core_v203.c'))
+    );
+    // R20-P3-23 / R21-nit-17: when CH32V205/SRC is absent, CH32V203CCT.zip must NOT fall back to CH32V203/SRC
+    // AND must report a non-empty warning via CreateProjectResult.warning!
+    fs.rmSync(v205Src, { recursive: true, force: true });
+    const createdCctNoFallback = createProjectFromTemplate(
+      { series: 'CH32V203', os: 'NoneOS', chip: 'CH32V203CCT', zipPath: v203CctZip },
+      { projectName: 'CctNoFallbackApp', parentDir: HERM_WS, artifactType: 'exe' }
+    );
+    check(
+      'R20-P3-23 / R21-nit-10 / R21-nit-17 (hermetic): CH32V203CCT.zip skips CH32V203/SRC fallback and reports warning when CH32V205/SRC is missing',
+      templateSharedSrcDir(v203CctZip) === undefined &&
+        !fs.existsSync(path.join(createdCctNoFallback.projectRoot, 'Core', 'core_v203.c')) &&
+        typeof createdCctNoFallback.warning === 'string' &&
+        createdCctNoFallback.warning.includes('CH32V205/SRC')
+    );
+
+    // R22-P3-7: self-contained classic CH32V203CCT.zip (already carries Core/Startup inside zip,
+    // like MRS 3.0.0) must NOT emit a false missing-CH32V205/SRC warning!
+    const classicSdk = path.join(HERM_WS, 'classic-sdk', 'components', 'WCH', 'SDK', 'default');
+    const classicV203 = path.join(classicSdk, 'RISC-V', 'CH32V203', 'NoneOS');
+    fs.mkdirSync(classicV203, { recursive: true });
+    const classicCctZip = path.join(classicV203, 'CH32V203CCT.zip');
+    writeMinimalZip(classicCctZip, {
+      '.project': '<?xml version="1.0"?><projectDescription><name>Tpl</name></projectDescription>',
+      '.cproject':
+        '<?xml version="1.0"?><cproject><storageModule moduleId="org.eclipse.cdt.core.settings"><cconfiguration id="c1"><storageModule moduleId="cdtBuildSystem"><configuration name="obj" artifactName="${ProjName}"><folderInfo><toolChain/></folderInfo><sourceEntries><entry flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name=""/></sourceEntries></configuration></storageModule></cconfiguration></storageModule></cproject>',
+      'Core/core_riscv.c': '// self-contained classic core\n',
+      'Startup/startup_ch32v20x.S': '// self-contained startup\n',
+    });
+    const createdClassicCct = createProjectFromTemplate(
+      { series: 'CH32V203', os: 'NoneOS', chip: 'CH32V203CCT', zipPath: classicCctZip },
+      { projectName: 'ClassicCctApp', parentDir: HERM_WS, artifactType: 'exe' }
+    );
+    // R22-nit-8: other deduplicated templates (e.g. CH32V203C8T.zip) missing their own `<series>/SRC`
+    // also surface a clear warning naming `CH32V203/SRC`.
+    fs.rmSync(v203Src, { recursive: true, force: true });
+    const createdC8tMissingSrc = createProjectFromTemplate(
+      { series: 'CH32V203', os: 'NoneOS', chip: 'CH32V203C8T', zipPath: v203Zip },
+      { projectName: 'C8tMissingSrcApp', parentDir: HERM_WS, artifactType: 'exe' }
+    );
+    check(
+      'R22-P3-7 / R22-nit-8 (hermetic): self-contained classic CH32V203CCT emits no false SRC warning, while deduplicated CH32V203C8T missing CH32V203/SRC warns clearly',
+      createdClassicCct.warning === undefined &&
+        fs.existsSync(path.join(createdClassicCct.projectRoot, 'Core', 'core_riscv.c')) &&
+        typeof createdC8tMissingSrc.warning === 'string' &&
+        createdC8tMissingSrc.warning.includes('CH32V203/SRC')
+    );
+  } finally {
+    fs.rmSync(HERM_WS, { recursive: true, force: true });
+  }
+}
+
 if (!fs.existsSync(sdkRoot(RES))) {
-  console.log('SKIP  new-project (MRS2/MRS3 SDK not present)');
-  process.exit(0);
+  console.log('SKIP  new-project real-SDK checks (MRS2/MRS3 SDK not present)');
+  console.log(failures ? `\n${failures} FAILURES` : '\nall hermetic newproject tests passed');
+  process.exit(failures ? 1 : 0);
 }
 
 // 1. template scan

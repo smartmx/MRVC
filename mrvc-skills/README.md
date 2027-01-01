@@ -1,6 +1,6 @@
 # mrvc-skills — MRS2/MRS3 与 MRVC 工程操作 Skill
 
-> 原名 `mounriver-studio2-skill`，现已整合最新 MRS2 / MRS3 与 MRVC V0.4.1（含 `mrvc-mcp` 三十一个 MCP 工具）全套规范并随 MRVC 扩展一并分发。
+> 原名 `mounriver-studio2-skill`，现已整合最新 MRS2 / MRS3 与 MRVC V0.4.2（含 `mrvc-mcp` 三十一个 MCP 工具）全套规范并随 MRVC 扩展一并分发。
 
 一个 [Agent Skills](https://agentskills.io) 开放标准格式的**知识库型**技能包，让 AI 编码客户端在接入 MRVC MCP 服务器（`mrvc-mcp`）或脱离 IDE 的纯命令行环境下，均可发现、解析、修改、编译与烧录 WCH（南京沁恒）MRS2/MRS3 单片机工程。适用于 Claude Code、ZCode、Codex、Cursor、OpenCode 等支持 `SKILL.md` 的客户端。
 
@@ -38,7 +38,7 @@ cp -r mrvc-skills ~/.zcode/skills/mrvc-skills
   - **macOS**：已安装 MRS3（`/Applications/MounRiver Studio 3.app`，arm64 专用），或解包 MRS2 代纯工具链包（包内 GCC8/ARM 为 x86_64、GCC12/15 为 arm64）。
 - **安装路径来源按优先级**：`--mrs2 <安装根/工具链根>` 参数（MRS2/MRS3、IDE/纯工具链通用，自动识别代次与布局）→ `MRS2_HOME` / `MRS3_HOME` 环境变量 → 本机平台惯例位置（Windows `C:\MounRiver\MounRiver_Studio2` / `MounRiver_Studio3`；Linux `/usr/share/MRS3/MRS-linux-x64`；macOS `/Applications/MounRiver Studio 3.app`）。纯工具链包没有惯例位置，必须显式提供。都不存在时会提示"请先安装 MRS2/MRS3 或解包工具链包，并提供安装路径"
 - **Python 3.8+**（纯标准库，无第三方依赖）
-- **版本依据**：本 skill 结论实证于 MRS2 `2.0.0`（含 V240/2.4.0 纯工具链包）与 MRS3 `3.0.0`（三平台包）；其余/未来版本的结构与行为未验证——先按所属大版本（MRS2/MRS3）已知结构尝试，不通再按 SKILL.md 的判定标志实际探测所需组件
+- **版本依据**：本 skill 结论实证于 MRS2 `2.0.0`（含 V240/2.4.0 纯工具链包）、MRS3 `3.0.0`（三平台包）与 MRS3 `3.2.0`（Windows `IDE/` + `MRSResources/` 拆分布局）；其余/未来版本的结构与行为未验证——先按所属大版本（MRS2/MRS3）已知结构尝试，不通再按 SKILL.md 的判定标志实际探测所需组件
 
 ## 快速上手
 

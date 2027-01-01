@@ -1,12 +1,7 @@
 /**
- * SDI PRINT monitor — reads the WCH-Link's CDC serial port into a terminal
- * (requirement 0.3.0-A). The link decodes the chip's SDI printf stream and
- * spits it out of its serial interface once the one-time enable is written
- * (MRVC replicates MRS's native path AFTER the download: core/wlink's
- * `sdiPrint` op calls MRSFunc_FlashOperationExB with RESET|SDIPrintf, which
- * resets the target and flips the switch in one DLL session; OpenOCD's
- * `sdi_printf` re-enumerates the link and kills the session it rides in).
- * Read side is one-way only.
+ * SDI PRINT monitor — reads WCH-Link CDC serial ports into VS Code terminals
+ * (0.3.0; upgraded in 0.4.2 for multi-probe concurrent sessions, automatic
+ * reconnect on replug/reset, and optional line timestamps).
  *
  * Port selection never guesses: only VID_1A86/PID_8010 CDC ports (the
  * link's own serial interface — "WCH-Link SERIAL (COM5)") qualify; the
@@ -18,26 +13,66 @@ import * as vscode from 'vscode';
 import { listWchLinkSerialPorts, resolveSerialPortModule, SerialPortLike, SerialportModule } from '../core/serial';
 import { resetSdiPrintfStatus } from '../core/sdiState';
 import { enumerateWchLinks, isMultiLinkEffective, isTransientIndexDeviceId, readWchLinkBinding, resolveTargetWchLink } from '../core/wlinkDevices';
+import { readBoolSetting, readNumberSetting, readStringSetting, resolveEffectiveWchLinkConfig } from './wlinkPicker';
 import { t } from '../core/i18n';
 import { getInstall, ProjectStore } from './projects';
 
-/** the one live monitor terminal (a second start replaces it) */
-let terminal: vscode.Terminal | undefined;
-let pty: SdiPrintPty | undefined;
-/** a start is between the entry guard and the terminal hand-off — a second
- *  start in that window must be a no-op, never a second pty (round16 P3 #63) */
+interface SdiSession {
+  key: string;
+  portPath: string;
+  label: string;
+  terminal: vscode.Terminal;
+  pty: SdiPrintPty;
+}
+
+/** Active SDI monitor sessions keyed by normalized port path (supports concurrent multi-WCH-Link monitoring). */
+const sessions = new Map<string, SdiSession>();
+
+/** Guard concurrent starts while awaiting port enumeration / QuickPick (round16 P3 #63). */
 let starting = false;
-/** bumps on every stop so a start suspended in an await can see it was
- *  cancelled and must not create a terminal */
+/** Bumps on Stop so an in-flight start suspended in an await cancels cleanly. */
 let startGeneration = 0;
 
-/** pty wrapper: bridges serialport's events into terminal writes */
-class SdiPrintPty implements vscode.Pseudoterminal {
+function portKey(portPath: string): string {
+  const trimmed = portPath.trim();
+  if (process.platform === 'win32') return trimmed.toUpperCase();
+  // R16-P3-19: macOS ioreg IOCalloutDevice returns `/dev/cu.*` while serialport's
+  // darwin_list.cpp returns IODialinDevice `/dev/tty.*` for the same physical CDC
+  // interface. Canonicalize both prefixes to one key for reconnect & dedupe.
+  if (process.platform === 'darwin') return trimmed.replace(/^\/dev\/(?:cu|tty)\./, '/dev/tty.');
+  return trimmed;
+}
+
+function formatTimestamp(now = new Date()): string {
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  const ms = String(now.getMilliseconds()).padStart(3, '0');
+  return `[${hh}:${mm}:${ss}.${ms}] `;
+}
+
+export interface SdiPtyOptions {
+  autoReconnect?: boolean;
+  timestamps?: boolean;
+  reconnectIntervalMs?: number;
+}
+
+/** PTY wrapper: bridges serialport events into terminal writes with optional
+ *  line timestamps and automatic reconnect after USB replug / flash reset. */
+export class SdiPrintPty implements vscode.Pseudoterminal {
   private readonly writeEmitter = new vscode.EventEmitter<string>();
   readonly onDidWrite = this.writeEmitter.event;
   private readonly closeEmitter = new vscode.EventEmitter<number | undefined>();
   readonly onDidClose = this.closeEmitter.event;
   private port: SerialPortLike | undefined;
+  private opening = false;
+  private reconnectTimer: ReturnType<typeof setInterval> | undefined;
+  private reconnecting = false;
+  private userClosed = false;
+  private atLineStart = true;
+  private pendingCR = false;
+  private flushedCrJustNow = false;
+  private pendingCrTimer: ReturnType<typeof setTimeout> | undefined;
   private _dead = false;
 
   get dead(): boolean {
@@ -47,33 +82,211 @@ class SdiPrintPty implements vscode.Pseudoterminal {
   constructor(
     private readonly mod: SerialportModule,
     readonly portPath: string,
-    private readonly baud: number
+    private readonly baud: number,
+    private readonly opts: SdiPtyOptions = {}
   ) {}
 
   open(): void {
+    this.connect(false);
+  }
+
+  private connect(isReconnect: boolean): void {
+    if (this.userClosed || this.opening || this.port?.isOpen) return;
+    this.opening = true;
     let port: SerialPortLike;
     try {
       port = new this.mod.SerialPort({ path: this.portPath, baudRate: this.baud, autoOpen: true });
     } catch (e) {
+      this.opening = false;
+      if (isReconnect) return; // keep polling on transient reopen failure
       this.fail(t('sdiOpenError', e instanceof Error ? e.message : String(e)));
       return;
     }
     this.port = port;
     port.on('open', () => {
-      this.writeEmitter.fire(`[MRVC] ${this.portPath} @ ${this.baud} — ${t('sdiConnected')}\r\n\r\n`);
+      // Guard against async open completing after user close() or a newer
+      // handle replacing this one: close immediately so COMx never leaks.
+      if (this.userClosed || this.port !== port) {
+        try {
+          port.close();
+        } catch {
+          // ignore cleanup errors on stale handle
+        }
+        return;
+      }
+      this.opening = false;
+      this.stopReconnectTimer();
+      this._dead = false;
+      this.atLineStart = true;
+      this.clearPendingCrTimer();
+      this.pendingCR = false;
+      this.flushedCrJustNow = false;
+      if (isReconnect) {
+        this.writeEmitter.fire(`\r\n[MRVC] ${this.portPath} @ ${this.baud} — ${t('sdiReconnected')}\r\n`);
+      } else {
+        this.writeEmitter.fire(`[MRVC] ${this.portPath} @ ${this.baud} — ${t('sdiConnected')}\r\n\r\n`);
+      }
     });
     port.on('data', (chunk: Buffer) => {
-      // SDI printf payload is text; CR-terminate for the terminal surface.
-      // latin1 keeps every byte visible if the firmware sends binary noise.
-      this.writeEmitter.fire(chunk.toString('latin1').replace(/\r?\n/g, '\r\n'));
+      if (this.userClosed || this.port !== port) return;
+      this.clearPendingCrTimer();
+      // R16-nit-4 / R17-nit-2 / R18-nit-2: handle CRLF split across chunk boundaries
+      // (both fast <10 ms via `pendingCR` AND slow >10 ms after timer flush via
+      // `flushedCrJustNow`) without ever emitting duplicate `\r\r\n`.
+      let raw = chunk.toString('latin1');
+      if (this.flushedCrJustNow) {
+        this.flushedCrJustNow = false;
+        if (raw.startsWith('\n')) {
+          // completing the CRLF pair of a just-flushed lone CR: same line break, no extra timestamp
+          this.atLineStart = false;
+          this.emitText('\n');
+          raw = raw.slice(1);
+          if (!raw) return;
+        }
+      }
+      if (this.pendingCR) {
+        if (raw.startsWith('\n')) {
+          raw = raw.slice(1);
+          this.pendingCR = false;
+          // Emit the completed CRLF pair before the remainder of this chunk
+          raw = '\r\n' + raw;
+        } else {
+          raw = '\r' + raw;
+          this.pendingCR = false;
+        }
+      }
+      if (raw.endsWith('\r')) {
+        this.pendingCR = true;
+        raw = raw.slice(0, -1);
+        this.pendingCrTimer = setTimeout(() => {
+          this.pendingCrTimer = undefined;
+          if (!this.userClosed && this.pendingCR) {
+            this.pendingCR = false;
+            this.flushedCrJustNow = true;
+            this.emitText('\r');
+          }
+        }, 10);
+        this.pendingCrTimer.unref?.();
+      }
+      const normalized = raw.replace(/\r?\n/g, '\r\n');
+      this.emitText(normalized);
     });
     port.on('error', (err: Error) => {
+      if (this.port !== port) return;
+      const duringOpen = this.opening;
+      this.opening = false;
+      if (!duringOpen && this.opts.autoReconnect) {
+        // A stream/device error on an established session (some drivers emit
+        // `error` before `close`): treat it like a disconnect so auto-reconnect
+        // still kicks in instead of leaving a dead pty after the ignored close.
+        this.port = undefined;
+        try {
+          if (port.isOpen) port.close();
+        } catch {
+          // ignore cleanup errors on the failed handle
+        }
+        if (this.userClosed) return;
+        this.startReconnectLoop();
+        return;
+      }
+      if (!port.isOpen) this.port = undefined;
+      if (this.userClosed) return;
+      if (isReconnect && this.reconnecting) return;
       this.fail(t('sdiOpenError', err.message));
     });
     port.on('close', () => {
-      this._dead = true;
-      this.writeEmitter.fire(`\r\n[MRVC] ${t('sdiClosed')}\r\n`);
+      if (this.port !== port) return;
+      this.opening = false;
+      this.port = undefined;
+      if (this.userClosed) return;
+      if (this.opts.autoReconnect) {
+        this.startReconnectLoop();
+      } else {
+        this._dead = true;
+        this.writeEmitter.fire(`${this.bannerPrefix()}[MRVC] ${t('sdiClosed')}\r\n`);
+      }
     });
+  }
+
+  private clearPendingCrTimer(): void {
+    if (this.pendingCrTimer) {
+      clearTimeout(this.pendingCrTimer);
+      this.pendingCrTimer = undefined;
+    }
+  }
+
+  private emitText(normalized: string): void {
+    if (!normalized) return;
+    if (!this.opts.timestamps) {
+      this.writeEmitter.fire(normalized);
+      return;
+    }
+    let out = '';
+    for (let i = 0; i < normalized.length; i++) {
+      if (this.atLineStart) {
+        out += formatTimestamp();
+        this.atLineStart = false;
+      }
+      const ch = normalized[i];
+      out += ch;
+      if (ch === '\n') this.atLineStart = true;
+      else if (ch === '\r' && normalized[i + 1] !== '\n') this.atLineStart = true;
+    }
+    this.writeEmitter.fire(out);
+  }
+
+  private flushPendingCr(): void {
+    this.clearPendingCrTimer();
+    if (!this.pendingCR) return;
+    this.pendingCR = false;
+    this.flushedCrJustNow = true;
+    this.emitText('\r');
+  }
+
+  /** Line break before `[MRVC]` status banners: if a trailing `\r` was just
+   *  flushed, emit only `\n` so the banner never produces `\r\r\n` (R18-nit-2). */
+  private bannerPrefix(): string {
+    this.flushPendingCr();
+    if (this.flushedCrJustNow) {
+      this.flushedCrJustNow = false;
+      return '\n';
+    }
+    return '\r\n';
+  }
+
+  private startReconnectLoop(): void {
+    if (this.userClosed || this.reconnectTimer) return;
+    this.reconnecting = true;
+    this._dead = false;
+    this.writeEmitter.fire(`${this.bannerPrefix()}[MRVC] ${t('sdiReconnecting')}\r\n`);
+    const targetKey = portKey(this.portPath);
+    const interval = Math.max(300, this.opts.reconnectIntervalMs ?? 1500);
+    let probing = false;
+    this.reconnectTimer = setInterval(() => {
+      if (this.userClosed || probing || this.opening || this.port?.isOpen) return;
+      probing = true;
+      void this.mod.SerialPort.list()
+        .then((ports) => {
+          if (this.userClosed || this.opening || this.port?.isOpen) return;
+          const hit = ports.some((p) => portKey(p.path) === targetKey);
+          if (hit) this.connect(true);
+        })
+        .catch(() => {
+          // ignore transient enumeration errors while waiting for USB re-enumeration
+        })
+        .finally(() => {
+          probing = false;
+        });
+    }, interval);
+    this.reconnectTimer.unref?.();
+  }
+
+  private stopReconnectTimer(): void {
+    this.reconnecting = false;
+    if (this.reconnectTimer) {
+      clearInterval(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
   }
 
   /** report a failure WITHOUT closing the terminal: firing close here would
@@ -81,61 +294,67 @@ class SdiPrintPty implements vscode.Pseudoterminal {
    *  before the user could read it — mark `_dead` so a subsequent launch
    *  replaces this terminal instead of refocusing a dead session (round13 P3 #8) */
   private fail(message: string): void {
+    const prefix = this.bannerPrefix();
+    this.stopReconnectTimer();
     this._dead = true;
-    this.writeEmitter.fire(`\r\n[MRVC] ${message}\r\n`);
+    this.writeEmitter.fire(`${prefix}[MRVC] ${message}\r\n`);
     if (/denied|busy|占用/i.test(message)) this.writeEmitter.fire(`[MRVC] ${t('sdiPortBusyHint')}\r\n`);
   }
 
-  /** user "kill" / Stop command / window close — release the port */
+  /** user "kill" / Stop command / window close — release the port and stop reconnecting */
   close(): void {
+    if (!this.userClosed) this.flushPendingCr();
+    this.flushedCrJustNow = false;
+    this.userClosed = true;
+    this.opening = false;
+    this.clearPendingCrTimer();
+    this.stopReconnectTimer();
+    const cur = this.port;
+    this.port = undefined;
     try {
-      if (this.port?.isOpen) this.port.close();
+      if (cur?.isOpen) cur.close();
     } catch {
       // the OS reclaims the handle even if close() races the driver
     }
   }
 
   dispose(): void {
+    this.close();
     this.writeEmitter.dispose();
     this.closeEmitter.dispose();
   }
 }
 
-function settleTerminal(): void {
-  pty = undefined;
-  terminal = undefined;
+function removeSessionByTerminal(term: vscode.Terminal): void {
+  for (const [k, s] of sessions) {
+    if (s.terminal === term) {
+      s.pty.close();
+      sessions.delete(k);
+    }
+  }
 }
 
 export function initSdiMonitor(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
-    vscode.window.onDidCloseTerminal((t) => {
-      if (t === terminal) settleTerminal();
-    })
+    vscode.window.onDidCloseTerminal((term) => {
+      removeSessionByTerminal(term);
+    }),
+    {
+      dispose: () => {
+        for (const s of sessions.values()) {
+          s.pty.close();
+        }
+        sessions.clear();
+      },
+    }
   );
 }
 
-/** start (or focus) the SDI PRINT monitor terminal */
+/** start (or focus) an SDI PRINT monitor terminal (supports concurrent multi-WCH-Link sessions) */
 export async function sdiPrintMonitorCmd(store?: ProjectStore): Promise<void> {
-  // ONE start at a time (round16 P3 #63): the terminal guard below is
-  // separated from the terminal creation by awaits (port enumeration, the
-  // multi-link quick pick). A second invocation in that window used to pass
-  // the guard too, build a second pty + terminal, and leave the first one —
-  // and its COM handle — untracked, so Stop disposed only the second.
   if (starting) return;
-  if (terminal) {
-    if (pty && !pty.dead) {
-      terminal.show(true);
-      return;
-    }
-    // Clear references BEFORE dispose so async onDidCloseTerminal cannot clear a newly opened session
-    const stale = terminal;
-    settleTerminal();
-    stale.dispose();
-  }
   starting = true;
   const gen = ++startGeneration;
-  // re-checked after EVERY await: a Stop (or a superseding start) retires
-  // this attempt, so a cancelled start never creates a terminal
   const current = (): boolean => starting && gen === startGeneration;
   try {
     const mod = resolveSerialPortModule();
@@ -143,25 +362,24 @@ export async function sdiPrintMonitorCmd(store?: ProjectStore): Promise<void> {
       vscode.window.showErrorMessage(t('sdiSerialMissing'));
       return;
     }
-    const cfg = vscode.workspace.getConfiguration('mrvc');
-    let portPath = cfg.get<string>('sdiPrint.port', '').trim();
+    const { cfg, multiEnabled, defaultDeviceId: rawDefault } = resolveEffectiveWchLinkConfig(store?.active?.root, { vscodeApi: vscode });
+    let portPath = readStringSetting(cfg, 'sdiPrint.port', '');
     let label = portPath;
-    // Multi-WCH-Link auto-pairing (0.4.1): when mrvc.sdiPrint.port is empty and
-    // multi-device mode is active (requires full MRS IDE), auto-select the
-    // paired MI_01 serial port of the active project's bound WCH-Link.
+    // Multi-WCH-Link auto-pairing (0.4.1 / 0.4.2): when mrvc.sdiPrint.port is
+    // empty and either multi-device mode is active or the active project carries
+    // an explicit saved binding (requires full MRS IDE), auto-select the paired
+    // MI_01 serial port of the resolved WCH-Link.
     if (!portPath && store?.active) {
       const install = getInstall();
-      const gate = isMultiLinkEffective(cfg.get<boolean>('wchlink.multiDevice', false), install);
+      const binding = readWchLinkBinding(store.active.root);
+      const hasSavedBinding = Boolean(binding?.deviceId?.trim() && !isTransientIndexDeviceId(binding.deviceId));
+      const gate = isMultiLinkEffective(multiEnabled || hasSavedBinding, install);
       if (gate.enabled && install) {
-        const binding = readWchLinkBinding(store.active.root);
-        const rawDefault = cfg.get<string>('wchlink.defaultDevice', '').trim();
-        const defaultDevice = rawDefault && !isTransientIndexDeviceId(rawDefault) ? rawDefault : '';
-        if (binding?.deviceId || defaultDevice) {
+        const defaultDevice = multiEnabled && rawDefault && !isTransientIndexDeviceId(rawDefault) ? rawDefault : '';
+        if (hasSavedBinding || defaultDevice) {
           const enumRes = await enumerateWchLinks(install);
           if (!current()) return;
           if (enumRes.error) {
-            // R9-P3-5: never fall back to generic `listWchLinkSerialPorts` when
-            // enumeration failed for a configured probe (would silently pick `ports[0]`).
             vscode.window.showWarningMessage(t('sdiBoundProbeEnumError', enumRes.error));
             return;
           }
@@ -174,16 +392,10 @@ export async function sdiPrintMonitorCmd(store?: ProjectStore): Promise<void> {
               portPath = res.device.serialPort;
               label = res.device.serialLabel || res.device.label;
             } else {
-              // R8-P3-11: an explicitly bound / default probe resolved online
-              // but exposes no paired MI_01 serial port — never fall back to
-              // `ports[0]`, which could silently open a different probe's port.
               vscode.window.showWarningMessage(t('sdiBoundProbeNoPort', res.device.label));
               return;
             }
           } else {
-            // R9-P3-5: fail closed when a configured bound/default probe cannot
-            // be resolved (offline binding with >=2 probes, 0 probes, etc.)
-            // instead of falling back to generic `ports[0]`.
             if (res.reason === 'none') resetSdiPrintfStatus();
             const msg =
               res.reason === 'none'
@@ -207,9 +419,6 @@ export async function sdiPrintMonitorCmd(store?: ProjectStore): Promise<void> {
       }
       if (!current()) return;
       if (!ports.length) {
-        // no link present: any remembered "enabled" state is no longer current
-        // (an unplug clears the link's SDI switch), so the Info row degrades
-        // to unknown instead of lying
         resetSdiPrintfStatus();
         vscode.window.showErrorMessage(t('sdiNoPort'));
         return;
@@ -217,7 +426,14 @@ export async function sdiPrintMonitorCmd(store?: ProjectStore): Promise<void> {
       let chosen = ports[0];
       if (ports.length > 1) {
         const pick = await vscode.window.showQuickPick(
-          ports.map((p) => ({ label: p.label, description: p.path, port: p })),
+          ports.map((p) => {
+            const active = sessions.get(portKey(p.path));
+            return {
+              label: p.label,
+              description: active && !active.pty.dead ? `${p.path} (${t('sdiPortActive')})` : p.path,
+              port: p,
+            };
+          }),
           { title: t('sdiPickTitle') }
         );
         if (!current()) return;
@@ -227,34 +443,75 @@ export async function sdiPrintMonitorCmd(store?: ProjectStore): Promise<void> {
       portPath = chosen.path;
       label = chosen.label;
     }
-    const baud = cfg.get<number>('sdiPrint.baud', 115200);
-    pty = new SdiPrintPty(mod, portPath, baud);
-    pty.onDidClose(() => {
-      // port closed by the OS/driver/unplug — retire the terminal entry
-      terminal?.dispose();
-      settleTerminal();
-    });
-    terminal = vscode.window.createTerminal({
+
+    const key = portKey(portPath);
+    const existing = sessions.get(key);
+    if (existing) {
+      if (!existing.pty.dead) {
+        existing.terminal.show(true);
+        return;
+      }
+      sessions.delete(key);
+      existing.pty.close();
+      existing.terminal.dispose();
+    }
+
+    const baud = readNumberSetting(cfg, 'sdiPrint.baud', 115200);
+    const autoReconnect = readBoolSetting(cfg, 'sdiPrint.autoReconnect', true);
+    const timestamps = readBoolSetting(cfg, 'sdiPrint.timestamps', false);
+    const pty = new SdiPrintPty(mod, portPath, baud, { autoReconnect, timestamps });
+    const term = vscode.window.createTerminal({
       name: `SDI PRINT - ${label}`,
       pty,
     });
-    terminal.show(true);
+    const session: SdiSession = { key, portPath, label, terminal: term, pty };
+    sessions.set(key, session);
+    pty.onDidClose(() => {
+      if (sessions.get(key) === session) sessions.delete(key);
+      term.dispose();
+    });
+    term.show(true);
   } finally {
-    // only the attempt that OWNS the flag may clear it — a start cancelled by
-    // Stop followed by a fresh start must not clear the new one's flag
     if (gen === startGeneration) starting = false;
   }
 }
 
-/** stop the running monitor (the terminal entry disappears with it) */
-export function sdiPrintStopCmd(): void {
-  // a start suspended in the port-list/dialog await sees this as cancelled
+/** stop running SDI monitor(s): stops immediately if 1 active, or prompts when >=2 probes are monitored */
+export async function sdiPrintStopCmd(): Promise<void> {
   startGeneration++;
   starting = false;
-  if (!terminal) {
+  if (sessions.size === 0) {
     vscode.window.showInformationMessage(t('sdiStopNone'));
     return;
   }
-  terminal.dispose();
-  settleTerminal();
+  if (sessions.size === 1) {
+    const [only] = [...sessions.values()];
+    sessions.delete(only.key);
+    only.pty.close();
+    only.terminal.dispose();
+    return;
+  }
+  const list = [...sessions.values()];
+  const pick = await vscode.window.showQuickPick(
+    [
+      { label: `$(close-all) ${t('sdiStopAll', String(list.length))}`, key: '__ALL__' },
+      ...list.map((s) => ({ label: `$(terminal) ${s.label}`, description: s.portPath, key: s.key })),
+    ],
+    { placeHolder: t('sdiStopPickPlaceholder') }
+  );
+  if (!pick) return;
+  if (pick.key === '__ALL__') {
+    for (const s of [...sessions.values()]) {
+      sessions.delete(s.key);
+      s.pty.close();
+      s.terminal.dispose();
+    }
+    return;
+  }
+  const target = sessions.get(pick.key);
+  if (target) {
+    sessions.delete(target.key);
+    target.pty.close();
+    target.terminal.dispose();
+  }
 }

@@ -38,6 +38,30 @@ const strings: Record<string, { en: string; 'zh-cn': string }> = {
     en: 'No RISC-V toolchain found. Check the "mrvc.mrs2InstallPath" / "mrvc.mrs3InstallPath" setting — it must point to your MounRiver Studio installation folder.',
     'zh-cn': '未找到 RISC-V 工具链。请检查 "mrvc.mrs2InstallPath" / "mrvc.mrs3InstallPath" 设置——它必须指向您的 MounRiver Studio 安装文件夹。',
   },
+  openProjectProperties: {
+    en: 'Open Project Properties',
+    'zh-cn': '打开工程属性',
+  },
+  openToolchainSettings: {
+    en: 'Open Toolchain Settings',
+    'zh-cn': '打开工具链设置',
+  },
+  toolchainNoneInstalled: {
+    en: 'none',
+    'zh-cn': '无',
+  },
+  toolchainNotInstalledProject: {
+    en: 'MRVC: toolchain "{0}" configured for "{1}" is not installed (installed: {2}). Click "Open Project Properties" to change the toolchain, or install "{0}" in MounRiver Studio.',
+    'zh-cn': 'MRVC：工程“{1}”当前配置的工具链 {0} 未安装（当前已安装：{2}）。点击“打开工程属性”修改工具链，或在 MounRiver Studio 中安装 {0}。',
+  },
+  toolchainNotInstalledSetting: {
+    en: 'MRVC: setting "mrvc.toolchain" selects "{0}", which is not installed (installed: {1}). Open Project Properties or Toolchain Settings to change it.',
+    'zh-cn': 'MRVC：设置项 "mrvc.toolchain" 指定的工具链 {0} 未安装（当前已安装：{1}）。请打开工程属性或工具链设置进行修改。',
+  },
+  toolchainMissingBatchDetail: {
+    en: 'toolchain "{0}" is not installed (installed: {1})',
+    'zh-cn': '工具链 {0} 未安装（已安装：{1}）',
+  },
   toolchainArchMismatch: {
     en: 'Toolchain "{0}" is built for {1}, but this machine runs {2} — select a native toolchain instead (e.g. GCC12/GCC15 on Apple Silicon with the mac V2.4 package).',
     'zh-cn': '工具链 "{0}" 是 {1} 架构，本机是 {2}——请改用本机原生的工具链（如 Apple Silicon 上使用 mac V2.4 包时选 GCC12/GCC15）。',
@@ -1173,11 +1197,6 @@ const strings: Record<string, { en: string; 'zh-cn': string }> = {
     en: 'mrvc.wchlink.multiDevice is enabled, but multi-WCH-Link mode requires a full MounRiver Studio IDE installation (not standalone toolchain). Currently using default single-link behavior.',
     'zh-cn': '已开启 mrvc.wchlink.multiDevice，但多 WCH-Link 模式必须安装完整 MounRiver Studio IDE（纯工具链包不生效）。当前仍按默认单设备方式运行。',
   },
-  infoWchLinkMultiOffTag: { en: '(multi-device off)', 'zh-cn': '（未开启多设备）' },
-  infoWchLinkTooltipMultiOff: {
-    en: 'This project has a saved WCH-Link binding, but mrvc.wchlink.multiDevice is currently off. Enable mrvc.wchlink.multiDevice to route downloads by binding when 2+ WCH-Links are connected.',
-    'zh-cn': '本工程已保存 WCH-Link 绑定，但 mrvc.wchlink.multiDevice 当前未开启；接入多台 WCH-Link 时需开启该设置才会按绑定路由。',
-  },
   wchLinkMultiRequiresMrs: {
     en: 'MRVC: Multi-WCH-Link support requires a full MounRiver Studio IDE installation (MRS2/MRS3). Standalone toolchain packages are not supported for multi-link mode.',
     'zh-cn': 'MRVC：启用多 WCH-Link 支持必须安装完整的 MounRiver Studio IDE（MRS2/MRS3），纯工具链包不生效。',
@@ -1284,10 +1303,6 @@ const strings: Record<string, { en: string; 'zh-cn': string }> = {
   wchLinkBindingCleared: { en: 'MRVC: cleared WCH-Link binding for "{0}".', 'zh-cn': 'MRVC：已清除工程“{0}”的 WCH-Link 绑定。' },
   wchLinkBindingSaveFailed: { en: 'MRVC: failed to save WCH-Link binding for "{0}".', 'zh-cn': 'MRVC：保存工程“{0}”的 WCH-Link 绑定失败。' },
   wchLinkBoundDone: { en: 'MRVC: bound "{0}" to {1}.', 'zh-cn': 'MRVC：已将工程“{0}”绑定到 {1}。' },
-  wchLinkBoundDoneMultiOff: {
-    en: 'MRVC: bound "{0}" to {1} (enable mrvc.wchlink.multiDevice to route downloads by binding when 2+ probes are attached).',
-    'zh-cn': 'MRVC：已将工程“{0}”绑定到 {1}（接入多台调试器时，需开启设置 mrvc.wchlink.multiDevice 才会按绑定路由）。',
-  },
   wchLinkBindNoStableId: {
     en: 'MRVC: {1} has no stable identity (no USB serial number and no resolvable USB port), so "{0}" uses it for this session only — the selection is not saved; pick the device again next time.',
     'zh-cn': 'MRVC：{1} 没有稳定标识（无 USB 序列号，也无法解析 USB 端口位置），工程“{0}”仅在本次会话使用它，选择不会保存；下次需要重新选择。',
@@ -1295,6 +1310,90 @@ const strings: Record<string, { en: string; 'zh-cn': string }> = {
   wchLinkNativeFlashNoChipId: {
     en: 'MRVC: flashing "{0}" on WCH-Link #{1} requires a resolvable chip ID from the project .template and MounRiver SDK (Windows OpenOCD only supports index 0). Configure Target MCU in Project Properties or move the target link to index 0.',
     'zh-cn': 'MRVC：向第 #{1} 号 WCH-Link 烧录工程“{0}”需要从 .template 与 MounRiver SDK 解析出芯片 ID（Windows OpenOCD 仅支持 0 号索引）。请在工程属性中配置目标芯片，或仅连接目标调试器。',
+  },
+  wchLinkNativeFlashNoChipIdDiag: {
+    en: 'MRVC: flashing "{0}" on WCH-Link #{1} aborted because chip ID could not be resolved ({2}). Configure Target MCU in Project Properties or check the WCH-Link / target MCU connection.',
+    'zh-cn': 'MRVC：向第 #{1} 号 WCH-Link 烧录工程“{0}”已中止，无法解析目标芯片 ID（{2}）。请在工程属性中配置目标芯片，或检查 WCH-Link 与目标芯片连接。',
+  },
+  preDiagUpgradeSkipped: {
+    en: 'WCH-Link firmware upgrade was skipped so target MCU family could not be queried',
+    'zh-cn': '已跳过 WCH-Link 固件升级，未能查询目标芯片系列',
+  },
+  preDiagNoLink: {
+    en: 'no WCH-Link probe responded on the target slot while querying connected MCU family',
+    'zh-cn': '查询连接的目标芯片系列时目标槽位无 WCH-Link 响应',
+  },
+  preDiagPreflightFailed: {
+    en: 'WCH-Link preflight failed while querying connected MCU family',
+    'zh-cn': '查询连接的目标芯片系列时 WCH-Link 预检失败',
+  },
+  preDiagUnknownMcuFamily: {
+    en: 'connected MCU family id {0} is not present in the MRS chip database',
+    'zh-cn': '已连接芯片的系列 ID {0} 不在 MRS 芯片数据库中',
+  },
+  preDiagMcuNotIdentified: {
+    en: 'target MCU family could not be identified by WCH-Link (check target power and SWD/SDI connection)',
+    'zh-cn': 'WCH-Link 未能识别目标芯片系列（请检查目标板供电与 SWD/SDI 连接）',
+  },
+  mrsFuncErr10001: {
+    en: 'target MCU not connected or debug interface disabled',
+    'zh-cn': '目标芯片未连接或调试接口已禁用',
+  },
+  mrsFuncErr10002: {
+    en: 'communication timeout with target MCU (code 10002)',
+    'zh-cn': '与目标芯片通信超时（错误码 10002）',
+  },
+  mrsFuncErr10006: {
+    en: 'chip type mismatch between project target and connected MCU',
+    'zh-cn': '工程目标芯片与已连接芯片型号不匹配',
+  },
+  mrsFuncErr10007: {
+    en: 'programming address exceeds target chip flash range (code 10007)',
+    'zh-cn': '烧录地址超出目标芯片 Flash 范围（错误码 10007）',
+  },
+  mrsFuncErr10009: {
+    en: 'invalid programming address (code 10009)',
+    'zh-cn': '无效的烧录地址（错误码 10009）',
+  },
+  mrsFuncErrGeneric: {
+    en: 'MRSFunc error code {0}',
+    'zh-cn': 'MRSFunc 错误码 {0}',
+  },
+  wchLinkSlotMissing: {
+    en: 'MRVC: target WCH-Link is no longer present at the expected device path (hotplug mismatch).',
+    'zh-cn': 'MRVC：目标 WCH-Link 已不在预期设备路径上（热插拔变更）。',
+  },
+  wchLinkSlotMissingDetail: {
+    en: 'MRVC: target WCH-Link is no longer present at the expected device path ({0}).',
+    'zh-cn': 'MRVC：目标 WCH-Link 已不在预期设备路径上（{0}）。',
+  },
+  wchLinkSlotLookupError: {
+    en: 'MRVC: could not verify target WCH-Link device path in CH375 slots ({0}).',
+    'zh-cn': 'MRVC：无法在 CH375 槽位中校验目标 WCH-Link 设备路径（{0}）。',
+  },
+  wchLinkSlotVerifyFailedPower: {
+    en: 'MRVC: could not verify target WCH-Link device path before power reset ({0}).',
+    'zh-cn': 'MRVC：掉电复位前无法校验目标 WCH-Link 设备路径（{0}）。',
+  },
+  wchLinkSlotVerifyFailedDownload: {
+    en: 'MRVC: could not verify target WCH-Link device path before download ({0}).',
+    'zh-cn': 'MRVC：下载前无法校验目标 WCH-Link 设备路径（{0}）。',
+  },
+  wchLinkSlotCheckUnavailable: {
+    en: 'preflight slot check unavailable',
+    'zh-cn': '预检槽位校验不可用',
+  },
+  wchLinkSlotLookupReason: {
+    en: 'lookup error',
+    'zh-cn': '槽位查询失败',
+  },
+  openProjectPropertiesCount: {
+    en: 'Open Project Properties ({0})',
+    'zh-cn': '打开工程属性（{0}）',
+  },
+  pickMissingToolchainProject: {
+    en: 'Select a project with a missing toolchain to open its Target Processor settings',
+    'zh-cn': '选择缺少工具链的工程以打开其 Target Processor 属性页',
   },
   wchLinkNativeFlashDone: { en: 'MRVC: downloaded "{0}" via {1}.', 'zh-cn': 'MRVC：已通过 {1} 完成工程“{0}”下载。' },
   wchLinkNativeFlashFailed: { en: 'MRVC: download "{0}" via {1} failed — {2}', 'zh-cn': 'MRVC：通过 {1} 下载工程“{0}”失败——{2}' },
@@ -1385,6 +1484,115 @@ const strings: Record<string, { en: string; 'zh-cn': string }> = {
   sdiBoundProbeEnumError: {
     en: 'MRVC: failed to enumerate WCH-Links for the configured probe ({0}) — refusing to guess another serial port. Fix the connection or configure "mrvc.sdiPrint.port" explicitly.',
     'zh-cn': 'MRVC：无法枚举已配置的 WCH-Link（{0}），已拒绝盲猜其他串口——请检查连接或在设置中显式配置 "mrvc.sdiPrint.port"。',
+  },
+  // 0.4.2 status bar, quick config switch, memory usage, debug config, SDI multi-monitor
+  statusBarProjectTooltip: {
+    en: 'MRVC Active Project: {0} [{1}] — click to switch configuration or project',
+    'zh-cn': 'MRVC 当前活动工程：{0} [{1}] —— 点击快速切换配置或工程',
+  },
+  statusBarBuildTooltip: {
+    en: 'MRVC: Build "{0}"',
+    'zh-cn': 'MRVC：编译工程“{0}”',
+  },
+  statusBarFlashTooltip: {
+    en: 'MRVC: Download "{0}"',
+    'zh-cn': 'MRVC：下载工程“{0}”',
+  },
+  quickSwitchPlaceholder: {
+    en: 'Switch active build configuration for "{0}" (or pick another project)',
+    'zh-cn': '切换工程“{0}”的活动编译配置（或选择其它工程）',
+  },
+  quickSwitchActiveConfig: {
+    en: 'active configuration',
+    'zh-cn': '当前活动配置',
+  },
+  quickSwitchSelectConfig: {
+    en: 'set as active configuration',
+    'zh-cn': '设为活动配置',
+  },
+  quickSwitchOtherProjects: {
+    en: 'Other Projects',
+    'zh-cn': '其它工程',
+  },
+  quickSwitchOpenProperties: {
+    en: 'Open Project Properties…',
+    'zh-cn': '打开工程属性页…',
+  },
+  quickSwitchDone: {
+    en: 'MRVC: active configuration of "{0}" switched to "{1}".',
+    'zh-cn': 'MRVC：工程“{0}”的活动配置已切换为“{1}”。',
+  },
+  memoryUsageNoReport: {
+    en: 'MRVC: no FLASH/RAM measurement yet for the active project — build the project first.',
+    'zh-cn': 'MRVC：当前活动工程尚无 FLASH/RAM 占用统计——请先编译工程。',
+  },
+  debugConfigPickMode: {
+    en: 'Select debug configuration style to write into .vscode/launch.json',
+    'zh-cn': '选择要写入 .vscode/launch.json 的调试配置类型',
+  },
+  debugConfigDualCorePickMode: {
+    en: 'Dual-core project ({0}, ports {1}/{2}): only C/C++ Extension (cppdbg + OpenOCD + GDB) is supported with wch-dual-core.cfg',
+    'zh-cn': '双核工程（{0}，端口 {1}/{2}）：wch-dual-core.cfg 仅支持 C/C++ 扩展（cppdbg + OpenOCD + GDB）调试配置',
+  },
+  debugConfigCppdbgDualLaunchLabel: {
+    en: 'C/C++ Extension — Launch with OpenOCD (port {0}, standalone or primary server)',
+    'zh-cn': 'C/C++ 扩展 —— 启动 OpenOCD 调试（端口 {0}，可独立 F5 或作为双核服务端）',
+  },
+  debugConfigCppdbgDualLaunchDesc: {
+    en: 'Starts OpenOCD serving both ports {0}/{1} (for simultaneous two-core debugging, use Launch on one core and Attach on the mate core)',
+    'zh-cn': '启动唯一 OpenOCD 实例同时监听 {0}/{1} 双端口（双核同时调试时请一核选 Launch、另一核选 Attach）',
+  },
+  debugConfigCppdbgDualAttachLabel: {
+    en: 'C/C++ Extension — Attach to Running OpenOCD (port {0}, dual-core mate)',
+    'zh-cn': 'C/C++ 扩展 —— 附着到已运行的 OpenOCD（端口 {0}，双核协同从属会话）',
+  },
+  debugConfigCppdbgDualAttachDesc: {
+    en: 'Connects to the mate core ({0}) OpenOCD session without starting a second server',
+    'zh-cn': '连接对端核心（{0}）已启动的 OpenOCD 会话，不重复启动第二个 OpenOCD',
+  },
+  debugConfigCortexLabel: {
+    en: 'Cortex-Debug (OpenOCD + GDB — recommended, requires marus25.cortex-debug)',
+    'zh-cn': 'Cortex-Debug（OpenOCD + GDB —— 推荐，需安装 marus25.cortex-debug 扩展）',
+  },
+  debugConfigCppdbgLabel: {
+    en: 'C/C++ Extension (cppdbg + GDB + OpenOCD — uses built-in ms-vscode.cpptools)',
+    'zh-cn': 'C/C++ 扩展（cppdbg + GDB + OpenOCD —— 直接复用已安装的 ms-vscode.cpptools）',
+  },
+  debugConfigGenerated: {
+    en: 'MRVC: debug configuration "{0}" written to {1}.',
+    'zh-cn': 'MRVC：调试配置“{0}”已写入 {1}。',
+  },
+  debugConfigNoToolchain: {
+    en: 'MRVC: cannot generate debug configuration — no RISC-V/ARM GDB toolchain resolved for "{0}".',
+    'zh-cn': 'MRVC：无法生成调试配置——工程“{0}”未能解析到对应的 GDB 工具链。',
+  },
+  debugConfigStaticLib: {
+    en: 'MRVC: "{0}" is a static library project (.a) — debug configuration generation is only available for executable projects.',
+    'zh-cn': 'MRVC：工程“{0}”为静态库工程（.a）——仅可执行工程支持生成调试配置。',
+  },
+  debugConfigWriteFailed: {
+    en: 'MRVC: failed to write {0} — {1}',
+    'zh-cn': 'MRVC：写入 {0} 失败——{1}',
+  },
+  sdiReconnecting: {
+    en: 'port disconnected — waiting to auto-reconnect…',
+    'zh-cn': '串口已断开——正在等待自动重连…',
+  },
+  sdiReconnected: {
+    en: 'reconnected.',
+    'zh-cn': '已自动重连。',
+  },
+  sdiStopPickPlaceholder: {
+    en: 'Select SDI PRINT Monitor session to stop',
+    'zh-cn': '选择要停止的 SDI PRINT 监视器会话',
+  },
+  sdiStopAll: {
+    en: 'Stop All SDI PRINT Monitors ({0} active)',
+    'zh-cn': '停止全部 SDI PRINT 监视器（共 {0} 个）',
+  },
+  sdiPortActive: {
+    en: 'active',
+    'zh-cn': '运行中',
   },
 };
 

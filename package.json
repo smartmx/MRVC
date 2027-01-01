@@ -2,7 +2,7 @@
   "name": "mrvc",
   "displayName": "MRVC",
   "description": "Unofficial, independent project — not developed or supported by WCH or MounRiver. MRVC opens, configures and builds MounRiver (MRS) projects for WCH MCUs directly in VSCode; for development and debugging use.",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "publisher": "smartmx",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -257,12 +257,14 @@
         },
         "mrvc.wchlink.multiDevice": {
           "type": "boolean",
+          "scope": "resource",
           "default": false,
-          "description": "Enable multi-WCH-Link device selection, per-device routing and per-device concurrency when 2+ RV-mode probes are attached (requires a full MounRiver Studio IDE installation). When disabled with 2+ RV probes attached, MRVC keeps the legacy single-link behavior; single-RV direct download (including Windows CH375 index >= 1), 0-RV DAP-mode switch prompts, Select WCH-Link Debugger and Download to All WCH-Links work regardless of this switch.",
+          "description": "Enable multi-WCH-Link device selection, per-device routing and per-device concurrency for unbound projects when 2+ RV-mode probes are attached (requires a full MounRiver Studio IDE installation). Projects with an explicit binding in .vscode/mrvc/wchlink-target.json always route by binding when 2+ RV probes are attached; single-RV direct download (including Windows CH375 index >= 1), 0-RV DAP-mode switch prompts, Select WCH-Link Debugger and Download to All WCH-Links also work regardless of this switch.",
           "order": 13.5
         },
         "mrvc.wchlink.defaultDevice": {
           "type": "string",
+          "scope": "resource",
           "default": "",
           "description": "Default stable WCH-Link deviceId (e.g. sn:188C8F069D76 or loc:...; transient idx:<n> is ignored) used when mrvc.wchlink.multiDevice is enabled and a project has no local binding in .vscode/mrvc/wchlink-target.json.",
           "order": 13.6
@@ -285,6 +287,24 @@
           "maximum": 1,
           "description": "Opacity applied to the dimmed inactive conditional branches when mrvc.asm.dimInactive is on; 0.55 matches the look of the C/C++ extension's inactive code.",
           "order": 17
+        },
+        "mrvc.statusBar.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show compact MRVC status-bar shortcuts (active project & build configuration switcher, one-click Build/Download, WCH-Link target, and post-build FLASH/RAM usage & delta). / 在底部状态栏显示 MRVC 快捷入口（活动工程与编译配置秒切、一键编译/下载、WCH-Link 目标及编译后 FLASH/RAM 占用与增减对比）。",
+          "order": 18
+        },
+        "mrvc.sdiPrint.autoReconnect": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically reconnect an open SDI PRINT Monitor terminal when its WCH-Link serial port reappears after replug or flash reset. / 当 WCH-Link 串口在拔插或烧录复位后重新上线时，自动重连已打开的 SDI PRINT 监视器终端。",
+          "order": 19
+        },
+        "mrvc.sdiPrint.timestamps": {
+          "type": "boolean",
+          "default": false,
+          "description": "Prefix each line in the SDI PRINT Monitor with a local HH:MM:SS.mmm timestamp. / 为 SDI PRINT 监视器的每行输出自动加上本地时间戳（HH:MM:SS.mmm）。",
+          "order": 20
         }
       }
     },
@@ -368,6 +388,21 @@
         "title": "%command.mrvc.openProject.title%",
         "category": "MRVC",
         "icon": "$(folder-opened)"
+      },
+      {
+        "command": "mrvc.quickSwitchConfig",
+        "title": "%command.mrvc.quickSwitchConfig.title%",
+        "category": "MRVC"
+      },
+      {
+        "command": "mrvc.showMemoryUsage",
+        "title": "%command.mrvc.showMemoryUsage.title%",
+        "category": "MRVC"
+      },
+      {
+        "command": "mrvc.generateDebugConfig",
+        "title": "%command.mrvc.generateDebugConfig.title%",
+        "category": "MRVC"
       },
       {
         "command": "mrvc.build",
@@ -1326,6 +1361,11 @@
           "group": "1_project@9"
         },
         {
+          "command": "mrvc.generateDebugConfig",
+          "when": "view == mrvc.projectExplorer && viewItem == project",
+          "group": "1_project@10"
+        },
+        {
           "command": "mrvc.configure",
           "when": "view == mrvc.projectExplorer && viewItem == project",
           "group": "6_props@1"
@@ -1438,6 +1478,18 @@
         },
         {
           "command": "mrvc.selectWchLink",
+          "when": "mrvc.hasActiveProject"
+        },
+        {
+          "command": "mrvc.quickSwitchConfig",
+          "when": "mrvc.hasActiveProject"
+        },
+        {
+          "command": "mrvc.showMemoryUsage",
+          "when": "mrvc.hasActiveProject"
+        },
+        {
+          "command": "mrvc.generateDebugConfig",
           "when": "mrvc.hasActiveProject"
         },
         {

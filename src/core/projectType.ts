@@ -62,10 +62,14 @@ export function setProjectCpp(projectRoot: string, on: boolean): { mirrored: num
     const laterConfigs = cp.configurationNames.length - 1;
     let mirrored = 0;
     if (!on) {
-      if (cp.removeCppCompilerInputType()) cp.save();
+      const removed = cp.removeCppCompilerInputType();
+      const prefixMirrored = cp.ensureCOutputPrefixFromCpp();
+      if (removed || prefixMirrored) cp.save();
       for (let i = 1; i <= laterConfigs; i++) {
         const cfg = Cproject.loadConfigAt(projectRoot, i, { repairProject: false });
-        if (cfg.removeCppCompilerInputType()) cfg.save();
+        const r = cfg.removeCppCompilerInputType();
+        const pm = cfg.ensureCOutputPrefixFromCpp();
+        if (r || pm) cfg.save();
       }
     } else {
       mirrored = cp.ensureCppOptionsFromC();

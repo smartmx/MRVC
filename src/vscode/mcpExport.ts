@@ -33,7 +33,10 @@ export async function exportMcpServerCmd(context: vscode.ExtensionContext): Prom
   // conventional locations hold no install (tools.ts resolveInstall)
   const cfg = vscode.workspace.getConfiguration('mrvc');
   const installPaths: McpExportInstallPaths = {};
-  const setting = (key: string): string => String(cfg.get(key, '') ?? '').trim();
+  const setting = (key: string): string => {
+    const raw = cfg.get<unknown>(key, '');
+    return typeof raw === 'string' ? raw.trim() : '';
+  };
   const mrs2 = setting('mrs2InstallPath');
   const mrs3 = setting('mrs3InstallPath');
   const toolchainOnly = setting('toolchainOnlyPath');

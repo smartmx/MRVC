@@ -9,10 +9,15 @@
  *    sole-probe direct download (including Windows CH375 `index >= 1` via native DLL),
  *    and 0-RV DAP-mode switch prompts work regardless of `mrvc.wchlink.multiDevice`.
  *  - Multi-probe (>= 2 RV probes) selection, per-project binding routing, and
- *    per-device concurrency activate only when `mrvc.wchlink.multiDevice` is true.
+ *    per-device concurrency activate when `mrvc.wchlink.multiDevice` is true OR
+ *    when the project already carries an explicit saved binding in
+ *    `.vscode/mrvc/wchlink-target.json`.
  */
+import * as fs from 'fs';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { MrsInstall } from '../core/toolchain';
+import { stripJsonc } from '../core/jsonc';
 import { resolveCommLib, switchWchLinkDapToRv } from '../core/wlink';
 import { tryAcquireLinkLock } from '../core/linkLock';
 import {
@@ -46,6 +51,106 @@ export const onWchLinkBindingChanged: vscode.Event<string> = (listener, thisArgs
   return em ? em.event(listener, thisArgs, disposables) : { dispose: () => undefined };
 };
 
+interface ProjectLocalWchLinkSettings {
+  multiDevice?: boolean;
+  defaultDevice?: string;
+}
+
+/** Read explicit `mrvc.wchlink.*` overrides from `<projectRoot>/.vscode/settings.json`
+ *  so sub-projects discovered under a parent workspace folder honor their own
+ *  project-level `.vscode/settings.json` (containment-checked, refuses symlinks). */
+function readProjectLocalWchLinkSettings(projectRoot?: string): ProjectLocalWchLinkSettings {
+  if (!projectRoot || typeof projectRoot !== 'string') return {};
+  try {
+    const rootAbs = path.resolve(projectRoot);
+    const vsDir = path.join(rootAbs, '.vscode');
+    if (!fs.existsSync(vsDir)) return {};
+    const vsStat = fs.lstatSync(vsDir);
+    if (vsStat.isSymbolicLink() || !vsStat.isDirectory()) return {};
+    const settingsPath = path.join(vsDir, 'settings.json');
+    if (!fs.existsSync(settingsPath)) return {};
+    const fileStat = fs.lstatSync(settingsPath);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile() || fileStat.size > 256 * 1024) return {};
+    const raw = fs.readFileSync(settingsPath, 'utf-8');
+    const cleaned = stripJsonc(raw).replace(/,\s*([}\]])/g, '$1');
+    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: ProjectLocalWchLinkSettings = {};
+    // VS Code reads both flat dotted keys and nested section objects in
+    // settings.json; look up `mrvc.wchlink.*` in either form (flat first).
+    const mrvcObj = parsed['mrvc'] && typeof parsed['mrvc'] === 'object' && !Array.isArray(parsed['mrvc'])
+      ? (parsed['mrvc'] as Record<string, unknown>)
+      : undefined;
+    const wchlinkObj = mrvcObj && mrvcObj['wchlink'] && typeof mrvcObj['wchlink'] === 'object' && !Array.isArray(mrvcObj['wchlink'])
+      ? (mrvcObj['wchlink'] as Record<string, unknown>)
+      : undefined;
+    const multiRaw = parsed['mrvc.wchlink.multiDevice'] !== undefined ? parsed['mrvc.wchlink.multiDevice'] : wchlinkObj?.['multiDevice'];
+    if (typeof multiRaw === 'boolean') {
+      out.multiDevice = multiRaw;
+    }
+    const devRaw = parsed['mrvc.wchlink.defaultDevice'] !== undefined ? parsed['mrvc.wchlink.defaultDevice'] : wchlinkObj?.['defaultDevice'];
+    if (typeof devRaw === 'string') {
+      out.defaultDevice = devRaw.trim();
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Runtime-safe typed configuration readers (R16-P3-20): VS Code returns raw
+ *  JSON values from settings.json regardless of schema; malformed values such
+ *  as `defaultDevice: 123` or `multiDevice: "false"` must never crash
+ *  activation or invert boolean toggles. */
+export function readBoolSetting(cfg: vscode.WorkspaceConfiguration, key: string, fallback: boolean): boolean {
+  const v: unknown = cfg.get(key);
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (s === 'true') return true;
+    if (s === 'false') return false;
+  }
+  return fallback;
+}
+
+export function readStringSetting(cfg: vscode.WorkspaceConfiguration, key: string, fallback = ''): string {
+  const v: unknown = cfg.get(key);
+  return typeof v === 'string' ? v.trim() : fallback;
+}
+
+export function readNumberSetting(cfg: vscode.WorkspaceConfiguration, key: string, fallback: number): number {
+  const v: unknown = cfg.get(key);
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v.trim());
+    if (Number.isFinite(n)) return n;
+  }
+  return fallback;
+}
+
+/** Resolve effective `mrvc.wchlink.*` settings for `projectRoot`, passing the
+ *  project resource URI to VS Code's configuration API (multi-root folder scope)
+ *  and honoring any sub-project `<projectRoot>/.vscode/settings.json` override. */
+export function resolveEffectiveWchLinkConfig(
+  projectRoot?: string,
+  opts?: { cfg?: vscode.WorkspaceConfiguration; vscodeApi?: typeof vscode }
+): {
+  cfg: vscode.WorkspaceConfiguration;
+  multiEnabled: boolean;
+  defaultDeviceId: string;
+} {
+  const vs = opts?.vscodeApi ?? vscode;
+  const scopeUri =
+    projectRoot && typeof vs.Uri?.file === 'function' ? vs.Uri.file(projectRoot) : undefined;
+  const cfg = opts?.cfg ?? vs.workspace.getConfiguration('mrvc', scopeUri);
+  const local = opts?.cfg ? {} : readProjectLocalWchLinkSettings(projectRoot);
+  const multiEnabled =
+    local.multiDevice !== undefined ? local.multiDevice : readBoolSetting(cfg, 'wchlink.multiDevice', false);
+  const defaultDeviceId =
+    local.defaultDevice !== undefined ? local.defaultDevice : readStringSetting(cfg, 'wchlink.defaultDevice', '');
+  return { cfg, multiEnabled, defaultDeviceId };
+}
+
 export interface ResolvedLinkTarget {
   /** true iff mrvc.wchlink.multiDevice is enabled AND install.kind === 'ide' */
   multiActive: boolean;
@@ -63,6 +168,9 @@ export interface ResolvedLinkTarget {
   connectedCount?: number;
   /** how the device was selected (used to record `defaultDevice` in receipts, R7-P2-2) */
   resolvedSource?: 'explicit' | 'project' | 'default' | 'single';
+  /** Windows CH375 device path carried for slot-0 hotplug verification even in
+   *  legacy `multiActive: false` single-probe mode (R21-P3-13 / R21-P3-14). */
+  guardDeviceName?: string;
 }
 
 export type ResolveLinkOutcome =
@@ -289,16 +397,20 @@ export async function resolveLinkForOperation(
   project: MrsProject,
   opts?: { interactive?: boolean; cfg?: vscode.WorkspaceConfiguration; pollDelayMs?: number }
 ): Promise<ResolveLinkOutcome> {
-  const cfg = opts?.cfg ?? vscode.workspace.getConfiguration('mrvc');
-  const multiEnabled = cfg.get<boolean>('wchlink.multiDevice', false);
+  const { multiEnabled, defaultDeviceId } = resolveEffectiveWchLinkConfig(project?.root, { cfg: opts?.cfg, vscodeApi: vscode });
   const ideReady = isMultiLinkEffective(true, install).enabled;
   if (!ideReady) {
     return { ok: true, target: { multiActive: false } };
   }
+  const projectBinding = project?.root ? readWchLinkBinding(project.root) : null;
+  const hasSavedBinding = Boolean(
+    projectBinding?.deviceId?.trim() && !isTransientIndexDeviceId(projectBinding.deviceId)
+  );
+  const effectiveMulti = multiEnabled || hasSavedBinding;
   const interactive = opts?.interactive !== false;
   const enumRes = await enumerateWchLinks(install);
   if (enumRes.error && enumRes.devices.length === 0) {
-    if (!multiEnabled) return { ok: true, target: { multiActive: false } };
+    if (!effectiveMulti) return { ok: true, target: { multiActive: false } };
     const msg = t('wchLinkEnumFailed', enumRes.error);
     if (interactive) vscode.window.showErrorMessage(msg);
     return { ok: false, message: msg };
@@ -328,7 +440,7 @@ export async function resolveLinkForOperation(
         return { ok: false, message: msg };
       }
     } else {
-      if (!multiEnabled) return { ok: true, target: { multiActive: false } };
+      if (!effectiveMulti) return { ok: true, target: { multiActive: false } };
       const msg = t('wchLinkNoneFound');
       if (interactive) vscode.window.showErrorMessage(msg);
       return { ok: false, message: msg };
@@ -345,18 +457,39 @@ export async function resolveLinkForOperation(
   // off — OpenOCD hardcodes CH375 index 0 and would otherwise miss the RV probe.
   if (devices.length === 1) {
     const needsRealRouting = multiEnabled || (process.platform === 'win32' && devices[0].index >= 1);
-    return { ok: true, target: needsRealRouting ? toTarget(devices[0], 1, 'single') : { multiActive: false } };
+    if (needsRealRouting) {
+      return { ok: true, target: toTarget(devices[0], 1, 'single') };
+    }
+    // R21-P3-13 / R21-P3-14: preserve the sole Windows slot-0 probe's CH375
+    // deviceName strictly for slot-0 preflight verification without turning on
+    // multiActive/deviceId/receipt routing semantics.
+    return {
+      ok: true,
+      target: {
+        multiActive: false,
+        ...(process.platform === 'win32' && devices[0].deviceName
+          ? { guardDeviceName: devices[0].deviceName }
+          : {}),
+      },
+    };
   }
-  if (!multiEnabled) {
-    // >= 2 probes attached: multi-device selection/routing/concurrency stays
-    // behind mrvc.wchlink.multiDevice (legacy single-link behavior when off).
-    return { ok: true, target: { multiActive: false } };
+  if (!effectiveMulti) {
+    // >= 2 probes attached on an unbound project with mrvc.wchlink.multiDevice off:
+    // keep legacy single-link behavior without prompting an unsolicited QuickPick,
+    // while retaining the current slot-0 probe's CH375 deviceName for live hotplug
+    // guard verification (P3-3).
+    const slot0 = process.platform === 'win32' ? devices.find((d) => d.index === 0) : undefined;
+    return {
+      ok: true,
+      target: {
+        multiActive: false,
+        ...(slot0?.deviceName ? { guardDeviceName: slot0.deviceName } : {}),
+      },
+    };
   }
-  const projectBinding = readWchLinkBinding(project.root);
-  const defaultDeviceId = cfg.get<string>('wchlink.defaultDevice', '').trim();
   const res = resolveTargetWchLink(devices, {
     projectBinding,
-    defaultDeviceId: defaultDeviceId || undefined,
+    defaultDeviceId: multiEnabled ? defaultDeviceId || undefined : undefined,
   });
 
   if (res.ok) {
@@ -565,9 +698,6 @@ export async function selectWchLinkCmd(
     return;
   }
   getBindingChangedEmitter()?.fire(project.root);
-  const multiEnabled = vscode.workspace.getConfiguration('mrvc').get<boolean>('wchlink.multiDevice', false);
   const displayLabel = saved.label || chosen.label;
-  vscode.window.showInformationMessage(
-    multiEnabled ? t('wchLinkBoundDone', project.projectName, displayLabel) : t('wchLinkBoundDoneMultiOff', project.projectName, displayLabel)
-  );
+  vscode.window.showInformationMessage(t('wchLinkBoundDone', project.projectName, displayLabel));
 }

@@ -89,5 +89,8 @@
   "command.mrvc.file.delete.title": "删除",
   "command.mrvc.file.reveal.title": "打开所在文件夹",
   "command.mrvc.excludeFromBuild.title": "从构建中排除",
-  "command.mrvc.includeFromBuild.title": "纳入构建"
+  "command.mrvc.includeFromBuild.title": "纳入构建",
+  "command.mrvc.quickSwitchConfig.title": "切换活动编译配置",
+  "command.mrvc.showMemoryUsage.title": "显示最近编译 FLASH/RAM 占用",
+  "command.mrvc.generateDebugConfig.title": "生成调试配置（launch.json）"
 }

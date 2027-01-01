@@ -107,21 +107,28 @@ def conventional_installs():
 class Mrs2Install:
     """一个 IDE 安装或纯工具链根。
 
-    IDE：root 是安装根；res 是 <root>/resources/app/resources/<layer>；
+    经典 IDE（MRS2 / MRS3 ≤ 3.1.0）：root 是安装根；res = app_res = <root>/resources/app/resources/<layer>；
     macOS 的 root 可以是 .app 本身（res 在 Contents/Resources/app/resources/darwin）。
+    MRS 3.2.0+ Windows 拆分布局（layout='mrs3.2'）：root 是安装根（含 IDE/ 与 MRSResources/）；
+    ide_root = <root>/IDE；app_dir = <ide_root>/resources/app；app_res = <app_dir>/resources/<layer>
+    （含 others/Build_Tools/Make/bin）；res = <root>/MRSResources（含扁平化 components/WCH/）。
     纯工具链：root = res = 解包根（顶层 Toolchain/ + OpenOCD/，无 SDK/无 make）。
     """
 
     def __init__(self, root, res, flavor='unknown', label='MounRiver Studio',
-                 layer='', kind='ide', app_dir=None, mrs_version=''):
+                 layer='', kind='ide', app_dir=None, mrs_version='',
+                 ide_root=None, app_res=None, layout='', comp_folder='components'):
         self.root = root                       # IDE 安装根 / 纯工具链根
-        self.res = res                         # 平台资源层目录（IDE）或工具链根
+        self.ide_root = ide_root or root       # IDE 本体根（MRS 3.2.0+ 为 <root>/IDE）
+        self.res = res                         # 组件资源根（经典=平台层，MRS 3.2.0+=MRSResources，纯工具链=根）
+        self.app_res = app_res or res          # IDE 平台资源层（others/Build_Tools/Make 所在）
         self.layer = layer                     # win32 / linux / darwin；纯工具链为空
         self.kind = kind                       # ide / toolchain
+        self.layout = layout or ('classic' if kind == 'ide' else '')
         self.flavor = flavor                   # mrs2 / mrs3 / unknown
         self.label = label                     # 品牌全名（product.json 的 nameShort）
-        self.mrs_version = mrs_version         # product.json 的 mrsVersion 全串（如 3.0.0）
-        self.app_dir = app_dir or os.path.join(root, 'resources', 'app')
+        self.mrs_version = mrs_version         # 精确版本（优先 update/version.txt，回退 product.json mrsVersion）
+        self.app_dir = app_dir or os.path.join(self.ide_root, 'resources', 'app')
         if kind == 'toolchain':
             self.toolchain_dir = os.path.join(root, 'Toolchain')
             self.openocd_bin = os.path.join(root, 'OpenOCD', 'OpenOCD', 'bin')
@@ -129,12 +136,13 @@ class Mrs2Install:
             self.wch_others = ''
             self.make_bin = ''
         else:
-            wc = os.path.join(res, 'components', 'WCH')
+            wc = os.path.join(res, comp_folder, 'WCH')
             self.toolchain_dir = os.path.join(wc, 'Toolchain')
             self.openocd_bin = os.path.join(wc, 'OpenOCD', 'OpenOCD', 'bin')
             self.sdk_dir = os.path.join(wc, 'SDK', 'default')
-            self.wch_others = os.path.join(wc, 'Others')
-            self.make_bin = os.path.join(res, 'others', 'Build_Tools', 'Make', 'bin')
+            others_dir = os.path.join(wc, 'Others')
+            self.wch_others = others_dir if os.path.isdir(others_dir) else wc
+            self.make_bin = os.path.join(self.app_res, 'others', 'Build_Tools', 'Make', 'bin')
 
     @property
     def win32(self):
@@ -145,28 +153,107 @@ class Mrs2Install:
         return self.res
 
 
-def detect_flavor(root, app_dir=None):
-    """代次判定。MRS2/MRS3 目录同构，唯一区分点是品牌文件：product.json 的 mrsVersion
-    主号（2/3）权威；nameShort/applicationName 品牌串与安装根启动器名兜底
-    （逻辑与 MRVC toolchain.ts detectFlavor 一致）。macOS 的启动器是 Electron 存根，
-    不携带代次，只能靠 product.json。返回 (flavor, label, mrs_version)——mrs_version 是
-    product.json 的 mrsVersion 全串（如 '3.0.0'；无 brand 文件时为空）。"""
+def _read_mrs_exact_version(app_dir):
+    """读取 MRS 官方精确版本（extensions/mrs-team.mrs-vscode/update/version.txt）。"""
+    if not app_dir:
+        return ''
+    vp = os.path.join(app_dir, 'extensions', 'mrs-team.mrs-vscode', 'update', 'version.txt')
+    if not os.path.isfile(vp):
+        return ''
+    try:
+        raw = read_text(vp).strip()
+        if not raw:
+            return ''
+        if raw.startswith('{'):
+            j = json.loads(raw)
+            v = j.get('version')
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        m = re.search(r'(\d+\.\d+(?:\.\d+)?)', raw)
+        return m.group(1) if m else ''
+    except Exception:
+        return ''
+
+
+def _path_within_parent(child_path, parent_path):
+    """判断 child_path 是否位于 parent_path 目录内部（Windows 大小写不敏感）。"""
+    c = os.path.normcase(os.path.abspath(child_path))
+    p = os.path.normcase(os.path.abspath(parent_path))
+    if c == p:
+        return True
+    sep = '' if p.endswith(os.sep) else os.sep
+    return c.startswith(p + sep)
+
+
+def _resolve_split_external_resources(ide_root, parent_root=None):
+    """解析 MRS 3.2.0+ Windows 拆分布局（IDE/registry.json 与同级 MRSResources/）。
+    返回 (ext_res_dir, comp_folder) 或 None。"""
+    comp_folder = 'components'
+    reg_ext = None
+    reg_path = os.path.join(ide_root, 'registry.json')
+    if os.path.isfile(reg_path):
+        try:
+            j = json.loads(read_text(reg_path))
+            cf = j.get('components_folder')
+            if isinstance(cf, str) and cf.strip():
+                comp_folder = cf.strip()
+            ep = j.get('external_resources_path')
+            if isinstance(ep, str) and ep.strip():
+                ep = ep.strip()
+                reg_ext = os.path.normpath(ep) if os.path.isabs(ep) else os.path.normpath(os.path.join(ide_root, ep))
+        except Exception:
+            pass
+
+    def _check(ext_dir, cf):
+        if os.path.isfile(os.path.join(ext_dir, cf, 'WCH', 'manifest.json')):
+            return ext_dir, cf
+        return None
+
+    sibling_hit = None
+    if parent_root:
+        sib = os.path.join(parent_root, 'MRSResources')
+        sibling_hit = _check(sib, comp_folder)
+        if not sibling_hit and comp_folder != 'components':
+            sibling_hit = _check(sib, 'components')
+
+    if reg_ext:
+        reg_hit = _check(reg_ext, comp_folder)
+        if reg_hit:
+            # 目录整体迁移后 registry.json 若仍指向旧盘，优先同级 MRSResources
+            if sibling_hit and parent_root and not _path_within_parent(reg_ext, parent_root):
+                return sibling_hit
+            return reg_hit
+    return sibling_hit
+
+
+def detect_flavor(root, app_dir=None, ide_root=None):
+    """代次判定。优先读取 extensions/mrs-team.mrs-vscode/update/version.txt 的精确版本号，
+    结合 product.json 的 mrsVersion / nameShort 及启动器名兜底（与 MRVC toolchain.ts 一致）。
+    返回 (flavor, label, mrs_version)。"""
     label = ''
     version = ''
+    exact_ver = _read_mrs_exact_version(app_dir)
     candidates = []
     if app_dir:
         candidates.append(os.path.join(app_dir, 'product.json'))
-    candidates += [
-        os.path.join(root, 'resources', 'app', 'product.json'),
-        os.path.join(root, 'Contents', 'Resources', 'app', 'product.json'),
-    ]
-    for pj in candidates:
-        if not os.path.isfile(pj):
+    for base_root in (ide_root, root):
+        if not base_root:
             continue
+        candidates += [
+            os.path.join(base_root, 'resources', 'app', 'product.json'),
+            os.path.join(base_root, 'Contents', 'Resources', 'app', 'product.json'),
+        ]
+    seen = set()
+    for pj in candidates:
+        norm_pj = os.path.normcase(os.path.abspath(pj))
+        if norm_pj in seen or not os.path.isfile(pj):
+            continue
+        seen.add(norm_pj)
         try:
             j = json.loads(read_text(pj))
             label = (j.get('nameShort') or '').strip()
-            version = (j.get('mrsVersion') or '').strip()
+            prod_ver = (j.get('mrsVersion') or '').strip()
+            version = exact_ver or prod_ver
             major = version.split('.', 1)[0]
             if major in ('2', '3'):
                 return 'mrs' + major, label or 'MounRiver Studio ' + major, version
@@ -177,10 +264,19 @@ def detect_flavor(root, app_dir=None):
                 return 'mrs2', label or 'MounRiver Studio 2', version
         except Exception:
             pass                               # 坏 product.json → 走启动器兜底
-    try:
-        names = {f.lower() for f in os.listdir(root)}
-    except OSError:
-        names = set()
+    if not version and exact_ver:
+        version = exact_ver
+        major = version.split('.', 1)[0]
+        if major in ('2', '3'):
+            return 'mrs' + major, label or 'MounRiver Studio ' + major, version
+    names = set()
+    for base_root in (ide_root, root):
+        if not base_root:
+            continue
+        try:
+            names |= {f.lower() for f in os.listdir(base_root)}
+        except OSError:
+            pass
     if 'mounriver studio 3.exe' in names or 'mounriver-studio 3' in names:
         return 'mrs3', label or 'MounRiver Studio 3', version
     if 'mounriver studio 2.exe' in names or 'mounriver-studio 2' in names:
@@ -188,32 +284,68 @@ def detect_flavor(root, app_dir=None):
     return 'unknown', label or 'MounRiver Studio', version
 
 
-def locate_layout(path):
-    """从一个路径认出 IDE / 纯工具链布局（允许用户指到深层目录）。
+def _detect_ide_layout(ide_root, parent_root=None):
+    """检查一个 IDE 根是否为 MRS 3.2.0+ 拆分布局（IDE/ + MRSResources/）。"""
+    app_dir = os.path.join(ide_root, 'resources', 'app')
+    if not os.path.isdir(app_dir):
+        return None
+    ext = _resolve_split_external_resources(ide_root, parent_root=parent_root)
+    if not ext:
+        return None
+    ext_res, comp_folder = ext
+    layer = 'win32'
+    for cand in LAYERS:
+        if os.path.isdir(os.path.join(app_dir, 'resources', cand)):
+            layer = cand
+            break
+    app_res = os.path.join(app_dir, 'resources', layer)
+    install_root = parent_root if (parent_root and os.path.normcase(os.path.basename(ide_root)) == 'ide') else ide_root
+    return 'ide', install_root, ext_res, layer, app_dir, ide_root, app_res, 'mrs3.2', comp_folder
 
-    返回 (kind, root, res, layer, app_dir) 或 None：
-      kind='ide'       root=安装根；res=.../resources/app/resources/<layer>
+
+def locate_layout(path):
+    """从一个路径认出 IDE / 纯工具链布局（允许用户指到深层目录，兼容经典与 MRS 3.2.0+ 拆分目录）。
+
+    返回 (kind, root, res, layer, app_dir, ide_root, app_res, layout, comp_folder) 或 None：
+      kind='ide'       layout='classic'：root=安装根；res=app_res=.../resources/app/resources/<layer>
+                       layout='mrs3.2' ：root=安装根；ide_root=<root>/IDE；res=MRSResources；app_res=IDE 平台层
       kind='toolchain' root=res=解包根（Toolchain/sub_manifest.json + OpenOCD/）
-    识别时对给定路径及最多 8 级祖先逐个试探，因此 win32/linux/darwin 层、
-    macOS 的 .app 或 Contents、以及纯工具链根都能直接接受。
     """
     p = os.path.abspath(os.path.expanduser(path))
     if (os.path.isfile(os.path.join(p, 'Toolchain', 'sub_manifest.json'))
             and os.path.isdir(os.path.join(p, 'OpenOCD'))):
-        return 'toolchain', p, p, '', p
+        return 'toolchain', p, p, '', p, p, p, '', 'components'
     cur = p
     for _ in range(9):
-        # macOS 先判：直接给 .app，或给 .app/Contents。必须排在通用层探测之前——
-        # 大小写不敏感的文件系统上 Contents/resources/app 会被当成通用 resources/app 树。
+        # 1) MRS 3.2.0+ 拆分布局：当前目录为安装根（下含 IDE/）或直接指向 IDE/ 目录
+        sub_ide = os.path.join(cur, 'IDE')
+        if os.path.isdir(sub_ide):
+            hit = _detect_ide_layout(sub_ide, parent_root=cur)
+            if hit:
+                return hit
+        if os.path.isdir(os.path.join(cur, 'resources', 'app')):
+            parent_of_cur = os.path.dirname(cur)
+            hit = _detect_ide_layout(cur, parent_root=parent_of_cur if os.path.normcase(os.path.basename(cur)) == 'ide' else None)
+            if hit:
+                return hit
+        # 2) macOS 经典布局：直接给 .app，或给 .app/Contents（排在通用层探测之前）
         for base, root in ((os.path.join(cur, 'Contents', 'Resources', 'app'), cur),
                            (os.path.join(cur, 'Resources', 'app'), os.path.dirname(cur))):
             res = os.path.join(base, 'resources', 'darwin')
             if os.path.isfile(os.path.join(res, 'components', 'WCH', 'manifest.json')):
-                return 'ide', root, res, 'darwin', base
+                ver = _read_mrs_exact_version(base)
+                layout = 'mrs3.2' if (ver and not os.path.isdir(os.path.join(res, 'components', 'WCH', 'Others'))
+                                      and os.path.isdir(os.path.join(res, 'components', 'WCH', 'CommunicationLib'))) else 'classic'
+                return 'ide', root, res, 'darwin', base, root, res, layout, 'components'
+        # 3) 经典单目录布局（MRS2 / MRS3 ≤ 3.1.0，及 Linux/macOS 3.2.0 扁平组件）
         for layer in LAYERS:
             res = os.path.join(cur, 'resources', 'app', 'resources', layer)
             if os.path.isfile(os.path.join(res, 'components', 'WCH', 'manifest.json')):
-                return 'ide', cur, res, layer, os.path.join(cur, 'resources', 'app')
+                app_dir = os.path.join(cur, 'resources', 'app')
+                ver = _read_mrs_exact_version(app_dir)
+                layout = 'mrs3.2' if (ver and not os.path.isdir(os.path.join(res, 'components', 'WCH', 'Others'))
+                                      and os.path.isdir(os.path.join(res, 'components', 'WCH', 'CommunicationLib'))) else 'classic'
+                return 'ide', cur, res, layer, app_dir, cur, res, layout, 'components'
         parent = os.path.dirname(cur)
         if parent == cur:
             break
@@ -240,22 +372,24 @@ def find_install(explicit=None):
         loc = locate_layout(c)
         if not loc:
             continue
-        kind, root, res, layer, app_dir = loc
+        kind, root, res, layer, app_dir, ide_root, app_res, layout, comp_folder = loc
         if kind == 'toolchain':
             return Mrs2Install(root, res, 'mrs2', 'MRS Toolchain (standalone)',
                                layer='', kind='toolchain')
-        flavor, label, version = detect_flavor(root, app_dir=app_dir)
+        flavor, label, version = detect_flavor(root, app_dir=app_dir, ide_root=ide_root)
         return Mrs2Install(root, res, flavor, label, layer=layer, kind='ide',
-                           app_dir=app_dir, mrs_version=version)
+                           app_dir=app_dir, mrs_version=version, ide_root=ide_root,
+                           app_res=app_res, layout=layout, comp_folder=comp_folder)
     raise SystemExit(
         '[mrs2] 未找到有效的 MounRiver Studio 安装或工具链包：请先确认已安装 MRS2/MRS3，'
         '或解包 MRS_Toolchain_*；然后用 --mrs2 <安装根/工具链根> 指定'
         '（或设置环境变量 MRS2_HOME / MRS3_HOME）。\n'
         '       已检查: %s\n'
         '       IDE 判定标志: <根>/resources/app/resources/<win32|linux|darwin>/'
-        'components/WCH/manifest.json（macOS 在 .app/Contents/Resources/...）。\n'
+        'components/WCH/manifest.json（macOS 在 .app/Contents/Resources/...；'
+        'Windows MRS 3.2.0+ 为 <根>/IDE/registry.json + <根>/MRSResources/components/WCH/manifest.json）。\n'
         '       纯工具链判定标志: <根>/Toolchain/sub_manifest.json + <根>/OpenOCD/。\n'
-        '       非 2.0.0/3.0.0 的其他版本：可先按所属大版本（MRS2/MRS3）的已知目录结构尝试，'
+        '       非 2.0.0/3.0.0/3.2.0 的其他版本：可先按所属大版本（MRS2/MRS3）的已知目录结构尝试，'
         '结构对不上时再用上面的判定标志实际探测所需组件。'
         % '；'.join(cands))
 
@@ -273,23 +407,32 @@ def load_toolchains(inst):
     except Exception as e:
         raise SystemExit('[mrs2] 工具链清单解析失败 %s: %s' % (mf, e))
     for d in data.get('details', []):
-        if d.get('status') != 2:  # 未安装
-            continue
         tdir = os.path.normpath(os.path.join(inst.toolchain_dir, d.get('path', '.')))
         prefix = d.get('other_tool_prefix', '')
-        cc = d.get('compiler_c_executable', {}).get('name') or (prefix + 'gcc')
-        cpp = d.get('compiler_cpp_executable', {}).get('name') or (prefix + 'g++')
+        cc_info = d.get('compiler_c_executable') or {}
+        tool_dir = (cc_info.get('folder') or d.get('other_tool_dir') or 'bin').lstrip('./\\')
+        cc = cc_info.get('name') or (prefix + 'gcc')
+        cpp = (d.get('compiler_cpp_executable') or {}).get('name') or (prefix + 'g++')
+        status = d.get('status')
+        on_disk = _tool_exists(os.path.join(tdir, tool_dir, cc))
+        # MRS 3.2.0 将未下载的可选工具链标为 status < 0（如 -2）：仅当磁盘无编译器时跳过；
+        # 若用户随后手动安装使编译器落盘则保留。兼容旧清单省略 status 或 status == 2。
+        if isinstance(status, (int, float)) and status < 0 and not on_disk:
+            continue
+        if status is not None and status != 2 and not on_disk:
+            continue
         out.append({
             'name': d.get('name', ''), 'type': d.get('type', ''), 'version': d.get('version', ''),
             'dir': tdir, 'prefix': prefix, 'gcc': prefix + 'gcc' if not cc else cc,
-            'gpp': cpp, 'gdb': d.get('debugger_executable', {}).get('name') or (prefix + 'gdb'),
+            'gpp': cpp, 'gdb': (d.get('debugger_executable') or {}).get('name') or (prefix + 'gdb'),
             'objcopy': prefix + 'objcopy', 'objdump': prefix + 'objdump',
             'ar': prefix + 'ar', 'size': prefix + 'size', 'label': d.get('label', ''),
+            'on_disk': on_disk,
         })
     return out
 
 
-def select_toolchain(inst, request, proj_prefix=None):
+def select_toolchain(inst, request, proj_prefix=None, rv_gcc=None):
     tcs = load_toolchains(inst)
     if not tcs:
         raise SystemExit('[mrs2] MounRiver 安装里没装任何工具链: %s' % inst.toolchain_dir)
@@ -298,16 +441,39 @@ def select_toolchain(inst, request, proj_prefix=None):
             if t['name'].lower() == request.lower():
                 return t
         raise SystemExit('[mrs2] 未找到工具链 "%s"；可用: %s' % (request, ', '.join(t['name'] for t in tcs)))
-    # auto：按 .cproject 的 prefix 推断（riscv-none-embed- → GCC8，riscv-wch-elf- → GCC12）
+    installed = [t for t in tcs if t.get('on_disk', True)]
+    pools = (installed,) if installed else (tcs,)
+    def ver_key(t):
+        m = re.search(r'(\d+)', t['name'])
+        return int(m.group(1)) if m else 0
+    # P3-4 / R22-nit-22: 优先按 .cproject 的 target.rvGcc（8/12/15）在已落盘工具链中匹配
+    # （已落盘池非空时不回退到未安装清单条目，仅在磁盘无可用工具链时放宽到全清单）
+    if rv_gcc:
+        want_name = ('GCC%s' % rv_gcc).lower()
+        for pool in pools:
+            for t in pool:
+                if t['name'].lower() == want_name:
+                    return t
+        rv_prefix_map = {'8': 'riscv-none-embed-', '12': 'riscv-wch-elf-', '15': 'riscv32-wch-elf-'}
+        mapped_pref = rv_prefix_map.get(str(rv_gcc))
+        if mapped_pref:
+            for pool in pools:
+                cands = [t for t in pool if t['prefix'].lower() == mapped_pref]
+                if cands:
+                    return sorted(cands, key=ver_key)[-1]
+    # auto：按 .cproject 的 prefix 推断（riscv-none-embed- → GCC8，riscv-wch-elf- → GCC12，riscv32-wch-elf- → GCC15）
     if proj_prefix:
         # 大小写折叠比较（token 与 manifest 拼写可能不一致）；同 prefix 多版本选编号大的
-        cands = [t for t in tcs if t['prefix'].lower() == proj_prefix.lower()]
-        if cands:
-            def ver_key(t):
-                m = re.search(r'(\d+)', t['name'])
-                return int(m.group(1)) if m else 0
-            return sorted(cands, key=ver_key)[-1]
-    riscv = [t for t in tcs if t['type'] == 'RISC-V'] or tcs
+        for pool in pools:
+            cands = [t for t in pool if t['prefix'].lower() == proj_prefix.lower()]
+            if cands:
+                return sorted(cands, key=ver_key)[-1]
+    # R22-nit-21: 无 rvGcc 且无 command.prefix 时，与扩展默认 storedPrefix (`riscv-none-embed-`) 对齐
+    active_pool = installed or tcs
+    default_cands = [t for t in active_pool if t['prefix'].lower() == 'riscv-none-embed-']
+    if default_cands:
+        return sorted(default_cands, key=ver_key)[-1]
+    riscv = [t for t in active_pool if t['type'] == 'RISC-V'] or active_pool
     return riscv[0]
 
 
@@ -362,6 +528,7 @@ class Project:
         self.artifact_name = '${ProjName}'
         self.artifact_ext = 'elf'
         self.artifact_type = 'exe'
+        self.toolchain_super = ''
         self.source_entries = []    # [(name|'root', [tokens])]
         if os.path.isfile(self.cproject_path):
             self._load_cproject()
@@ -407,6 +574,8 @@ class Project:
         self.artifact_name = config.get('artifactName', '${ProjName}')
         bat = config.get('buildArtefactType', '')
         self.artifact_type = 'staticLibrary' if bat.endswith('staticLibrary') else 'exe'
+        tc_el = config.find('.//toolChain')
+        self.toolchain_super = (tc_el.get('superClass') or '') if tc_el is not None else ''
         for opt in config.iter('option'):
             self.opts.append(Option(opt))
         for se in config.iter('entry'):
@@ -450,8 +619,27 @@ class Project:
                 out.append(val)
         return out
 
+    def rv_gcc(self):
+        v = self.option_string('target.rvGcc')
+        if not v:
+            return None
+        s = v.strip()
+        m = re.search(r'rvGcc\.?(\d+)$', s)
+        if m:
+            return m.group(1)
+        return s if re.fullmatch(r'\d+', s) else None
+
     def prefix(self):
-        return self.option_string('option.command.prefix') or ''
+        suffixes = (
+            ('cpp.command.prefix', 'c.command.prefix', 'option.command.prefix', '.command.prefix')
+            if self.is_cpp
+            else ('c.command.prefix', 'cpp.command.prefix', 'option.command.prefix', '.command.prefix')
+        )
+        for suf in suffixes:
+            v = self.option_string(suf)
+            if v and v.strip():
+                return v.strip()
+        return ''
 
     # ---- .template
     def _load_template(self):
@@ -641,11 +829,12 @@ def is_wch_gcc(name):
 def march_mabi(proj, tc_name):
     arch = proj.option_enum('target.isa.base') or 'rv32i'
     abi = proj.option_enum('target.abi.integer') or 'ilp32'
-    # MRS2 生成器拆双键：-march 跟随 isa.fp，-mabi 跟随 abi.fp（两键可不同步）
+    # MRS2 生成器拆双键：-march 跟随 isa.fp（single→f, double→fd, quad→fdq），
+    # -mabi 跟随 abi.fp（single→f, double→d；与 src/core/flags.ts 一致，R22-P3-11）
     isa_fp = proj.option_enum('target.isa.fp') or 'none'
     abi_fp = proj.option_enum('target.abi.fp') or 'none'
-    isa_fp_s = 'f' if isa_fp.endswith('single') else ('fd' if isa_fp.endswith('double') else '')
-    abi_fp_s = 'f' if abi_fp.endswith('single') else ('fd' if abi_fp.endswith('double') else '')
+    isa_fp_s = 'f' if isa_fp.endswith('single') else ('fd' if isa_fp.endswith('double') else ('fdq' if isa_fp.endswith('quad') else ''))
+    abi_fp_s = 'f' if abi_fp.endswith('single') else ('d' if abi_fp.endswith('double') else '')
     t = arch
     if arch not in ('rv32g', 'rv64g'):
         if proj.option_bool('target.isa.multiply'):
@@ -858,7 +1047,12 @@ def scan_chipdb(inst):
         db['reason'] = ('纯工具链包不含 SDK/芯片库（顶层只有 Toolchain/ + OpenOCD/）；'
                         '请指向完整 IDE 安装（Linux/macOS 用 MRS3，Windows 用 MRS2/MRS3）')
         return db
-    for arch in sorted(os.listdir(inst.sdk_dir)):
+    # P3-4: 对齐 src/core/chipdb.ts，RISC-V 优先于 ARM，防止 CH56X/CH57X 同名系列被 ARM(id=0) 遮蔽
+    arch_dirs = sorted(
+        os.listdir(inst.sdk_dir),
+        key=lambda a: (0 if a.lower() == 'risc-v' else (1 if a.lower() == 'arm' else 2), a.lower()),
+    )
+    for arch in arch_dirs:
         archp = os.path.join(inst.sdk_dir, arch)
         if not os.path.isdir(archp):
             continue
@@ -969,15 +1163,20 @@ def path_char_warnings(root, linked, sources, user_objs, libs):
 
 def project_summary(proj, inst=None):
     tc_prefix = proj.prefix()
+    tc_rv_gcc = proj.rv_gcc()
     tc = None
     tc_name = ''
     if inst:
         try:
-            tc = select_toolchain(inst, 'auto', tc_prefix)
+            tc = select_toolchain(inst, 'auto', tc_prefix, rv_gcc=tc_rv_gcc)
             tc_name = tc['name']
+            if not tc_prefix and tc.get('prefix'):
+                tc_prefix = tc['prefix']
         except SystemExit:
             pass
-    for_arm = bool(tc and tc['type'] == 'ARM')
+    for_arm = bool(tc and tc['type'] == 'ARM') or (
+        'arm' in proj.toolchain_super.lower() and 'riscv' not in proj.toolchain_super.lower()
+    )
     common = common_flags(proj, tc_name or 'GCC12', for_arm=for_arm)
     side = 'cpp' if proj.is_cpp else 'c'   # C++ 工程读 cpp.* 侧（两套值本就有意不同）
     inc, inc_missing = include_flags(proj, side + '.compiler.include.paths')
@@ -1007,11 +1206,39 @@ def project_summary(proj, inst=None):
     if inst:
         series = tmpl.get('Series')
         if series:
-            for s in scan_chipdb(inst)['series']:
-                if s['series'].lower() == series.lower():
-                    chip = {'series': s['series'], 'mcu_type': s['mcu_type'], 'flash_address': s['address'],
-                            'chip_id': s['chip_id'], 'caps': s['caps']}
-                    break
+            matches = [s for s in scan_chipdb(inst)['series'] if s['series'].lower() == series.lower()]
+            if matches:
+                mcu_hint = (tmpl.get('MCU') or tmpl.get('Mcu Type') or '').strip().upper()
+                chosen = None
+                if len(matches) > 1:
+                    # R22-P3-10: 两遍消歧——先跨全部 matches 按 zip models 精确/最长前缀匹配
+                    # （避免 ARM CH579 被 RISC-V CH57x 的 rstrip('X') 前缀劫持），
+                    # 再按工程架构 (arm / risc-v) 过滤，最后才用精确 mcu_type 兜底。
+                    if mcu_hint:
+                        best_score = -1
+                        for s in matches:
+                            for m in s.get('models') or []:
+                                mu = m.upper()
+                                if mu == mcu_hint:
+                                    score = 1000 + len(mu)
+                                elif mcu_hint.startswith(mu) or mu.startswith(mcu_hint):
+                                    score = min(len(mcu_hint), len(mu))
+                                else:
+                                    continue
+                                if score > best_score:
+                                    best_score = score
+                                    chosen = s
+                    if chosen is None:
+                        want_arch = 'arm' if for_arm else 'risc-v'
+                        chosen = next((s for s in matches if (s.get('arch') or '').lower() == want_arch), None)
+                    if chosen is None and mcu_hint:
+                        chosen = next(
+                            (s for s in matches if s.get('mcu_type') and mcu_hint.startswith(s['mcu_type'].upper())),
+                            None,
+                        )
+                s = chosen or matches[0]
+                chip = {'series': s['series'], 'mcu_type': s['mcu_type'], 'flash_address': s['address'],
+                        'chip_id': s['chip_id'], 'caps': s['caps']}
     art_base = proj.artifact_base()
     bdir = proj.build_dir()
     artifacts = {ext: os.path.join(bdir, '%s.%s' % (art_base, ext)) for ext in ('elf', 'hex', 'bin', 'a')}
@@ -1105,15 +1332,17 @@ def cmd_toolchain(args):
     inst = find_install(args.mrs2)
     tcs = load_toolchains(inst)
     if args.json:
-        print(json.dumps({'install': inst.root, 'root': inst.root, 'res': inst.res,
-                          'layer': inst.layer, 'kind': inst.kind,
+        print(json.dumps({'install': inst.root, 'root': inst.root, 'ideRoot': inst.ide_root,
+                          'res': inst.res, 'appRes': inst.app_res,
+                          'layer': inst.layer, 'kind': inst.kind, 'layout': inst.layout,
                           'flavor': inst.flavor, 'label': inst.label,
                           'mrsVersion': inst.mrs_version,
                           'toolchains': tcs}, ensure_ascii=False, indent=2))
         return
     kind = '，纯工具链包' if inst.kind == 'toolchain' else ''
     ver = ' mrsVersion=%s' % inst.mrs_version if inst.mrs_version else ''
-    print('安装: %s  [%s%s%s]' % (inst.root, inst.label, kind, ver))
+    lay = ' layout=%s' % inst.layout if inst.layout and inst.layout != 'classic' else ''
+    print('安装: %s  [%s%s%s%s]' % (inst.root, inst.label, kind, ver, lay))
     for t in tcs:
         ok = _tool_exists(os.path.join(t['dir'], 'bin', t['gcc']))
         print('  %-6s %-8s %-22s %s  [%s]' % (t['name'], t['type'], t['prefix'], t['dir'],

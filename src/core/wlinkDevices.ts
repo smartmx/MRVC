@@ -23,7 +23,9 @@ import * as os from 'os';
 import * as path from 'path';
 import { randomBytes } from 'crypto';
 import { MrsInstall } from './toolchain';
-import { bridgePowerShell, execFileCancellable, peMachine, resolveCommLib } from './wlink';
+import { bridgePowerShell, buildPsCachedTypePrelude, execFileCancellable, peMachine, resolveCommLib } from './wlink';
+import { resolveWchLinkDll } from './wlinkBridge';
+export { resolveWchLinkDll };
 import { assertContainedMetaFile, ensureMrvcGitignoreEntries, resolveContainedMetaDir } from './outputHistory';
 import { machineId } from './flashAck';
 import { ADAPTER_SERIAL_RE } from './flash';
@@ -508,37 +510,7 @@ export function resolveTargetWchLink(
 const PS_CURLY_QUOTES = /[\u2018\u2019\u201A\u201B]/;
 
 /** Locate WCHLinkDll64.dll (for 64-bit bridge) or WCHLinkDll.dll (for 32-bit bridge). */
-export function resolveWchLinkDll(install: MrsInstall): { dir: string; dllName: string; is64: boolean } | null {
-  const commLib = resolveCommLib(install, 'win32');
-  if (commLib && fs.existsSync(commLib.mcuDll)) {
-    const is64 = peMachine(commLib.mcuDll) === 0x8664;
-    const preferred = is64 ? 'WCHLinkDll64.dll' : 'WCHLinkDll.dll';
-    if (fs.existsSync(path.join(commLib.dir, preferred))) {
-      return { dir: commLib.dir, dllName: preferred, is64 };
-    }
-    const fallback = is64 ? 'WCHLinkDll.dll' : 'WCHLinkDll64.dll';
-    if (fs.existsSync(path.join(commLib.dir, fallback))) {
-      const fb64 = peMachine(path.join(commLib.dir, fallback)) === 0x8664;
-      return { dir: commLib.dir, dllName: fallback, is64: fb64 };
-    }
-  }
-  // Fallback to WCH LinkDrv directory bundled with MRS3/MRS2 IDE
-  const drvDirs = [
-    path.join(install.resourcesDir, 'others', 'LinkDrv', 'WCHLink'),
-    path.join(install.resourcesDir, 'others', 'LinkDrv', 'WCHLink', 'WIN 1X'),
-    path.dirname(install.openocdExe),
-  ];
-  for (const dir of drvDirs) {
-    for (const dllName of ['WCHLinkDll64.dll', 'WCHLinkDll.dll']) {
-      const full = path.join(dir, dllName);
-      if (fs.existsSync(full)) {
-        const is64 = peMachine(full) === 0x8664;
-        return { dir, dllName, is64 };
-      }
-    }
-  }
-  return null;
-}
+/** Locate WCHLinkDll64.dll / WCHLinkDll.dll (re-exported from `wlinkBridge`). */
 
 /** Build the PowerShell P/Invoke enumeration script (CH375GetDeviceName + cfgmgr32). */
 export function buildPsEnumWchLinksScript(dllDir: string, dllName: string): string {
@@ -548,12 +520,7 @@ export function buildPsEnumWchLinksScript(dllDir: string, dllName: string): stri
   if (!/^[A-Za-z0-9_.-]+\.dll$/i.test(dllName)) {
     throw new Error(`Invalid WCHLink DLL name: ${dllName}`);
   }
-  const safeDir = dllDir.replace(/'/g, "''");
-  return (
-    `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);\n` +
-    `Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetDllDirectory(string path);';\n` +
-    `[void][Win32.Native]::SetDllDirectory('${safeDir}');\n` +
-    `$code = @'\n` +
+  const csBody =
     `using System;\n` +
     `using System.Text;\n` +
     `using System.Runtime.InteropServices;\n` +
@@ -606,9 +573,10 @@ export function buildPsEnumWchLinksScript(dllDir: string, dllName: string): stri
     `    if (r != 0 || sz < 2) return "";\n` +
     `    return Encoding.Unicode.GetString(buf, 0, (int)sz).Split('\\0')[0];\n` +
     `  }\n` +
-    `}\n` +
-    `'@;\n` +
-    `Add-Type -TypeDefinition $code;\n` +
+    `}\n`;
+  const bitness = peMachine(path.join(dllDir, dllName)) === 0x8664 ? 'x64' : 'x86';
+  return (
+    buildPsCachedTypePrelude(dllDir, csBody, 'enum', bitness) +
     `$out = @();\n` +
     `for ($i = 0; $i -lt 16; $i++) {\n` +
     `  $ptr = [WchEnum]::CH375GetDeviceName([uint32]$i);\n` +

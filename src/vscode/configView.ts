@@ -19,6 +19,7 @@ import { resolveDownloadTarget } from './flash';
 import { ChipDb, chipDbRoot, scanChipDb, chipForTemplate } from '../core/chipdb';
 import { strictXmlFileError } from '../core/audit';
 import { WlinkArgs, WlinkInitState, WlinkOp, describeResult, runWlinkOp } from '../core/wlink';
+import { resolveWchLinkDll } from '../core/wlinkDevices';
 import { t } from '../core/i18n';
 import { describeLinkLockFailure, linkOpActive, runLinkOperation } from './powerCycle';
 import { resolveLinkForOperation } from './wlinkPicker';
@@ -782,8 +783,20 @@ export function readEnumInfo(cp: Cproject, f: FieldDef): { value: string; verbat
   if (!f.suffix) return { value: '', verbatim: false };
   const raw = cp.optionValue(f.suffix);
   // absent / value-less options fall back to the MRS model's constructor
-  // default where it is not the generic unset marker (see FieldDef.def)
-  if (raw === undefined || raw === '') return { value: f.def ?? 'default', verbatim: false };
+  // default where it is not the generic unset marker (see FieldDef.def).
+  // For `target.rvGcc`, prefix-only legacy `.cproject` files (no `target.rvGcc`
+  // node, only `command.prefix`) surface the implied GCC version so the Target
+  // Processor dropdown shows the real active toolchain instead of browser-first
+  // GCC8 and switching to GCC8 is not skipped as an unmodified default.
+  if (raw === undefined || raw === '') {
+    if (f.suffix === 'target.rvGcc') {
+      const pref = cp.explicitStoredPrefix;
+      if (pref === 'riscv-wch-elf-') return { value: '12', verbatim: false };
+      if (pref === 'riscv32-wch-elf-') return { value: '15', verbatim: false };
+      if (pref === 'riscv-none-embed-') return { value: '8', verbatim: false };
+    }
+    return { value: f.def ?? 'default', verbatim: false };
+  }
   if (f.enumBase && raw.startsWith(f.enumBase)) {
     return { value: raw.slice(f.enumBase.length), verbatim: false };
   }
@@ -961,12 +974,18 @@ export class ConfigView implements vscode.Disposable {
     return index; // no fingerprint available (legacy caller) — index as-is
   }
 
-  async show(proj?: MrsProject): Promise<void> {
+  async show(proj?: MrsProject, initialPage?: string): Promise<void> {
     const project = proj ?? this.store.active;
     if (!project) {
       vscode.window.showErrorMessage(t('noActiveProject'));
       return;
     }
+
+    // an initial page is honoured only when it is a real page for this project
+    // (C++ pages do not exist for C projects); unknown values fall back to the
+    // default 'target' page instead of hiding every page in the webview
+    const pageDefsFor = project.cproject.isCpp ? PAGES : PAGES.filter((p) => !p.key.startsWith('cpp'));
+    const page = typeof initialPage === 'string' && pageDefsFor.some((p) => p.key === initialPage) ? initialPage : undefined;
 
     const key = ProjectStore.key(project.root);
     const existing = this.sessions.get(key);
@@ -975,6 +994,9 @@ export class ConfigView implements vscode.Disposable {
       existing.project = project;
       existing.panel.title = this.panelTitle(project);
       existing.panel.reveal();
+      if (page) {
+        void existing.panel.webview.postMessage({ command: 'selectPage', page });
+      }
       return;
     }
 
@@ -1004,7 +1026,7 @@ export class ConfigView implements vscode.Disposable {
       }
     });
     panel.webview.onDidReceiveMessage((m) => this.onMessage(session, m));
-    panel.webview.html = this.render(session);
+    panel.webview.html = this.render(session, page);
     this.refreshTitles();
   }
 
@@ -1292,6 +1314,14 @@ export class ConfigView implements vscode.Disposable {
           return;
         }
         if (linkTarget.linkIndex !== undefined) args.linkIndex = linkTarget.linkIndex;
+        // P2-1: carry Windows CH375 device path & WCHLinkDll path into runWlinkOp so
+        // sensitive Download Settings operations (erase/read-protect/disable-dbg/etc.)
+        // verify the target probe via CH375GetDeviceName and initialize per-slot timeouts.
+        const expectedDevName = linkTarget.device?.deviceName ?? linkTarget.guardDeviceName;
+        if (process.platform === 'win32' && expectedDevName) {
+          args.expectedDeviceName = expectedDevName;
+          args.wchLinkDll = resolveWchLinkDll(install) ?? undefined;
+        }
         // serialize per-device (or global when multi-link is off) via powerCycle's latch
         if (linkOpActive(linkTarget.deviceId)) {
           this.post(session, { command: 'dlLog', text: t('linkOpBusy') });
@@ -1498,9 +1528,12 @@ export class ConfigView implements vscode.Disposable {
                 // an ABSENT option renders as 'default', while the <select>
                 // can only display its first entry — posting that entry back
                 // is the browser fallback, not a user decision: leave the
-                // option absent instead of materialising it
+                // option absent instead of materialising it.
+                // Exception (`target.rvGcc`, R20-nit-8): fieldHtml renders an
+                // explicit `(default)` option when absent, so posting `'8'` IS
+                // a deliberate user choice to select GCC8.
                 const first = (f.options ?? [])[0]?.[0];
-                if (initial === 'default' && !cp.option(f.suffix) && v === first) continue;
+                if (f.suffix !== 'target.rvGcc' && initial === 'default' && !cp.option(f.suffix) && v === first) continue;
                 // 'default' is a REAL CDT enumerated choice for align /
                 // debugging.level / debugging.format — it must be WRITTEN
                 // explicitly: setOptionValue(undefined) never removes an
@@ -1510,6 +1543,12 @@ export class ConfigView implements vscode.Disposable {
                 // never post it (the select falls back to its first entry).
                 const defaultChoice = (f.options ?? []).some(([k]) => k === 'default');
                 cp.setOptionValue(f.suffix, v === 'default' && !defaultChoice ? undefined : f.enumBase + v);
+                // R20-P3-18 / R20-nit-8: keep standard WCH `*.command.prefix` in
+                // sync via the shared Cproject helper (only reached when rvGcc
+                // actually changed from `initial`, preserving custom prefixes).
+                if (f.suffix === 'target.rvGcc') {
+                  cp.syncCommandPrefixForRvGcc(v);
+                }
               } else {
                 cp.setOptionValue(f.suffix, v === 'default' ? undefined : v);
               }
@@ -1736,13 +1775,21 @@ export class ConfigView implements vscode.Disposable {
     }
     if (f.type === 'enum') {
       // an EXISTING option storing a choice our list does not know (newer MRS
-      // spelling / hand edit) must stay selected and echo its own value back:
-      // without the synthetic entry the <select> falls back to its first
-      // choice and Apply would overwrite the stored value
+      // spelling, hand edit, or literal `default` on `target.rvGcc` — R20-P3-17)
+      // must stay selected and echo its own value back: without the synthetic
+      // entry the <select> falls back to its first choice and an unmodified Apply
+      // would overwrite the stored value. For an ABSENT `target.rvGcc` without a
+      // recognized WCH prefix (R20-nit-8), also render an explicit `(default)`
+      // option so unmodified Apply keeps it absent while selecting GCC8 saves it.
       const known = (f.options ?? []).some(([v]) => v === value);
+      const hasStored = Boolean(f.suffix && cp.option(f.suffix));
       const extra =
-        !known && value !== '' && value !== 'default' && f.suffix && cp.option(f.suffix)
-          ? `<option value="${esc(value)}" selected>(current) ${esc(value.slice(0, 60))}</option>`
+        !known && value !== '' && f.suffix
+          ? hasStored && (value !== 'default' || f.suffix === 'target.rvGcc')
+            ? `<option value="${esc(value)}" selected>(current) ${esc(value.slice(0, 60))}</option>`
+            : !hasStored && f.suffix === 'target.rvGcc' && value === 'default'
+              ? `<option value="default" selected>(default)</option>`
+              : ''
           : '';
       const opts = extra + (f.options ?? [])
         .map(([v, l]) => `<option value="${v}" ${v === value ? 'selected' : ''}>${esc(l)}</option>`)
@@ -1770,7 +1817,7 @@ export class ConfigView implements vscode.Disposable {
     return `<div class="fld"><label>${esc(f.label)}</label><textarea data-key="${f.key}" data-stype="string" rows="4" spellcheck="false" style="resize:vertical">${esc(value)}</textarea></div>`;
   }
 
-  private render(session: ConfigSession): string {
+  private render(session: ConfigSession, initialPage?: string): string {
     const project = session.project;
     const cp = project.cproject;
     session.initial.clear();
@@ -1809,7 +1856,7 @@ export class ConfigView implements vscode.Disposable {
     const chipDb: ChipDb = (() => {
       const install = getInstall();
       if (!install) return { available: false, series: [] };
-      return scanChipDb(chipDbRoot(install.resourcesDir));
+      return scanChipDb(chipDbRoot(install));
     })();
 
     const pages = pageDefs.map((p, i) => {
@@ -2017,7 +2064,7 @@ function showPage(key) {
   document.querySelectorAll('.nav-item').forEach((n) => n.classList.toggle('sel', n.dataset.page === key));
 }
 document.querySelectorAll('.nav-item').forEach((n) => n.addEventListener('click', () => showPage(n.dataset.page)));
-showPage('target');
+showPage(${jsonForScript(initialPage || 'target')});
 // The Chip page address field and the Download Settings "Program Address"
 // field both write the SAME .template "Address" key, and Apply posts both
 // messages (saveDl first, then save). Without this lockstep the twin input
@@ -2225,6 +2272,10 @@ if (cfgModal) {
 }
 document.getElementById('cancel').addEventListener('click', () => vscode.postMessage({ command: 'close' }));
 window.addEventListener('message', (e) => {
+  if (e.data.command === 'selectPage' && typeof e.data.page === 'string') {
+    showPage(e.data.page);
+    return;
+  }
   if (e.data.command === 'cfgError') {
     const el = document.getElementById('cfgerr');
     if (el) el.textContent = e.data.text || '';
